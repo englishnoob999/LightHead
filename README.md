@@ -17,8 +17,24 @@ for the algorithm and [error bounds](docs/bounds_directed_proof.md).
 
 ## Performance and correctness
 
-On one NVIDIA L40S, LightHead improved end-to-end throughput by **12.46–13.86%**
-over vLLM with Qrita and **14.20–17.39%** over vLLM without Qrita.
+## Performance and correctness
+
+On NVIDIA DGX Spark (GB10), LightHead improves end-to-end throughput by **16.33–26.79%** over vLLM with Qrita and **21.57–28.08%** over vLLM without Qrita, with 100% token agreement against the Qrita-disabled reference in all evaluated runs.
+
+### NVIDIA DGX Spark (GB10)
+
+| Concurrency | vLLM w/o Qrita (tok/s) | vLLM w/ Qrita (tok/s) | LightHead (tok/s) | Gain vs. Qrita | Gain w/o Qrita | E2E token agreement |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 39.09 | 39.48 | 50.06 | +26.79% | +28.08% | 100% |
+| 2 | 60.05 | 60.70 | 74.61 | +22.92% | +24.25% | 100% |
+| 4 | 99.70 | 101.45 | 122.24 | +20.49% | +22.61% | 100% |
+| 8 | 176.90 | 181.48 | 215.91 | +18.97% | +22.05% | 100% |
+| 16 | 316.54 | 330.78 | 384.81 | +16.33% | +21.57% | 100% |
+
+<details>
+<summary>NVIDIA L40S benchmark results</summary>
+
+On NVIDIA L40S, LightHead improves end-to-end throughput by **12.46–13.86%** over vLLM with Qrita and **14.20–17.39%** over vLLM without Qrita.
 
 | Concurrency | vLLM w/o Qrita (tok/s) | vLLM w/ Qrita (tok/s) | LightHead (tok/s) | Gain vs. Qrita | Gain w/o Qrita | E2E token agreement |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -28,9 +44,12 @@ over vLLM with Qrita and **14.20–17.39%** over vLLM without Qrita.
 | 8 | 518.93 | 539.09 | 609.10 | +12.99% | +17.37% | 100% |
 | 16 | 932.07 | 972.93 | 1094.17 | +12.46% | +17.39% | 100% |
 
-Qwen3-8B-GPTQ-Int4, vLLM 0.34.0, TP=1. Rates are means of three timed runs per
-configuration. All 372 sequences and 110,592 generated tokens matched the
-vLLM baseline without Qrita. See the [benchmark setup and verification commands](docs/DEVELOPMENT.md#reported-tp1-results).
+</details>
+
+Both benchmarks use Qwen3-8B-GPTQ-Int4, vLLM 0.34.0, and TP=1.
+Throughput values are means of three timed runs per configuration.
+All 744 generated sequences (372 per GPU) matched the Qrita-disabled
+vLLM reference token-for-token. See the [benchmark setup and verification commands](docs/DEVELOPMENT.md#reported-tp1-results).
 
 ## Quick start
 
