@@ -70,5 +70,27 @@ CUDA_VISIBLE_DEVICES=0 python3 scripts/demo_match.py \
   --model JunHowie/Qwen3-8B-GPTQ-Int4 --assume-rn --tp 1 --out runs/demo_tp1
 ```
 
+```bash
+--- Prompt 1 ---
+Explain in English how GPU memory bandwidth affects large language model inference speed, with concrete numerical examples. /no_think
+
+--- Stock ---
+GPU memory bandwidth is a critical factor that determines how fast data can be transferred between the GPU's memory...
+
+--- LightHead ---
+GPU memory bandwidth is a critical factor that determines how fast data can be transferred between the GPU's memory...
+
+============================================================
+RESULT: EXACT MATCH (PASS)
+Generated text : 1/1 responses identical (100.00%)
+Token IDs      : 128/128 positions identical (100.00%)
+LightHead acceleration: ACTIVE (127 accelerated tokens; separate from match count)
+============================================================
+Generation time (reference only; normal vLLM + streaming; excludes load/warmup):
+  Stock     : 1.15 s | 110.84 tok/s
+  LightHead : 1.05 s | 122.32 tok/s
+  Relative throughput: 1.104x
+```
+
 See the [developer guide](docs/DEVELOPMENT.md) for Docker setup, benchmark
 commands, and diagnostics.
