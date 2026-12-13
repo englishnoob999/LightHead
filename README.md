@@ -69,8 +69,49 @@ Eligible requests use LightHead's compact sampler with dynamic sampling paramete
 fallback. Ordinary serving does not globally disable Qrita or FlashInfer; bypassed requests retain the original vLLM sampler. See [serving and compatibility](docs/PLUGIN.md) for the supported
 configurations and sampler behavior.
 
-Experimental TP1 serving supports greedy speculative verification, with opt-in
-acceleration for standalone greedy draft models and supported EAGLE-3 draft heads. See [speculative decoding](docs/PLUGIN.md#speculative-decoding-experimental-tp1).
+### Speculative decoding (experimental, TP1)
+
+Run Qwen3-8B with its trained EAGLE-3 speculator on one GPU. This example enables
+LightHead on both the target verification head and the draft head.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+export VLLM_PLUGINS=lighthead
+export LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1
+export LIGHTHEAD_SPEC_DRAFT=1
+
+vllm serve Qwen/Qwen3-8B --dtype half --tensor-parallel-size 1 \
+  --max-model-len 2048 --max-num-seqs 1 \
+  --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
+  --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"draft_sample_method":"greedy","rejection_sample_method":"standard"}'
+```
+
+Send a greedy request with thinking disabled for this checkpoint.
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "Qwen/Qwen3-8B",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Explain how binary search works."
+      }
+    ],
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    },
+    "temperature": 0,
+    "max_tokens": 128
+  }'
+```
+
+`PIECEWISE` keeps the draft sampler outside vLLM's full draft CUDA graph so
+LightHead can run its own head graph. Look for
+`[LightHead] TP1 speculative draft replay` after a request to confirm the draft
+adapter was invoked. See the [serving guide](docs/PLUGIN.md#speculative-decoding-experimental-tp1)
+for supported layouts and fallback behavior.
 
 ### Experimental head coverage
 
