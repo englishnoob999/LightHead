@@ -4,6 +4,65 @@ from .contract import geometry,choose_cap,validate_evidence,centralized_fallback
 from .plan import shared_capacity
 
 class TestCPU(unittest.TestCase):
+    def test_speculative_winner_merge_and_fallback(self):
+        from .speculative import merge_winners
+
+        ids = torch.tensor([[5, 8], [0, 12], [4, 9], [7, 15]])
+        logits = torch.tensor([[-4., -3.], [3., 3.], [-0., 0.], [4., 3.]], dtype=torch.float16)
+        packet = (ids << 16) | (logits.view(torch.int16).long() & 65535)
+        self.assertEqual(merge_winners(packet, 16).tolist(), [8, 0, 4, 7])
+        for invalid in (-1, 5 << 16, 16 << 16, (8 << 16) | 0x7E00):
+            broken = packet.clone()
+            broken[0, 1] = invalid
+            self.assertIsNone(merge_winners(broken, 16))
+
+    def test_speculative_projection_uses_stock_if_either_rank_fails(self):
+        from collections import Counter
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock
+        from .speculative import DistributedGreedyProjection
+
+        x = torch.zeros((2, 8), dtype=torch.float16)
+        packet = torch.tensor([[1 << 16], [2 << 16]])
+        peer = torch.tensor([[10 << 16], [11 << 16]])
+        gather = Mock(return_value=torch.cat((packet, peer), 1))
+        path = NS(x=x, m=2, rank=1, run=Mock(return_value=packet))
+        drafter = NS(draft_logits=None)
+        model = NS(compute_sample_logits=Mock(return_value='stock'))
+        projection = DistributedGreedyProjection({2: path}, None, Counter(), gather, 16, drafter)
+        projection.bind_target(model)
+        self.assertEqual(model.compute_sample_logits(x), 'stock')
+        gather.assert_not_called()
+        with projection.for_sample():
+            actual = model.compute_sample_logits(x)
+            self.assertEqual(actual.argmax(1).tolist(), [1, 2])
+            self.assertEqual(torch.isfinite(actual).sum(1).tolist(), [1, 1])
+            peer[1, 0] = -1
+            gather.return_value = torch.cat((packet, peer), 1)
+            self.assertEqual(model.compute_sample_logits(x), 'stock')
+            drafter.draft_logits = object()
+            gather.return_value = torch.full_like(gather.return_value, -1)
+            self.assertEqual(model.compute_sample_logits(x), 'stock')
+            self.assertTrue((gather.call_args.args[0] == -1).all())
+        self.assertEqual(path.run.call_count, 2)
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'requires CUDA and Triton')
+    def test_speculative_local_winner_cuda(self):
+        from .speculative import merge_winners
+        from .speculative_wire import encode_winners
+
+        device = 'cuda'
+        keys = torch.tensor([[5, 0, 8, 3], [7, 2, 8, 4]], device=device, dtype=torch.int32)
+        vals = torch.tensor([[0., -0., -torch.inf, -1.], [3., 4., -torch.inf, 0.]], device=device)
+        good = torch.tensor(True, device=device)
+        left = encode_winners(keys, vals, good, 8, 0)
+        right = encode_winners(keys, vals + 1, good, 8, 1)
+        self.assertEqual(merge_winners(torch.cat((left, right), 1), 16).tolist(), [8, 10])
+        self.assertEqual((left >> 16).flatten().tolist(), [0, 2])
+        good.fill_(False)
+        invalid = encode_winners(keys, vals, good, 8, 1)
+        self.assertIsNone(merge_winners(torch.cat((left, invalid), 1), 16))
+
     def test_named_worker_rpc(self):
         from unittest.mock import Mock, patch
         from .worker_rpc import LightHeadTP2WorkerExtension, flush_workers, METHOD

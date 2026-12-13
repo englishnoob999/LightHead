@@ -262,16 +262,16 @@ def register():
             dist.all_reduce(flag,group=get_tp_group().device_group)
             if int(flag.item())!=2:reason=reason or 'peer runner unsupported'
         spec = getattr(self, 'speculative_config', None)
-        if tp == 1 and not developer and spec is not None:
-            from .vllm.speculative import draft_enabled
-
-            if reason and draft_enabled(spec):
-                draft_reason, draft_limit = eligible_runner(
-                    self, verification=False, model_config=spec.draft_model_config,
-                    validate_model=spec.method == 'draft_model',
-                )
-                if draft_reason is None:
-                    reason, c = None, draft_limit
+        if not developer and spec is not None:
+            if tp == 1 and reason:
+                from .vllm.speculative import draft_enabled
+                if draft_enabled(spec):
+                    draft_reason, draft_limit = eligible_runner(
+                        self, verification=False, model_config=spec.draft_model_config,
+                        validate_model=spec.method == 'draft_model',
+                    )
+                    if draft_reason is None:
+                        reason, c = None, draft_limit
             if reason is None:
                 c *= 1 + spec.num_speculative_tokens
         if reason:

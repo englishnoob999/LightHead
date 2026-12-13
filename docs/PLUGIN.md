@@ -72,7 +72,7 @@ unvalidated; published measurements use the reference evaluation profile.
 A GPU-only sampler smoke test (mixed parameters and forced fallback) is
 available as `python -m lighthead.sampling.dynamic_gpu_smoke`.
 
-## Speculative decoding (experimental, TP1)
+## Speculative decoding (experimental, TP1 and TP2)
 
 Use vLLM's regular `--speculative-config` option. With standard rejection
 sampling, LightHead can accelerate the target LM head for an all-greedy
@@ -86,7 +86,7 @@ with four drafts each need an M=10 path. Eligible greedy steps before the first
 draft is available can also use the target path.
 
 Set `LIGHTHEAD_SPEC_DRAFT=1` to qualify the greedy draft LM head from its own
-weights. The draft path counts one row per proposal request. It supports
+weights on TP1. The draft path counts one row per proposal request. It supports
 standalone `draft_model` checkpoints with the reviewed model/head layouts and
 the vLLM 0.34 native `Eagle3LlamaForCausalLM` implementation. The EAGLE-3
 path selects the best certified candidate directly in the target vocabulary,
@@ -98,6 +98,14 @@ Select PIECEWISE CUDA graphs to run the draft sampler outside vLLM's full
 draft graph while keeping LightHead's own head graphs. `--enforce-eager` is
 also available for a smoke test. With full vLLM draft graph replay, vLLM runs
 the original draft projection inside its graph.
+
+For TP2, use `--dtype half --tensor-parallel-size 2` and expose two GPUs.
+LightHead accelerates the greedy target head with standard rejection sampling,
+fixed draft allocation, and vLLM's default unsharded sampler. Each rank sends
+its best certified token per logits row. If either shard fails the runtime
+certificate, both ranks use the original projection. The draft head uses vLLM.
+Look for `[LightHead] TP2 speculative target accelerated` on the first
+successful live step. `LIGHTHEAD_BATCH_SIZES` still counts target logits rows.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0

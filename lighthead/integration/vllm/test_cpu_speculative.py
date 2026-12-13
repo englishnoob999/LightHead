@@ -24,6 +24,23 @@ class Flags(list):
 
 
 class SpeculativeTests(unittest.TestCase):
+    def test_tp2_target_config_uses_original_unsharded_standard_sampler(self):
+        from lighthead.integration.tensor_parallel.speculative import target_supported
+
+        class RejectionSampler:
+            pass
+
+        runner = NS(rejection_sampler=RejectionSampler(), batch_sharder=None)
+        spec = NS(rejection_sample_method='standard', enable_adaptive_verification=False)
+        self.assertTrue(target_supported(runner, spec, RejectionSampler))
+        self.assertFalse(target_supported(runner, None, RejectionSampler))
+        for owner, field, value in (
+            (runner, 'batch_sharder', object()), (runner, 'rejection_sampler', object()),
+            (spec, 'rejection_sample_method', 'block'), (spec, 'enable_adaptive_verification', True),
+        ):
+            with self.subTest(field=field), patch.object(owner, field, value):
+                self.assertFalse(target_supported(runner, spec, RejectionSampler))
+
     def test_target_keeps_full_logits_for_unqualified_requests(self):
         runner = NS(batch_sharder=None)
         sampler = NS(compute_nans=False, return_sampling_mask=False,
