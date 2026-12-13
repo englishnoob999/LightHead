@@ -3,7 +3,7 @@
 The normal serving path no longer runs a Stock/Audit/Speed workload, captures
 prompts, searches dispatch configurations, or requires an E2E audit profile.
 The vLLM plugin registers through `vllm.general_plugins`; the worker determines
-TP and available batch sizes from the loaded runner. TP1 and TP2 reuse the existing
+TP and available batch sizes from the loaded runner. The serving paths reuse the existing
 Humming Native INT5 / progressive residual / FP16 recomputation implementation.
 No vLLM source files are patched on disk. This remains an experimental adapter to
 private V2 runner APIs in vLLM 0.34.0, not a generic version-independent plugin.
@@ -72,7 +72,7 @@ unvalidated; published measurements use the reference evaluation profile.
 A GPU-only sampler smoke test (mixed parameters and forced fallback) is
 available as `python -m lighthead.sampling.dynamic_gpu_smoke`.
 
-## Speculative decoding (experimental, TP1 and TP2)
+## Speculative decoding (experimental)
 
 Use vLLM's regular `--speculative-config` option. With standard rejection
 sampling, LightHead can accelerate the target LM head for an all-greedy
@@ -99,13 +99,16 @@ draft graph while keeping LightHead's own head graphs. `--enforce-eager` is
 also available for a smoke test. With full vLLM draft graph replay, vLLM runs
 the original draft projection inside its graph.
 
-For TP2, use `--dtype half --tensor-parallel-size 2` and expose two GPUs.
-LightHead accelerates the greedy target head with standard rejection sampling,
-fixed draft allocation, and vLLM's default unsharded sampler. Each rank sends
-its best certified token per logits row. If either shard fails the runtime
-certificate, both ranks use the original projection. The draft head uses vLLM.
-Look for `[LightHead] TP2 speculative target accelerated` on the first
-successful live step. `LIGHTHEAD_BATCH_SIZES` still counts target logits rows.
+For TP=2 or higher, use `--dtype half --tensor-parallel-size N` with a target
+and draft combination that vLLM supports at the chosen TP size. LightHead
+accelerates the greedy target head with standard rejection sampling, fixed
+draft allocation, and vLLM's default unsharded sampler. Each rank sends its
+best certified token per logits row. Physical vocabulary padding is excluded
+from the candidates. If any shard fails the certificate, all ranks use the
+original projection. The draft head uses vLLM. Look for
+`[LightHead] TP<N> speculative target accelerated` on the first successful live
+step. `LIGHTHEAD_BATCH_SIZES` still counts target logits rows. The standard
+LightHead sampling path for serving without speculation supports TP1 and TP2.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0
@@ -144,7 +147,8 @@ for the EAGLE-3 draft adapter have yet to be measured.
 
 Disable by setting `LIGHTHEAD_ENABLED=0` and clearing any legacy research
 profile variables, or exclude `lighthead` from `VLLM_PLUGINS` and restart.
-TP2 requires matching GPU/sampler contracts and exactly two world ranks.
+The ordinary TP2 compact sampler requires matching GPU/sampler contracts and
+exactly two world ranks.
 Unexpected CUDA/compilation failures stop rather than continuing in a possibly
 corrupted CUDA context. See [evaluation](DEVELOPMENT.md#reference-settings) for
 all settings used to reproduce measured results.
@@ -183,8 +187,9 @@ The combined benchmark observes cross-run agreement; identical
 results on a finite sample do not prove unconditional sequence identity.
 The reviewed model families are Qwen3, Qwen3-MoE and Llama with supported
 head layout. Tied embeddings, BF16 and M>16 are new experimental coverage, not
-validated by the published FP16 benchmark. TP>2 and CUDA Graph allocator-pool sharing
-are not supported. Explicit scratch sharing defaults to on for TP1 Lt; TP2 remains opt-in.
+validated by the published FP16 benchmark. TP>2 is experimental and supports
+the greedy speculative target path. Explicit scratch sharing defaults to on for
+TP1 Lt and is opt-in for multi-GPU paths.
 The dynamic serving path leaves scheduling and caching options intact; their
 interaction with the adapter requires hardware validation.
 

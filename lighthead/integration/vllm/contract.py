@@ -1,17 +1,17 @@
 """Fail closed; only explicitly reviewed neutral model families."""
 CLASSES={'qwen3':('qwen3','Qwen3ForCausalLM'),'qwen3_moe':('qwen3_moe','Qwen3MoeForCausalLM'),'llama':('llama','LlamaForCausalLM')}
 
-def validate_config(c):
+def validate_config(c, *, require_vocab_alignment=True):
     if c.get('model_type') not in CLASSES:raise ValueError('unsupported model type')
     n,d=int(c['vocab_size']),int(c['hidden_size'])
-    if n%128 or d%256 or n<4096 or d<256:raise ValueError('unsupported aligned head geometry')
+    if (require_vocab_alignment and n%128) or d%256 or n<4096 or d<256:raise ValueError('unsupported aligned head geometry')
     if c.get('architectures') and c['architectures']!=[CLASSES[c['model_type']][1]]:raise ValueError('unexpected architecture')
     return n,d
 
-def model_class_ok(model,hf):
+def model_class_ok(model,hf, *, require_vocab_alignment=True):
     import importlib
     try:
-        validate_config(hf.to_dict());module,name=CLASSES[hf.model_type]
+        validate_config(hf.to_dict(),require_vocab_alignment=require_vocab_alignment);module,name=CLASSES[hf.model_type]
         cls=getattr(importlib.import_module('vllm.model_executor.models.'+module),name)
     except (AttributeError,ImportError,ValueError,KeyError,TypeError):return False
     return type(model) is cls

@@ -61,13 +61,15 @@ VLLM_PLUGINS=lighthead LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1 \
   vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --max-num-seqs 16
 ```
 
-FP16 acceleration supports TP=1 and TP=2. For experimental BF16 at TP=1,
+Ordinary FP16 sampling acceleration supports TP=1 and TP=2. For experimental BF16 at TP=1,
 larger batch shapes, and model compatibility, see the [serving guide](docs/PLUGIN.md).
 
 ### Speculative decoding with EAGLE-3
 
 This example enables LightHead on the target and draft heads at TP=1.
 Use greedy requests (`temperature: 0`) for target acceleration.
+With TP=2 or higher, LightHead can accelerate the greedy target head on
+compatible models. See [multi-GPU serving](docs/PLUGIN.md#speculative-decoding-experimental).
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 VLLM_PLUGINS=lighthead LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1 \

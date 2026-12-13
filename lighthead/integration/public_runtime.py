@@ -18,8 +18,8 @@ def options(tp, max_m=None):
     m=int(os.getenv('LIGHTHEAD_MAX_M','16')) if max_m is None else max_m
     k=int(os.getenv('LIGHTHEAD_TOP_K','20'));s=int(os.getenv('LIGHTHEAD_SEED_COUNT','32'))
     p=f32(float(os.getenv('LIGHTHEAD_TOP_P','0.95')));t=f32(float(os.getenv('LIGHTHEAD_TEMPERATURE','0.6')))
-    if tp not in (1,2) or not (1<=m<=64 and 1<=k<=s<=256 and 0<p<=1 and 0<t<float('inf')):
-        raise ValueError('LightHead requires TP1/2, MAX_M=1..64, 1<=top_k<=seed_count<=256, valid top_p/temperature')
+    if tp<1 or not (1<=m<=64 and 1<=k<=s<=256 and 0<p<=1 and 0<t<float('inf')):
+        raise ValueError('LightHead requires positive TP, MAX_M=1..64, 1<=top_k<=seed_count<=256, valid top_p/temperature')
     if not geometry_ok(m,s):raise ValueError('LightHead seed geometry exceeds 2048')
     requested=os.getenv('LIGHTHEAD_BATCH_SIZES')
     selected=shapes(m,[int(v) for v in requested.split(',')] if requested else None)
@@ -185,7 +185,7 @@ def final_norm(model):
     return model.model.norm.weight
 
 
-def eligible_runner(runner, verification=True, *, model_config=None, validate_model=True):
+def eligible_runner(runner, verification=True, *, model_config=None, validate_model=True, require_vocab_alignment=True):
     """Keep serving settings; the decode guard handles actual eligible steps."""
     from lighthead.integration.vllm.contract import validate_config
     import torch
@@ -201,7 +201,7 @@ def eligible_runner(runner, verification=True, *, model_config=None, validate_mo
             if not verification and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction:return 'BF16 reduced-precision reduction incompatible with RN assumptions',None
         if not verification and getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',False):return 'FP16 accumulation incompatible with RN assumptions',None
         if validate_model:
-            validate_config(model_config.hf_config.to_dict())
+            validate_config(model_config.hf_config.to_dict(),require_vocab_alignment=require_vocab_alignment)
         m=int(sc.max_num_seqs)
         if m<1:raise ValueError('invalid max_num_seqs')
         return None,m
@@ -249,19 +249,22 @@ def register():
     @functools.wraps(original)
     def lazy(self,*a,**kw):
         from vllm.distributed import get_tensor_model_parallel_world_size,get_pp_group
-        tp=get_tensor_model_parallel_world_size();reason,c=eligible_runner(self,verification=developer)
-        if tp not in (1,2) or get_pp_group().world_size!=1:
+        tp=get_tensor_model_parallel_world_size()
+        spec = getattr(self, 'speculative_config', None)
+        if (tp<1 or get_pp_group().world_size!=1
+                or (tp>2 and (spec is None or developer))):
             print('[LightHead] Stock only: unsupported TP/PP',flush=True);return original(self,*a,**kw)
-        if tp==2:
+        reason,c=eligible_runner(self,verification=developer,
+                                 require_vocab_alignment=not (tp>1 and spec is not None and not developer))
+        if tp>1:
             import torch,torch.distributed as dist
-            if getattr(getattr(self,'model_config',None),'dtype',None)==torch.bfloat16:reason=reason or 'BF16 TP2 wire format not supported'
+            if getattr(getattr(self,'model_config',None),'dtype',None)==torch.bfloat16:reason=reason or 'BF16 sharded head not supported'
             from vllm.distributed import get_tp_group
-            if dist.get_world_size()!=2:
+            if spec is None and dist.get_world_size()!=2:
                 print('[LightHead] Stock only: TP2 needs two world ranks',flush=True);return original(self,*a,**kw)
             flag=torch.tensor([int(reason is None)],device=self.device,dtype=torch.int32)
             dist.all_reduce(flag,group=get_tp_group().device_group)
-            if int(flag.item())!=2:reason=reason or 'peer runner unsupported'
-        spec = getattr(self, 'speculative_config', None)
+            if int(flag.item())!=tp:reason=reason or 'peer runner unsupported'
         if not developer and spec is not None:
             if tp == 1 and reason:
                 from .vllm.speculative import draft_enabled
