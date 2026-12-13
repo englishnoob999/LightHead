@@ -1,0 +1,69 @@
+"""Fail-closed scheduler guard, based on scheduler policy policy but all-M."""
+import struct,math
+
+def f32(x):return struct.unpack('f',struct.pack('f',x))[0]
+
+def effective_parameters(k,p,temp,max_k=None):
+    """Actual finite top-k support needed by the certificate, not a request default.
+
+    Greedy needs only the maximum, including ties. Unlimited stochastic
+    sampling needs the full vocabulary and is not a sparse top-k certificate.
+    The temperature interval keeps every nonzero binary16 value in the normal
+    binary32 range after scaling; adjacent distinct half values are separated
+    by much more than the FP32 division error. Extreme values use Stock.
+    """
+    try:
+        t=f32(float(temp));p=f32(float(p));k=int(k)
+        if t==0.:return (1,1.,0.)
+        if not (math.isfinite(t) and 2.**-80<=t<=2.**80 and 0.<p<=1. and k>=1):return None
+        if max_k is not None and k>max_k:return None
+        return k,p,t
+    except (TypeError,ValueError,OverflowError):return None
+
+def lower_cutoff(lower,k,max_k):
+    """A kth lower endpoint is a certified lower bound on the true kth logit."""
+    return lower.topk(max_k,dim=1,sorted=True).values.gather(1,(k.long()-1).clamp(0,max_k-1)[:,None]).flatten()
+
+def safe(p,k,top_p,temp,dynamic=False):
+    try:
+        params=(effective_parameters(p.top_k,p.top_p,p.temperature) is not None if dynamic else p.top_k==k and f32(p.top_p)==f32(top_p) and f32(p.temperature)==f32(temp) and p.seed is not None)
+        if not(params and p.min_p==0 and p.repetition_penalty==1 and p.frequency_penalty==0 and p.presence_penalty==0 and p.min_tokens==0 and p.logprobs is None and p.prompt_logprobs is None and p.n==1):return False
+        return all(getattr(p,x,None) in (None,[],{},()) for x in ('logit_bias','allowed_token_ids','bad_words','bad_words_token_ids','structured_outputs','guided_decoding','logits_processors','extra_args','logprob_token_ids','thinking_token_budget'))
+    except (AttributeError,TypeError,ValueError,OverflowError):return False
+
+class Policy:
+    def __init__(self,k,p,temp,dynamic=False):self.k=k;self.p=p;self.temp=temp;self.dynamic=dynamic;self.requests={}
+    def update(self,s,*,verification=False):
+        for rid in getattr(s,'finished_req_ids',()) or ():self.requests.pop(rid,None)
+        new=getattr(s,'scheduled_new_reqs',None);cached=getattr(s,'scheduled_cached_reqs',None);counts=getattr(s,'num_scheduled_tokens',None);drafts=getattr(s,'scheduled_spec_decode_tokens',None)
+        if new is None or cached is None or counts is None or drafts is None:return 0
+        for r in new:
+            tokens=getattr(r,'prompt_token_ids',None);self.requests[r.req_id]=(len(tokens) if tokens is not None else None,safe(getattr(r,'sampling_params',None),self.k,self.p,self.temp,self.dynamic))
+        m=len(counts)
+        if new or (drafts and not verification) or not 1<=m<=64:return 0
+        ids=getattr(cached,'req_ids',None);computed=getattr(cached,'num_computed_tokens',None);produced=getattr(cached,'num_output_tokens',None)
+        if any(x is None or len(x)!=m for x in (ids,computed,produced)) or set(ids)!=set(counts):return 0
+        for rid,c,o in zip(ids,computed,produced):
+            prompt,allowed=self.requests.get(rid,(None,False))
+            if not(allowed and prompt is not None and counts[rid]==1+len(drafts.get(rid,())) and c>=prompt and (o>=0 if self.dynamic else o>0)):return 0
+        return sum(counts.values()) if verification else m
+
+def allowed(s,ib,grammar,runner,opt,sampler_type,m,max_k=None):
+    dynamic=max_k is not None
+    try:
+        if (type(s) is not sampler_type or grammar is not None or ib.num_reqs!=m or ib.num_draft_tokens!=0 or len(ib.idx_mapping_np)!=m or (not dynamic and getattr(runner,'batch_sharder',None) is not None) or getattr(runner,'speculator',None) is not None or s.compute_nans or s.return_sampling_mask or s.trace_replay_state is not None or (s.use_flashinfer and not dynamic) or s.use_xpu_sampler):return False
+        if [type(t).__name__ for t in s.logits_processors]!=['LogitBiasState','PenaltiesState','BadWordsState']:return False
+        idx=ib.idx_mapping_np;st=s.sampling_states
+        if len(set(int(i) for i in idx))!=m or s.get_logprobs_dims(idx) is not None:return False
+        for i in idx:
+            i=int(i)
+            if i<0 or (s.thinking_budget_state.enabled and bool(s.thinking_budget_state.use_thinking_budget[i])):return False
+            if float(st.min_p.np[i])!=0.:return False
+            if dynamic:
+                if effective_parameters(st.top_k.np[i],st.top_p.np[i],st.temperature.np[i],max_k) is None:return False
+                if str(getattr(getattr(runner,'model_config',None),'dtype',None))=='torch.bfloat16':
+                    t=float(st.temperature.np[i])
+                    if t!=0. and not 2.**-20<=t<=2.**20:return False
+            elif not(int(st.top_k.np[i])==opt['k'] and f32(st.top_p.np[i])==f32(opt['p']) and f32(st.temperature.np[i])==f32(opt['temperature']) and bool(st.seeds_set[i])):return False
+        return True
+    except (AttributeError,IndexError,TypeError,ValueError,OverflowError):return False

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lighthead"
+version = "0.1.0"
+description = "Progressive residual refinement for reference-compatible LM head inference"
+readme = "README.md"
+requires-python = ">=3.10"
+# GPU dependencies intentionally supplied by the validated vLLM environment.
+# Do not let pip replace its Torch/CUDA/Humming stack.
+
+[project.scripts]
+lighthead = "lighthead.cli:main"
+
+[project.entry-points."vllm.general_plugins"]
+lighthead = "lighthead.integration.bootstrap:register"
+
+[tool.setuptools.packages.find]
+include = ["lighthead*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.cpp", "*.cu", "*.cuh", "*.h", "*.hpp", "*.ptx", "_fixtures/*.txt", "PROOF.md"]

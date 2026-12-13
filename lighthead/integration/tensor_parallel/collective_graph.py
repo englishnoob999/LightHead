@@ -1,0 +1,114 @@
+"""One fixed-shape TP2 CUDA graph: local head -> NCCL gather -> sampler.
+
+No NCCL operation may be inside a conditional node. Both ranks must replay
+THIS collective capture on every live sampler invocation, including bypass.
+Host dispatch of the original distributed fallback happens after one readback.
+"""
+from datetime import timedelta
+from time import perf_counter
+import torch
+import torch.distributed as dist
+from lighthead.integration.graph_runtime.conditional import capture_if
+from .sync_kernels import attach_metadata,decision
+from .sync_wire import rank_major_to_rows
+
+
+def new_graph_group(rank):
+    # Dedicated communicator: avoid mixing vLLM transformer/stock collectives
+    # with a separately captured head collective on the same communicator.
+    if not dist.is_initialized() or dist.get_world_size()!=2 or dist.get_rank()!=rank:
+        raise RuntimeError('single_gather_graph requires exactly two world ranks in vocabulary order')
+    return dist.new_group(ranks=[0,1],backend='nccl',timeout=timedelta(seconds=180))
+
+
+class CollectiveHeadGraph:
+    def __init__(self,path,sampler,group,profile=False):
+        self.path=path;self.sampler=sampler;self.group=group
+        m=path.m;k=path.packet_cap;dev=path.x.device
+        if path.graph is not None or sampler.graph is not None:
+            raise ValueError('construct uncaptured local head and sampler for composite graph')
+        if sampler.sync_rows!=m or sampler.m!=m or sampler.local_cap!=k or sampler.k>k or (sampler.k!=k and not sampler.sync_allow_pad):
+            raise ValueError('fixed M and wire capacity required for collective capture')
+        if dist.get_world_size(group)!=2 or str(dist.get_backend(group))!='nccl':
+            raise RuntimeError('two-rank NCCL group required')
+        self.dynamic=sampler.dynamic;self.m=m;self.k=k;self.width=k+4+(3 if self.dynamic else 0);self.enabled=torch.ones((),device=dev,dtype=torch.bool)
+        self.seeds=torch.zeros(m,device=dev,dtype=torch.int64);self.pos=torch.zeros_like(self.seeds)
+        self.identity=torch.arange(m,device=dev,dtype=torch.int64)
+        self.wire=torch.empty((m,self.width),device=dev,dtype=torch.int64)
+        self.rank_major=torch.empty((2*m,self.width),device=dev,dtype=torch.int64)
+        sampler.packet=self.rank_major;sampler.sync_rank_major=True
+        if self.dynamic:path.runtime_k=sampler.K
+        self.readback=torch.empty(4,device=dev,dtype=torch.int32)
+        self.graph=torch.cuda.CUDAGraph()
+        self.events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if profile else None
+        self.profile_start=torch.cuda.Event(enable_timing=True) if profile else None
+        self.last_profile={}
+        # Warm up exactly the operation sequence that will be captured, on a
+        # non-default stream; initialize NCCL and compile Triton/Humming first.
+        side=torch.cuda.Stream(device=dev);side.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(side):
+            for _ in range(3):self.execute(lambda pred,body:body(),warm=True)
+        torch.cuda.current_stream(dev).wait_stream(side);torch.cuda.synchronize(dev)
+        # All ranks construct this graph exactly once and in the same order.
+        with torch.cuda.graph(self.graph):
+            self.execute(lambda pred,body:capture_if(self.graph,pred,body))
+        self.path.stats.zero_()
+
+    def execute(self,if_body,warm=False):
+        p=self.path;s=self.sampler
+        if self.events:self.events[0].record()
+        packet=p.execute(if_body,warm=warm)
+        if self.events:self.events[1].record()
+        attach_metadata(packet,self.seeds,self.identity,self.pos,self.identity,self.wire,enabled=self.enabled,params=(s.K,s.P,s.temperature) if self.dynamic else None)
+        # Disabled ranks send a zero header AND zero payload, independent of
+        # stale static buffers. The NCCL node is unconditional, even on bypass.
+        if self.events:self.events[2].record()
+        dist.all_gather_into_tensor(self.rank_major,self.wire,group=self.group)
+        if self.events:self.events[3].record()
+        # Decode directly in rank-major layout: no transpose or packet copy.
+        s.execute_deferred(if_body)
+        if self.events:self.events[4].record()
+        decision(s.sync_ready,s.route,p.route,p.packed_count,self.readback)
+        if self.events:self.events[5].record()
+
+    def replay(self,eligible,hidden=None,indices=None,seeds=None,mapping=None,positions=None,*,force_local=False,states=None):
+        t0=perf_counter() if self.events else 0
+        if self.events:self.profile_start.record()
+        self.enabled.fill_(eligible);self.path.force.fill_(force_local or not eligible)
+        if eligible:
+            # Stage dynamic vLLM input addresses outside capture. No host
+            # read or new static graph on shape changes. The source tensors
+            # are consumed on the caller stream before graph launch.
+            if self.dynamic and states is not None:
+                from lighthead.sampling.kernels import stage_request
+                stage_request(hidden,indices,seeds,mapping,positions,self.path.x,self.seeds,self.pos,self.sampler,states)
+            else:
+                torch.index_select(hidden,0,indices,out=self.path.x)
+                self.seeds.copy_(seeds.index_select(0,mapping))
+                self.pos.copy_(positions.index_select(0,indices))
+        t1=perf_counter() if self.events else 0
+        self.graph.replay()
+        t2=perf_counter() if self.events else 0
+        # The only blocking host predicate read on the normal speed path.
+        result=self.readback.tolist()
+        if self.events:
+            t3=perf_counter();e=self.events
+            self.last_profile=dict(zip(('local_head_gpu','metadata_gpu','nccl_gpu','sampler_gpu','decision_gpu'),(a.elapsed_time(b)*1000 for a,b in zip(e,e[1:]))))
+            self.last_profile.update(graph_gpu=e[0].elapsed_time(e[-1])*1000,pre_graph_gpu=self.profile_start.elapsed_time(e[0])*1000,head_span_gpu=self.profile_start.elapsed_time(e[-1])*1000,stage_host=(t1-t0)*1e6,replay_host=(t2-t1)*1e6,readback_wait_host=(t3-t2)*1e6,total_host=(t3-t0)*1e6)
+        return result
+
+    def packet_for_audit(self):
+        return rank_major_to_rows(self.rank_major,self.m,self.width)
+
+    def startup_check(self,x,rank):
+        """Replay the actual collective graph, not an eager surrogate."""
+        ids=self.identity
+        # All ranks execute the same captured graph even for asymmetric tests.
+        # Explicit checks with case IDs avoid rank-dependent branching.
+        for case in range(4):
+            enabled=case>=2 or (case==1 and rank==0)
+            force=case==3 or (case==2 and rank==0)
+            ready,route,local,_=self.replay(enabled,x,ids,self.seeds,ids,self.pos,force_local=force)
+            if ready!=int(case>=2) or route!=3 or (force and local!=0):
+                raise RuntimeError(f'collective graph forced bypass/fallback failed case={case}: {(ready,route,local)}')
+        self.path.force.zero_();self.enabled.fill_(True);self.path.stats.zero_()

@@ -1,0 +1,158 @@
+"""The joint quantization/FP16 top-k seed fitting and seed GEMM route, with directed bounds directed bounds.
+No compact initial-capacity limit; no replacement of the old Humming layout.
+"""
+from types import SimpleNamespace
+import torch
+import torch.nn.functional as F
+import triton as tr
+from lighthead.data.channel_layout.plan import layout
+from lighthead.core.variant.spec import parse_variant
+from lighthead.data.captures.selection import select_seed
+from lighthead.kernels.seed_gather.kernels import seed_gather
+from lighthead.bounds.directed.head import norm
+from lighthead.bounds.screening.kernels import initial_emit,validate_mask,validate_meta,refine_emit
+from lighthead.core.metadata.metadata import DirectedResidualMetadata
+from lighthead.core.metadata.kernels import group_norm,seed_interval,refine_three
+
+from lighthead.core.metadata.head import ProgressiveResidualHead
+
+class NativeRescoreHead(ProgressiveResidualHead):
+    def bind_native(self,backend):
+        if not hasattr(self,'_native_by_m'):self._native_by_m={}
+        if backend.m in self._native_by_m:raise RuntimeError('duplicate native plan')
+        self._native_by_m[backend.m]=backend
+
+    def native_linear(self,x,w):
+        return self._native_by_m[x.shape[0]].linear(x,w)
+
+    def candidate_buffers(self,m,n,dev):
+        workspace=getattr(self,'shared_workspace',None)
+        if workspace is not None:return workspace.candidate_buffers(m,n)
+        zl=torch.empty((m,n),device=dev,dtype=torch.float32);zh=torch.empty_like(zl);lo=torch.empty_like(zl);hi=torch.empty_like(zl)
+        src=torch.empty((m,n),device=dev,dtype=torch.int32);dst=torch.empty_like(src)
+        return zl,zh,lo,hi,src,dst
+
+    def seed_weights(self,capacity,d,x):
+        workspace=getattr(self,'shared_workspace',None)
+        return workspace.gather(capacity,d) if workspace is not None else torch.empty((capacity,d),device=x.device,dtype=x.dtype)
+
+    def approximate(self,x):
+        """Native INT5 projection in the shard-specific channel order."""
+        return self.layers[0](x.index_select(1,self.perm).contiguous())[:,:self.n].contiguous()
+
+    def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None):
+        m,d=x.shape;n=self.n;dev=x.device
+        if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
+        if not 1<=self.sample_k<=seed_count<=min(n,256) or seed_capacity<m*seed_count:raise ValueError('seed geometry')
+        domain_bad=None
+        if x.dtype==torch.bfloat16:
+            from lighthead.bounds.bf16 import sanitize
+            x,domain_bad=sanitize(x)
+        gb=tr.next_power_of_2(self.ng);db=tr.next_power_of_2(d)
+        hp=x.index_select(1,self.perm).contiguous();y=self.layers[0](hp) if approximate_logits is None else approximate_logits
+        if y.dtype!=x.dtype or y.ndim!=2 or y.shape[0]!=m or y.shape[1]<n:raise ValueError('Humming output contract')
+        y=y[:,:n].contiguous();hn=norm(x);bad=torch.zeros(1,device=dev,dtype=torch.int32)
+        an=torch.empty((m,self.ng),device=dev,dtype=torch.float32)
+        group_norm[(self.ng,m)](x,self.inv_diag,self.group_ids,an,bad,d,self.ng,self.group_width,tr.next_power_of_2(self.group_width),num_warps=4,enable_fp_fusion=False)
+        # Restore the hierarchical seed selector for M1 and FP16 top-k seed FP16 topk for M>1.
+        seed=(select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:] if m==1 and self.seed_backend=='hierarchical' else y.topk(seed_count,dim=1).indices).contiguous()
+        sw=self.seed_weights(seed_capacity,d,x)
+        seed_gather[(seed_capacity,)](self.w,seed,sw,n,d,m*seed_count,db,num_warps=4)
+        values=self.native_linear(x,sw)
+        sv=torch.empty((m,seed_count),device=dev,dtype=torch.float32);sl=torch.empty_like(sv);su=torch.empty_like(sv)
+        t=torch.empty(m,device=dev,dtype=torch.float32);sm=torch.zeros((m,n),device=dev,dtype=torch.bool)
+        seed_interval[(m,)](values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),num_warps=4,enable_fp_fusion=False)
+        if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
+        zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
+        ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=torch.zeros_like(ct)
+        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,num_warps=4,enable_fp_fusion=False)
+        initial=ct.clone();stages=[]
+        if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+        if self.pipeline=='split':
+            for p,s,r,_,b,_mul in self.planes:
+                nc.zero_()
+                refine_emit[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,num_warps=self.warps,enable_fp_fusion=False)
+                src,dst=dst,src;ct,nc=nc,ct
+                if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+        else:
+            ps=[p[:3] for p in self.planes];np=len(ps);ps+=ps[-1:]*(3-np)
+            if snapshots:
+                ml=lo.clone();mu=hi.clone();mi=torch.empty_like(src);mc=torch.zeros_like(ct)
+                ml2=lo.clone();mu2=hi.clone();mi2=torch.empty_like(src);mc2=torch.zeros_like(ct)
+            else:ml=mu=mi=mc=ml2=mu2=mi2=mc2=bad
+            refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],self.wn,zl,zh,lo,hi,t,dst,nc,ml,mu,mi,mc,ml2,mu2,mi2,mc2,bad,n,d,self.g,self.ng,self.acc,db,gb,self.ctas,snapshots,np,num_warps=self.warps,enable_fp_fusion=False)
+            if snapshots:
+                stages.append((ml,mu,mc))
+                if np==3:stages.append((ml2,mu2,mc2))
+            src,ct=dst,nc
+            if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+        mask=torch.empty_like(sm);counts=torch.zeros_like(ct)
+        validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,num_warps=4)
+        validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),num_warps=4)
+        return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+
+    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None):
+        m,d=x.shape;n=self.n;dev=x.device
+        if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
+        if not 1<=self.sample_k<=seed_count<=min(n,256) or seed_capacity<m*seed_count:raise ValueError('seed geometry')
+        domain_bad=None
+        if x.dtype==torch.bfloat16:
+            from lighthead.bounds.bf16 import sanitize
+            x,domain_bad=sanitize(x)
+        gb=tr.next_power_of_2(self.ng);db=tr.next_power_of_2(d)
+        hp=x.index_select(1,self.perm).contiguous();y=self.layers[0](hp) if approximate_logits is None else approximate_logits
+        if y.dtype!=x.dtype or y.ndim!=2 or y.shape[0]!=m or y.shape[1]<n:raise ValueError('Humming output contract')
+        y=y[:,:n].contiguous();hn=norm(x);bad=torch.zeros(1,device=dev,dtype=torch.int32)
+        an=torch.empty((m,self.ng),device=dev,dtype=torch.float32)
+        group_norm[(self.ng,m)](x,self.inv_diag,self.group_ids,an,bad,d,self.ng,self.group_width,tr.next_power_of_2(self.group_width),num_warps=4,enable_fp_fusion=False)
+        # Restore the hierarchical seed selector for M1 and FP16 top-k seed FP16 topk for M>1.
+        seed=(select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:] if m==1 and self.seed_backend=='hierarchical' else y.topk(seed_count,dim=1).indices).contiguous()
+        sw=self.seed_weights(seed_capacity,d,x)
+        seed_gather[(seed_capacity,)](self.w,seed,sw,n,d,m*seed_count,db,num_warps=4)
+        values=self.native_linear(x,sw)
+        sv=torch.empty((m,seed_count),device=dev,dtype=torch.float32);sl=torch.empty_like(sv);su=torch.empty_like(sv)
+        t=torch.empty(m,device=dev,dtype=torch.float32);sm=torch.zeros((m,n),device=dev,dtype=torch.bool)
+        seed_interval[(m,)](values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),runtime_k if runtime_k is not None else seed,runtime_k is not None,num_warps=4,enable_fp_fusion=False)
+        if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
+        zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
+        ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=torch.zeros_like(ct)
+        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,num_warps=4,enable_fp_fusion=False)
+        if runtime_k is not None:
+            if if_body is None or not seed_count<=max_k<=n:raise ValueError('dynamic candidate geometry')
+            from lighthead.bounds.screening.kernels import reemit_large
+            def large_k():
+                # kth lower endpoint across all N <= kth true FP16 logit.
+                # Re-use initial intervals, never estimate the cutoff from an
+                # approximate top-k alone. All ties survive the >= comparison.
+                large=runtime_k>seed_count
+                from lighthead.sampling.policy import lower_cutoff
+                kth=lower_cutoff(lo,runtime_k,max_k)
+                t.copy_(torch.where(large,kth,t))
+                bad.bitwise_or_(((runtime_k<1)|(runtime_k>max_k)).any().to(bad.dtype))
+                ct.copy_(torch.where(large,0,ct))
+                reemit_large[(tr.cdiv(n,256),m)](hi,sm,t,runtime_k,src,ct,bad,n,seed_count,256,num_warps=4)
+            if_body((runtime_k>seed_count).any(),large_k)
+        initial=ct.clone();stages=[]
+        if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+        if self.pipeline=='split':
+            for p,s,r,_,b,_mul in self.planes:
+                nc.zero_()
+                refine_emit[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,num_warps=self.warps,enable_fp_fusion=False)
+                src,dst=dst,src;ct,nc=nc,ct
+                if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+        else:
+            ps=[p[:3] for p in self.planes];np=len(ps);ps+=ps[-1:]*(3-np)
+            if snapshots:
+                ml=lo.clone();mu=hi.clone();mi=torch.empty_like(src);mc=torch.zeros_like(ct)
+                ml2=lo.clone();mu2=hi.clone();mi2=torch.empty_like(src);mc2=torch.zeros_like(ct)
+            else:ml=mu=mi=mc=ml2=mu2=mi2=mc2=bad
+            refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],self.wn,zl,zh,lo,hi,t,dst,nc,ml,mu,mi,mc,ml2,mu2,mi2,mc2,bad,n,d,self.g,self.ng,self.acc,db,gb,self.ctas,snapshots,np,num_warps=self.warps,enable_fp_fusion=False)
+            if snapshots:
+                stages.append((ml,mu,mc))
+                if np==3:stages.append((ml2,mu2,mc2))
+            src,ct=dst,nc
+            if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+        mask=torch.empty_like(sm);counts=torch.zeros_like(ct)
+        validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,num_warps=4)
+        validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),num_warps=4)
+        return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)

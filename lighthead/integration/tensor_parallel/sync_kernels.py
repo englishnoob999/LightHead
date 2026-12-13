@@ -1,0 +1,101 @@
+"""GPU metadata codec; no GEMM changes. The gather remains outside IF nodes."""
+import torch
+import triton as tr
+import triton.language as tl
+
+@tr.jit
+def attach(Packet, Seeds, Mapping, Positions, Indices, Out, Enabled,
+           M:tl.constexpr, K:tl.constexpr, B:tl.constexpr, HAS_ENABLED:tl.constexpr, PK=None, PP=None, PT=None, DYNAMIC:tl.constexpr=False):
+    r=tl.program_id(0);j=tl.arange(0,B);w=K+4+(3 if DYNAMIC else 0)
+    active=r<M
+    if HAS_ENABLED:active=active&tl.load(Enabled)
+    v=tl.load(Packet+r*(K+1)+j,active&(j<=K),0)
+    req=tl.load(Mapping+r,active,0).to(tl.int64)
+    idx=tl.load(Indices+r,active,0).to(tl.int64)
+    seed=tl.load(Seeds+req,active,0).to(tl.int64)
+    pos=tl.load(Positions+idx,active,0).to(tl.int64)
+    v=tl.where(j==K+1,tl.where(active,M,0),v)
+    v=tl.where(j==K+2,seed,v);v=tl.where(j==K+3,pos,v)
+    if DYNAMIC:
+        k=tl.load(PK+r,active,0).to(tl.int64)
+        p=tl.load(PP+r,active,0.).to(tl.int32,bitcast=True).to(tl.int64)
+        t=tl.load(PT+r,active,0.).to(tl.int32,bitcast=True).to(tl.int64)
+        v=tl.where(j==K+4,k,tl.where(j==K+5,p,tl.where(j==K+6,t,v)))
+    tl.store(Out+r*w+j,v,j<w)
+
+@tr.jit
+def unpack(Packet,Keys,Values,Seeds,Pos,Bad,NotReady,
+           N:tl.constexpr,K:tl.constexpr,M:tl.constexpr,B:tl.constexpr,RANK_MAJOR:tl.constexpr,TOPK:tl.constexpr,ALLOW_PAD:tl.constexpr,DYNAMIC:tl.constexpr=False):
+    r=tl.program_id(0);j=tl.arange(0,B);w=K+4+(3 if DYNAMIC else 0)
+    if RANK_MAJOR:
+        base=Packet+r*w;rank_stride=M*w
+    else:
+        base=Packet+r*2*w;rank_stride=w
+    m0=tl.load(base+K+1);m1=tl.load(base+rank_stride+K+1)
+    s0=tl.load(base+K+2);s1=tl.load(base+rank_stride+K+2)
+    p0=tl.load(base+K+3);p1=tl.load(base+rank_stride+K+3)
+    ready=(m0==M)&(m1==M)&(s0==s1)&(p0==p1)
+    if DYNAMIC:
+        required=tl.load(base+K+4).to(tl.int32)
+        ready=ready&(required>=1)&(required<=K)
+        for field in tl.static_range(4,7):
+            ready=ready&(tl.load(base+K+field)==tl.load(base+rank_stride+K+field))
+    else:required=TOPK
+    if ~ready:tl.atomic_or(NotReady,1,sem='relaxed')
+    tl.store(Seeds+r,s0);tl.store(Pos+r,p0)
+    rnk=j//K;slot=j%K;active=j<2*K
+    status=tl.load(base+rnk*rank_stride,active,0)
+    q=tl.load(base+rnk*rank_stride+slot+1,active,0)
+    key=q>>16;v=(q&65535).to(tl.int16).to(tl.float16,bitcast=True).to(tl.float32)
+    # Full/support wires may contain sentinel padding, but each shard must
+    # still contain at least TOPK valid candidates.
+    valid=(key>=rnk*(N//2))&(key<(rnk+1)*(N//2))&(tl.abs(v)<float('inf'))
+    if ALLOW_PAD:
+        pad=(key==N)&(v==-float('inf'))
+        wellformed=(tl.sum((active&(rnk==0)&valid).to(tl.int32),0)>=required)&(tl.sum((active&(rnk==1)&valid).to(tl.int32),0)>=required)&(tl.sum((active&((status!=1)|~(valid|pad))).to(tl.int32),0)==0)
+    else:
+        wellformed=tl.sum((active&((status!=1)|~valid)).to(tl.int32),0)==0
+    if (~ready)|~wellformed:
+        tl.atomic_or(Bad,1,sem='relaxed')
+    tl.store(Keys+r*2*K+j,tl.where(valid,key,N).to(tl.int32),active)
+    tl.store(Values+r*2*K+j,tl.where(valid,v,-float('inf')),active)
+
+
+def attach_metadata(packet,seeds,mapping,positions,indices,out,enabled=None,params=None):
+    m,width=packet.shape;k=width-1;w=k+4+(3 if params is not None else 0)
+    if out.shape[1]!=w or out.shape[0]<m:raise ValueError('sync wire shape')
+    extra=(*params,True) if params is not None else ()
+    attach[(out.shape[0],)](packet,seeds,mapping,positions,indices,out,packet if enabled is None else enabled,m,k,tr.next_power_of_2(w),enabled is not None,*extra,num_warps=1)
+    return out
+
+
+def decode_sync(packet,keys,values,seeds,pos,n,k,rank_major=False,topk=None,allow_pad=False,params=None):
+    m=keys.shape[0];w=k+4+(3 if params is not None else 0)
+    if rank_major and tuple(packet.shape)!=(2*m,w):raise ValueError('rank-major packet geometry')
+    bad=torch.zeros((),device=packet.device,dtype=torch.int32)
+    not_ready=torch.zeros_like(bad)
+    unpack[(m,)](packet,keys,values,seeds,pos,bad,not_ready,n,k,m,tr.next_power_of_2(2*k),rank_major,k if topk is None else topk,allow_pad,params is not None,num_warps=4)
+    return bad==0,not_ready==0
+
+
+@tr.jit
+def select_route(HeadGood,Good,Reason,Route,M:tl.constexpr,B:tl.constexpr):
+    i=tl.arange(0,B)
+    head=tl.load(HeadGood)
+    good=tl.load(Good+i,i<M,True)
+    reason=tl.load(Reason+i,i<M,0)
+    malformed=tl.sum(((i<M)&(reason==4)).to(tl.int32),0)>0
+    accepted=tl.sum(((i<M)&~good).to(tl.int32),0)==0
+    route=tl.where(~head,3,tl.where(malformed,4,tl.where(accepted,0,2)))
+    tl.store(Route,route)
+
+@tr.jit
+def pack_decision(Ready,Route,LocalRoute,Union,Out):
+    tl.store(Out,tl.load(Ready).to(tl.int32))
+    tl.store(Out+1,tl.load(Route).to(tl.int32))
+    tl.store(Out+2,tl.load(LocalRoute).to(tl.int32))
+    tl.store(Out+3,tl.load(Union).to(tl.int32))
+
+def decision(ready,route,local_route,union,out):
+    pack_decision[(1,)](ready,route,local_route,union,out,num_warps=1)
+    return out

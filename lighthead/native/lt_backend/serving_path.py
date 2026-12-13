@@ -1,0 +1,129 @@
+"""Serving-only dynamic sampling path with GPU-local full FP16 fallback.
+The fixed reference graph is unchanged. No host predicate on TP1 replay.
+"""
+from .path import *
+
+@tr.jit
+def draft_argmax(Keys, Values, Targets, Tokens, Bad, N:tl.constexpr,
+                 CAP:tl.constexpr, BLOCK:tl.constexpr):
+    row = tl.program_id(0)
+    column = tl.arange(0, BLOCK)
+    source = tl.load(Keys + row * CAP + column, column < CAP, N)
+    valid = (source >= 0) & (source < N)
+    value = tl.load(Values + row * CAP + column, valid, -float("inf")).to(tl.float32)
+    target = tl.load(Targets + source, valid, 2147483647)
+    maximum = tl.max(value, 0)
+    # The stock sampler resolves a tie in target-vocabulary order.
+    winner = tl.min(tl.where(valid & (value == maximum), target, 2147483647), 0)
+    if winner == 2147483647:
+        tl.atomic_or(Bad, 1, sem="relaxed")
+    tl.store(Tokens + row, winner)
+
+
+class DynamicServingPath(DynamicCapacityPath):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None):
+        if not dynamic:raise ValueError("dynamic serving only")
+        self.policy=policy;self.layout=layout;self.dynamic=True
+        if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
+        self.active_caps=sorted(set(caps if enabled is None else enabled))
+        if not self.active_caps:raise ValueError('no enabled capacity')
+        self.capmax=max(self.active_caps);m=x.shape[0];n=head.n;dev=x.device
+        self.legacy=True;self.head_only=False
+        self._keys={c:torch.full((m,c),n,device=dev,dtype=torch.int32) for c in self.active_caps}
+        self._values={c:torch.full((m,c),-torch.inf,device=dev,dtype=x.dtype) for c in self.active_caps}
+        self.greedy_logits = greedy_logits
+        self.draft_targets = draft_targets
+        self.stock_draft_tokens = stock_draft_tokens
+        if draft_targets is not None:
+            self.draft_tokens = torch.empty(m, device=dev, dtype=torch.int64)
+        if greedy_logits:
+            self.greedy_k = torch.ones(m, device=dev, dtype=torch.int32)
+        else:
+            self.samplers={c:BatchSampler(m,n,c,dev,head.sample_k,p,temp,fp64,dynamic=dynamic,dtype=x.dtype) for c in self.active_caps}
+            self.sampler=self.samplers[self.capmax]
+            self._materializers={c:s.materialize for c,s in self.samplers.items()}
+            # Only capacity-dependent scaled buffers differ. The native sampler and
+            # final output are common, including RNG state and temperature.
+            for s in self.samplers.values():
+                for name in ('mapping','seeds','pos','temperature','K','P','filtered','threshold','good','reason','force','token','route'):
+                    setattr(s,name,getattr(self.sampler,name))
+            self.sampler.materialize=lambda keys:self._materializers[self.audit_capacity()](keys)
+        self.enabled=torch.ones(len(self.active_caps),device=dev,dtype=torch.bool)
+        self.route_counts=torch.zeros(5,device=dev,dtype=torch.int64)
+        self.capacity_counts=torch.zeros(len(caps)+1,device=dev,dtype=torch.int64)
+        self.capacity_fast_counts=torch.zeros_like(self.capacity_counts)
+        self.candidate_sum=torch.zeros(1,device=dev,dtype=torch.int64);self.candidate_max=torch.zeros_like(self.candidate_sum)
+        BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph)
+        self.reset_stats()
+
+    def execute(self,if_body,warm=False):
+        x=self.x;h=self.head;m=self.m;n=self.n;dev=x.device;capmax=self.capmax
+        samp = None if self.greedy_logits else self.sampler
+        runtime_k = self.greedy_k if self.greedy_logits else samp.K
+        full_linear=F.linear
+        # The original seed GEMM has its own independently qualified shape.
+        # Final capacity may be smaller than M*seed_count when rows overlap.
+        s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,runtime_k=runtime_k,max_k=capmax,if_body=if_body);self.state=s;bad=s['bad'].clone();self.bad=bad
+        self.route.zero_();self.used_capacity.zero_()
+        if samp is not None:
+            samp.route.zero_();samp.reason.fill_(3)
+        ui=torch.empty(capmax,device=dev,dtype=torch.int32);uc=torch.zeros(1,device=dev,dtype=torch.int32)
+        if m==1:pack_final[(tr.cdiv(capmax,128),)](s['seed'],s['terminal_lists'][0],s['terminal'],s['mask'],ui,uc,bad,n,self.seed_count,capmax,128,num_warps=4)
+        else:union_compact[(tr.cdiv(n,256 if m<=16 else 64),)](s['mask'],ui,uc,bad,n,m,tr.next_power_of_2(m),capmax,256 if m<=16 else 64,num_warps=4)
+        self.packed_ids=ui;self.packed_count=uc
+        flags=torch.empty(len(self.active_caps),device=dev,dtype=torch.bool)
+        plan[(1,)](uc,s['ok'],self.force,bad,self.enabled,flags,n,tuple(self.active_caps),num_warps=1)
+        # All GPU conditions are flat, not nested CUDA conditional graphs.
+        for i,c in enumerate(self.active_caps):
+            def head_branch(c=c):
+                keys=self._keys[c];valsout=self._values[c]
+                if m==1 and self.policy=='qualified':
+                    vals=h.native_linear(x,self.gather(s['terminal_lists'][0],s['terminal'],c,bad))
+                    pack_m1[(tr.cdiv(c,128),)](s['seed'],s['seed_values'],s['terminal_lists'][0],s['terminal'],vals,keys,valsout,bad,n,self.seed_count,c,c,128,num_warps=4)
+                else:
+                    vals=h.native_linear(x,self.gather(ui,uc,c,bad))
+                    if self.policy=='interval':native_rows[(c,m)](x,h.w,h.wn,s['hn'],ui,uc,s['mask'],vals,bad,bad,bad,n,self.d,c,h.acc,tr.next_power_of_2(self.d),False,True,num_warps=4,enable_fp_fusion=False)
+                    pack_union[(tr.cdiv(c,128),m)](ui,uc,vals,s['mask'],keys,valsout,bad,n,c,c,128,num_warps=4)
+                self.route.fill_(1);self.used_capacity[0].fill_(c)
+                if self.draft_targets is not None:
+                    draft_argmax[(m,)](
+                        keys, valsout, self.draft_targets, self.draft_tokens, bad,
+                        n, c, tr.next_power_of_2(c), num_warps=4,
+                    )
+                    return
+                if self.greedy_logits:
+                    # Candidate screening retains every possible maximum, including ties.
+                    self.y.fill_(-torch.inf)
+                    sk.scatter[(tr.cdiv(c,128),m)](keys,valsout,self.y,n,c,128,num_warps=4)
+                    return
+                if len(self.active_caps)==1:return # use original one-cap sampler below
+                q=self.samplers[c];q.scaled.copy_(valsout)
+                # A pack failure never reaches the compact sampler as a valid head.
+                q.certify_and_draw(keys,(bad[0]==0).reshape(()))
+            if_body(flags[i],head_branch)
+        def fallback():
+            if self.draft_targets is not None:
+                self.draft_tokens.copy_(self.stock_draft_tokens(x))
+            elif self.greedy_logits:
+                self.y.copy_(full_linear(x,h.w))
+            self.route.zero_();self.used_capacity.zero_()
+        flag=torch.empty((),device=dev,dtype=torch.bool);fallback_flag[(1,)](self.route,bad,flag,num_warps=1);if_body(flag,fallback)
+        if self.draft_targets is not None:
+            return self.draft_tokens
+        if self.greedy_logits:
+            return self.y
+        head_good=self.route==1
+        if len(self.active_caps)==1:
+            c=self.active_caps[0]
+            samp.scaled.copy_(self._values[c])
+            samp.certify_and_draw(self._keys[c],head_good)
+        # The compact sampler owns eligible requests, including fallback. A
+        # rejected certificate never returns an uninitialized/stale token.
+        # Keep the original route for accounting. All fallback work stays in
+        # a GPU conditional node; no Qrita/FlashInfer global patch is needed.
+        def full_fallback():
+            self.y.copy_(full_linear(x,h.w))
+            return self.y
+        samp.finish_dynamic(head_good,full_fallback,if_body)
+        account[(1,)](samp.route,self.used_capacity,uc,self.route_counts,self.capacity_counts,self.capacity_fast_counts,self.candidate_sum,self.candidate_max,tuple(self.native),num_warps=1)
+        return samp.token

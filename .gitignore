@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.env
+.venv/
+.pytest_cache/
+build/
+dist/
+cache/
+third_party/
+runs/
+eval*/
+*.pt
+*.safetensors
+*.so
+models/
+
+# Local build and evaluation artifacts
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+*.log
+*.tar.gz
+*.whl
+.DS_Store

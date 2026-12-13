@@ -1,0 +1,294 @@
+"""Opt-in serving startup. No workloads, E2E audit, or performance search.
+Native qualification is empirical and separate from research audit evidence.
+"""
+import hashlib
+import atexit
+import shutil
+import json
+import os
+import tempfile
+from pathlib import Path
+from lighthead.sampling.policy import f32
+from lighthead.integration.shape_policy import shapes,geometry_ok
+
+_registered=False
+
+
+def options(tp, max_m=None):
+    m=int(os.getenv('LIGHTHEAD_MAX_M','16')) if max_m is None else max_m
+    k=int(os.getenv('LIGHTHEAD_TOP_K','20'));s=int(os.getenv('LIGHTHEAD_SEED_COUNT','32'))
+    p=f32(float(os.getenv('LIGHTHEAD_TOP_P','0.95')));t=f32(float(os.getenv('LIGHTHEAD_TEMPERATURE','0.6')))
+    if tp not in (1,2) or not (1<=m<=64 and 1<=k<=s<=256 and 0<p<=1 and 0<t<float('inf')):
+        raise ValueError('LightHead requires TP1/2, MAX_M=1..64, 1<=top_k<=seed_count<=256, valid top_p/temperature')
+    if not geometry_ok(m,s):raise ValueError('LightHead seed geometry exceeds 2048')
+    requested=os.getenv('LIGHTHEAD_BATCH_SIZES')
+    selected=shapes(m,[int(v) for v in requested.split(',')] if requested else None)
+    cache=Path(os.getenv('LIGHTHEAD_CACHE_DIR',str(Path(os.getenv('XDG_CACHE_HOME',str(Path.home()/'.cache')))/'lighthead'))).expanduser().resolve()
+    cache.mkdir(parents=True,exist_ok=True)
+    diag=os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR');root=Path(diag or tempfile.mkdtemp(prefix='runtime-',dir=cache)).resolve();root.mkdir(parents=True,exist_ok=True)
+    if not diag:atexit.register(shutil.rmtree,root,ignore_errors=True)
+    mode='stock' if diag and os.getenv('LIGHTHEAD_DEV_REFERENCE')=='1' else 'speed'
+    cfg=dict(public_startup=True,mode=mode,root=str(root),cache_dir=str(cache/'native_startup'),asset_cache=str(cache/'assets'),batch_sizes=selected,variant='progressive_int5',bound_group=256,ctas=512,warps=4,pipeline='optimized',seed_backend='hierarchical',policy='qualified',seed_count=s,sampler=dict(k=k,p=p,temperature=t),probes=8,assume_native_rn=True,assume_humming_rn=True,capacity_policy='all',dynamic_capacity=True,lt_native=True,lt_workspace_mib=4,lt_full_algos=32,humming_tune=False,humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuning_plan=None,tuning_plan_sha='humming_default_heuristics',dispatch_plan=None,dispatch_plan_sha=None,linear_backend='runtime',strategy='full_gather_graph',adaptive_capacity=True,capacity=1024,wire_capacity=32,profile=False,workspace_mib=4,full_algos=32)
+
+    cfg['serving_dynamic']=not bool(diag)
+    workspace=os.getenv('LIGHTHEAD_SHARE_WORKSPACE')
+    if workspace not in (None,'0','1'):raise ValueError('LIGHTHEAD_SHARE_WORKSPACE must be 0 or 1')
+    from lighthead.native.lt_backend.workspace import resolve_workspace
+    cfg['share_workspace']=resolve_workspace({'0':'private','1':'shared',None:None}[workspace],tp)=='shared'
+    if os.getenv('LIGHTHEAD_DEV_FULL_AUDIT')=='1':
+        if not diag or tp!=1 or mode!='speed':
+            raise ValueError('full head audit requires TP1 diagnostic speed path')
+        cfg['dev_full_audit']=True
+    if tp==2:
+        # Match the measured reference full-gather geometry by default. Keep
+        # adaptive capacity available as an explicit performance experiment.
+        cfg['tp2_capacity_policy']=os.getenv('LIGHTHEAD_TP2_CAPACITY_POLICY','reference')
+        cfg['tp2_capacity_override']=int(os.getenv('LIGHTHEAD_TP2_CAPACITY','0'))
+        cfg['tp2_assets_override']=os.getenv('LIGHTHEAD_DEV_TP2_ASSETS') if diag else None
+        cfg['profile']=bool(diag and os.getenv('LIGHTHEAD_DEV_TP_PROFILE')=='1')
+        if cfg['tp2_capacity_policy'] not in ('reference','adaptive') or cfg['tp2_capacity_override'] not in (0,64,96,128,192,256,384,512,768,1024,1536,2048):
+            raise ValueError('invalid TP2 capacity policy or override')
+        if cfg['tp2_capacity_override'] and cfg['tp2_capacity_override']<max(k,max(selected)*s):
+            raise ValueError('TP2 capacity override must fit the largest seed union')
+        cfg['adaptive_capacity']=cfg['tp2_capacity_policy']=='adaptive' and not cfg['tp2_capacity_override']
+        cfg['capacity']=cfg['tp2_capacity_override'] or (256 if m==1 and not cfg['adaptive_capacity'] else 1024)
+    return cfg
+
+
+def capacities(m,seed_count,k,tp,*,hint=None):
+    # Performance hints only. No padding M. Overflow goes to exact fallback.
+    from lighthead.native.lt_backend.gate import geometry
+    grid=geometry(4096,k,seed_count,m,limit=4096 if tp==1 and m>16 else 2048)
+    if hint is None:hint=(192 if m==1 else 256 if m==2 else 384 if m<=6 else 512 if m<=8 else 1024 if m<=16 else 2048 if m<=32 else 4096) if tp==1 else (256 if m<=2 else 512 if m<=8 else 1024 if m<=16 else 2048)
+    seed=next(c for c in grid if c>=m*seed_count)
+    final=next(c for c in grid if c>=max(hint,seed,k))
+    return sorted({seed,final}),final
+
+
+def tp2_capacities(m,cfg):
+    # The reference dynamic benchmark used cap=1024 for every M. C=1
+    # also has independent measured evidence for a smaller cap=256.
+    # These are reproducible presets, not a claim of optimality on every GPU.
+    override=cfg.get('tp2_capacity_override',0)
+    policy=cfg.get('tp2_capacity_policy','reference')
+    hint=override or ((256 if max(cfg['batch_sizes'])==1 else 1024 if m<=16 else 2048) if policy=='reference' else None)
+    return capacities(m,cfg['seed_count'],cfg['sampler']['k'],2,hint=hint)
+
+
+def cache_key(data):
+    return hashlib.sha256(json.dumps(data,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+
+
+def asset_for(w,norm,wh,root):
+    """Weight-only rankings from the actual loaded shard; no tokenizer/prompt capture."""
+    import torch
+    from lighthead.data.channel_layout.prepare import build
+    from lighthead.utils.common import sha
+    n,d=w.shape;norm=norm.detach().flatten().cpu().contiguous()
+    if norm.numel()!=d or not bool(torch.isfinite(norm).all()):raise ValueError('unsupported final norm')
+    sources=Path(__file__).resolve().parents[1]
+    files=sorted(p for folder in ('data/channel_layout','quantization/base','data/norm_weights') for p in (sources/folder).glob('*.py'))
+    key=cache_key(dict(schema=1,weight=wh,norm=hashlib.sha256(norm.view(torch.uint8).numpy().tobytes()).hexdigest(),shape=[n,d],dtype=str(norm.dtype),sources={str(p.relative_to(sources)):sha(p) for p in files},torch=str(torch.__version__)))
+    root=Path(root);root.mkdir(parents=True,exist_ok=True);p=root/(key+'.pt')
+    meta=dict(n=n,k=d,vocab=n,dtype=str(w.dtype),sha256_fp16=wh)
+    if p.is_file():
+        try:
+            a=torch.load(p,map_location='cpu',weights_only=True)
+            if a.get('public_asset_key')==key and a.get('data_free') is True and a.get('meta')==meta:
+                print('[LightHead] weight asset cache hit',p,flush=True);return p,a
+        except (OSError,ValueError,RuntimeError,KeyError,TypeError):pass
+    a=build(w,meta,norm,[],[],128,1024,42);a['public_asset_key']=key
+    fd,name=tempfile.mkstemp(dir=root,prefix=key+'.',suffix='.tmp');os.close(fd)
+    try:torch.save(a,name);os.replace(name,p)
+    finally:Path(name).unlink(missing_ok=True)
+    print('[LightHead] weight asset saved',p,flush=True);return p,a
+
+
+def native_key(key,m,caps):
+    return cache_key(dict(schema='startup-native-v2',fingerprint=key,m=m,caps=caps))
+
+
+def recoverable_native(e):
+    # Do not continue after CUDA launch/device errors or OOM.
+    return isinstance(e,RuntimeError) and str(e).startswith(('cached Lt','cached full Lt','stock projection mismatch','stock eager/graph mismatch','no full strict Lt descriptor','conditional Lt false branch executed'))
+
+
+def _native_caps(q,m,caps,seed_count,final):
+    from lighthead.native.lt_backend.native_record import validate_native_record
+    from lighthead.native.lt_backend.gate import validated_caps
+    validate_native_record(q,m)
+    if not isinstance(q.get('stock_kernels'),list) or not q['stock_kernels']:
+        raise RuntimeError('empty Native stock kernel signature')
+    z=validated_caps(q,m,caps,seed_count,'all')
+    return z if final in z and any(c>=m*seed_count for c in z) else []
+
+
+def _native_entry(root,key,m,caps,seed_count,final):
+    path=Path(root)/(native_key(key,m,caps)+'.json')
+    try:
+        entry=json.loads(path.read_text());q=entry['qualification']
+        if entry['key']!=native_key(key,m,caps) or entry.get('schema')!='startup-native-v2':raise ValueError('identity')
+        native=_native_caps(q,m,caps,seed_count,final)
+        if not native:raise ValueError('ineligible cached shape')
+        return path,q,native
+    except (OSError,ValueError,KeyError,TypeError,RuntimeError):
+        return path,None,[]
+
+
+def prime_native(root,key,lib,w,shapes,seed_count,probes,budget,algos):
+    """Batch all cache misses before creating any persistent Head graphs."""
+    from .native_qualify_worker import qualify_isolated
+    missing={m:caps for m,(caps,final) in shapes.items()
+             if _native_entry(root,key,m,caps,seed_count,final)[1] is None}
+    if not missing:return {}
+    return qualify_isolated(root,lib,w,missing,seed_count,probes,budget,algos)
+
+
+def native_startup(root,key,lib,w,m,caps,seed_count,probes,stock,budget,algos,final,prepared=None,*,scratch=None):
+    """Cold and warm paths both restore; profiling is always out of process.
+
+    Cache records are committed only after the actual serving projection and
+    imported descriptor pass fresh live checks. Failed shapes remain Stock.
+    """
+    from lighthead.native.lt_backend.native import restore
+    from .native_qualify_worker import qualify_isolated
+    from lighthead.integration.graph_runtime.dispatch_cache import atomic_json
+    path,q,native=_native_entry(root,key,m,caps,seed_count,final)
+    if q is not None:
+        try:
+            b,checks=restore(lib,w,m,native,q,seed_count,probes,stock,budget,algos,verify_stock=True,**({'scratch':scratch} if scratch is not None else {}))
+            return b,q,native,True,checks
+        except RuntimeError as e:
+            if not recoverable_native(e):raise
+            print(f'[LightHead] M={m} Native cache requalification: {e}',flush=True);path.unlink(missing_ok=True)
+    if prepared is not None and m in prepared:
+        q=prepared[m]
+    else:
+        q=qualify_isolated(root,lib,w,{m:caps},seed_count,probes,budget,algos)[m]
+    if q is None:return None,None,[],False,[]
+    native=_native_caps(q,m,caps,seed_count,final)
+    if not native:return None,q,[],False,[]
+    try:
+        b,checks=restore(lib,w,m,native,q,seed_count,probes,stock,budget,algos,verify_stock=True,**({'scratch':scratch} if scratch is not None else {}))
+    except RuntimeError as e:
+        if not recoverable_native(e):raise
+        print(f'[LightHead] M={m} Stock only: isolated Native recheck failed: {e}',flush=True)
+        return None,q,[],False,[]
+    try:
+        atomic_json(path,dict(schema='startup-native-v2',key=native_key(key,m,caps),qualification=q))
+        return b,q,native,False,checks
+    except BaseException:
+        b.close();raise
+
+
+def final_norm(model):
+    return model.model.norm.weight
+
+
+def eligible_runner(runner, verification=True, *, model_config=None, validate_model=True):
+    """Keep serving settings; the decode guard handles actual eligible steps."""
+    from lighthead.integration.vllm.contract import validate_config
+    import torch
+    model_config = runner.model_config if model_config is None else model_config
+    try:
+        sc=getattr(runner,'scheduler_config',None) or runner.vllm_config.scheduler_config
+        if verification and sc.async_scheduling is not False:return 'verification requires synchronous scheduling',None
+        cc=getattr(runner,'cache_config',None) or getattr(getattr(runner,'vllm_config',None),'cache_config',None)
+        if verification and getattr(cc,'enable_prefix_caching',None) is not False:return 'verification requires disabled prefix caching',None
+        if model_config.dtype not in (torch.float16,torch.bfloat16):return 'FP16/BF16 head required',None
+        if model_config.dtype==torch.bfloat16:
+            if os.getenv('LIGHTHEAD_EXPERIMENTAL_BF16')!='1':return 'BF16 requires LIGHTHEAD_EXPERIMENTAL_BF16=1',None
+            if not verification and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction:return 'BF16 reduced-precision reduction incompatible with RN assumptions',None
+        if not verification and getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',False):return 'FP16 accumulation incompatible with RN assumptions',None
+        if validate_model:
+            validate_config(model_config.hf_config.to_dict())
+        m=int(sc.max_num_seqs)
+        if m<1:raise ValueError('invalid max_num_seqs')
+        return None,m
+    except (AttributeError,TypeError,ValueError,KeyError) as e:return str(e),None
+
+
+# The numerical experiment requires the same deterministic settings in both
+# engines. Serving only requires a compatible local projection and sampler.
+# The native qualification fingerprints the actual cuBLAS environment and
+# rechecks imported descriptors against that projection.
+VERIFICATION_ENV={'VLLM_USE_FLASHINFER_SAMPLER':'0',
+                  'CUBLAS_WORKSPACE_CONFIG':':4096:8',
+                  'VLLM_MARLIN_USE_ATOMIC_ADD':'0'}
+
+
+def setup_environment(developer):
+    if developer:
+        for key,value in VERIFICATION_ENV.items():
+            if os.getenv(key)!=value:
+                raise RuntimeError('LightHead verification requires '+key+'='+value+' before vLLM starts')
+    # Serving deliberately does not change any vLLM/torch environment setting.
+
+
+def register():
+    """Install a lazy hook. TP is discovered from the actual worker, not CLI parsing."""
+    global _registered
+    if _registered:return
+    incompatible=('HS090_CONFIG','HS096_CONFIG','HS098_CONFIG','HS099_CONFIG','HS100_CONFIG','HS101_CONFIG','HS103_CONFIG','HS104_CONFIG','HS120_CONFIG','HS122_CONFIG','HS074_MODE','HS076_CAPTURE','HS088_PREFILL')
+    if any(os.getenv(k) for k in incompatible):raise RuntimeError('LightHead cannot be combined with historical Head hooks')
+    if os.getenv('LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS')!='1':
+        raise RuntimeError('LightHead: explicitly accept conditional RN assumptions; see docs/PLUGIN.md')
+    developer=bool(os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR'))
+    if not os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR'):os.environ.pop('LIGHTHEAD_DIAGNOSTICS_FILE',None)
+    if os.getenv('VLLM_BATCH_INVARIANT') not in (None,'0') or os.getenv('VLLM_HUMMING_INPUT_QUANT_CONFIG'):
+        print('[LightHead] Stock only: unsupported batch-invariant or input-quant override',flush=True);return
+    import vllm
+    if not str(vllm.__version__).startswith('0.34.0'):
+        print('[LightHead] unsupported vLLM version; Stock',flush=True);return
+    setup_environment(developer)
+    os.environ.update(LIGHTHEAD_BASE_MODE='stock',LIGHTHEAD_EXPLICIT_DIAGNOSTICS='1')
+    if developer:os.environ['LIGHTHEAD_FORCE_PYTORCH_SAMPLER']='1'
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    original=GPUModelRunner.load_model
+    import functools
+    @functools.wraps(original)
+    def lazy(self,*a,**kw):
+        from vllm.distributed import get_tensor_model_parallel_world_size,get_pp_group
+        tp=get_tensor_model_parallel_world_size();reason,c=eligible_runner(self,verification=developer)
+        if tp not in (1,2) or get_pp_group().world_size!=1:
+            print('[LightHead] Stock only: unsupported TP/PP',flush=True);return original(self,*a,**kw)
+        if tp==2:
+            import torch,torch.distributed as dist
+            if getattr(getattr(self,'model_config',None),'dtype',None)==torch.bfloat16:reason=reason or 'BF16 TP2 wire format not supported'
+            from vllm.distributed import get_tp_group
+            if dist.get_world_size()!=2:
+                print('[LightHead] Stock only: TP2 needs two world ranks',flush=True);return original(self,*a,**kw)
+            flag=torch.tensor([int(reason is None)],device=self.device,dtype=torch.int32)
+            dist.all_reduce(flag,group=get_tp_group().device_group)
+            if int(flag.item())!=2:reason=reason or 'peer runner unsupported'
+        spec = getattr(self, 'speculative_config', None)
+        if tp == 1 and not developer and spec is not None:
+            from .vllm.speculative import draft_enabled
+
+            if reason and draft_enabled(spec):
+                draft_reason, draft_limit = eligible_runner(
+                    self, verification=False, model_config=spec.draft_model_config,
+                    validate_model=spec.method == 'draft_model',
+                )
+                if draft_reason is None:
+                    reason, c = None, draft_limit
+            if reason is None:
+                c *= 1 + spec.num_speculative_tokens
+        if reason:
+            print('[LightHead] Stock only:',reason,flush=True);return original(self,*a,**kw)
+        maximum=int(os.getenv('LIGHTHEAD_MAX_M','16'))
+        if not 1<=maximum<=64:raise ValueError('LIGHTHEAD_MAX_M must be 1..64')
+        cfg=options(tp,min(c,maximum))
+        # Both original live installers own their runner hook thereafter. No file
+        # based runtime config, benchmark process, or worker extension required.
+        GPUModelRunner.load_model=original
+        if tp==1:
+            from .bootstrap.plugin import install as base_install
+            from .vllm.live import install
+            if os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR'):os.environ['LIGHTHEAD_DIAGNOSTICS_FILE']=str(Path(cfg['root'])/'runtime_diagnostics.json')
+            base_install();install(cfg)
+        else:
+            from .tensor_parallel.live import install
+            install(cfg)
+        return GPUModelRunner.load_model(self,*a,**kw)
+    GPUModelRunner.load_model=lazy;_registered=True
