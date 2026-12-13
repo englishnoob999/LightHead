@@ -210,26 +210,37 @@ subtraction rounding. Native RN/FP32 accumulation and the Humming operand
 contract remain assumptions. This is an experimental extension of the FP16
 proof, not an independently validated proof of arbitrary BF16 arithmetic.
 
-Ordinary serving requires `LIGHTHEAD_EXPERIMENTAL_BF16=1` and workers with
-`torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False`.
-The plugin does not silently change this setting in serving. The reference
-benchmark sets it in both engines. BF16 is not supported with TP2. Unsupported shapes may fail
-qualification and use Vanilla; a benchmark requires actual acceleration, not
-merely matching full-head fallback. Unexpected CUDA failures are fatal.
+BF16 acceleration is available on the TP1 path. Serving requires
+`LIGHTHEAD_EXPERIMENTAL_BF16=1` and
+`torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False`
+in the worker. The plugin leaves that PyTorch setting to the serving
+environment. The reference benchmark sets it in both engines.
 
-### Exact M=32/64
+The LightHead TP2 implementation requires FP16. A BF16 TP=2 engine starts
+with the original vLLM path and receives no LightHead acceleration.
 
-Use `LIGHTHEAD_MAX_M=64` and optionally `LIGHTHEAD_BATCH_SIZES=1,2,4,8,16,32,64`
-in serving, along with a matching `--max-num-seqs 64`. An unlisted exact M
-bypasses LightHead; there is no padding or splitting of the original batch.
-The default max M remains 16. Explicitly requesting 1..64 is possible, but
-requires a separate graph and scratch space for each qualified shape.
-At M=32/64 with seed count 32, TP1 seed/final hints are 1024/2048 and 2048/4096;
-TP2 hints are 1024/2048 and 2048/2048. These are not performance-tuned values.
-The seed union is bounded at 2048. Candidate overflow or a failed certificate
-uses the existing native fallback. Large-M qualification and GPU throughput
-have not been measured yet. The legacy research tools retain their existing
-shape constraints; use the public benchmark and same-state verifier below.
+### Decode batches above 16 rows
+
+`M` is the number of rows entering the LM head for a step. In ordinary
+one-token decode it equals the number of decoding requests. Speculative
+verification can project multiple rows per request, including the bonus-token row.
+
+- The default `LIGHTHEAD_MAX_M=16` selects shapes from M=1 up to the lower
+  of 16 and the engine limit.
+- For ordinary serving with `--max-num-seqs 64`, set `LIGHTHEAD_MAX_M=64`
+  to select M=1–16 plus M=32 and M=64 for qualification.
+- Set `LIGHTHEAD_BATCH_SIZES` to select other exact row counts within the limit.
+  For example, `LIGHTHEAD_BATCH_SIZES=16,24,32,48,64` selects those shapes
+  with `LIGHTHEAD_MAX_M=64` and `--max-num-seqs 64`.
+
+Serving uses the original vLLM head whenever the exact row count is absent
+or fails startup qualification. `--max-num-seqs` still controls scheduler
+capacity independently. Each qualified shape needs a graph and scratch space.
+Driver and kernel qualification can further limit which shapes become available.
+
+With the default 32 seeds, M=64 reaches the 2,048-entry seed-union limit.
+FP16 TP1 fixed-batch tests covered M=32 and M=64. Large-M dynamic serving
+and TP2 performance still need GPU validation.
 
 ### GPU validation commands
 
