@@ -1,0 +1,66 @@
+import unittest
+from types import SimpleNamespace as NS
+from lighthead.sampling.policy import effective_parameters,safe,Policy,allowed,lower_cutoff,f32
+
+def params(k=20,p=.95,t=.6,seed=None):
+    return NS(top_k=k,top_p=p,temperature=t,seed=seed,min_p=0,repetition_penalty=1,frequency_penalty=0,presence_penalty=0,min_tokens=0,logprobs=None,prompt_logprobs=None,n=1)
+
+class DynamicSamplingTests(unittest.TestCase):
+    def test_request_parameters(self):
+        for k,p,t in [(1,1.,.1),(5,.2,1.5),(20,.95,.6),(40,.9,2.),(128,1.,.05),(1000,.99,1.)]:
+            self.assertEqual(effective_parameters(k,p,t),(k,f32(p),f32(t)))
+            self.assertTrue(safe(params(k,p,t),20,.95,.6,dynamic=True))
+        self.assertEqual(effective_parameters(-1,1.,0.),(1,1.,0.))
+        self.assertTrue(safe(params(-1,1.,0.),20,.95,.6,dynamic=True))
+        self.assertIsNone(effective_parameters(-1,.9,1.))
+        self.assertIsNone(effective_parameters(129,.9,1.,128))
+        self.assertFalse(safe(params(20,.95,.6),20,.95,.6))
+        self.assertTrue(safe(params(20,.95,.6,42),20,.95,.6))
+        self.assertFalse(safe(params(40,.95,.6,42),20,.95,.6))
+    def test_nonfinite_and_extreme(self):
+        for t in (float('inf'),float('nan'),-1.,2.**-90,2.**90):self.assertIsNone(effective_parameters(20,.95,t))
+        for p in (0.,-1.,1.5,float('nan')):self.assertIsNone(effective_parameters(20,p,1.))
+    def test_mixed_unseeded_batch(self):
+        p=Policy(20,.95,.6,dynamic=True)
+        p.update(NS(finished_req_ids=[],scheduled_new_reqs=[NS(req_id=str(i),prompt_token_ids=[1,2],sampling_params=params(k,.8,1.2)) for i,k in enumerate((4,40,128))],scheduled_cached_reqs=NS(),num_scheduled_tokens={str(i):2 for i in range(3)},scheduled_spec_decode_tokens={}))
+        s=NS(finished_req_ids=[],scheduled_new_reqs=[],scheduled_cached_reqs=NS(req_ids=['0','1','2'],num_computed_tokens=[3]*3,num_output_tokens=[1]*3),num_scheduled_tokens={str(i):1 for i in range(3)},scheduled_spec_decode_tokens={})
+        self.assertEqual(p.update(s),3)
+    def test_async_decode_after_cached_prefill(self):
+        # Async scheduling can schedule decode before an earlier output is
+        # reported. Prefix caching can make c jump directly to prompt length.
+        for dynamic in (True,False):
+            p=Policy(20,.95,.6,dynamic=dynamic)
+            p.update(NS(finished_req_ids=[],scheduled_new_reqs=[NS(req_id='a',prompt_token_ids=[1,2,3,4],sampling_params=params(20,.95,.6,42))],scheduled_cached_reqs=NS(),num_scheduled_tokens={'a':1},scheduled_spec_decode_tokens={}))
+            def step(c,o):
+                return NS(finished_req_ids=[],scheduled_new_reqs=[],scheduled_cached_reqs=NS(req_ids=['a'],num_computed_tokens=[c],num_output_tokens=[o]),num_scheduled_tokens={'a':1},scheduled_spec_decode_tokens={})
+            self.assertEqual(p.update(step(3,0)),0)
+            self.assertEqual(p.update(step(4,0)),1 if dynamic else 0)
+            self.assertEqual(p.update(step(4,1)),1)
+            self.assertEqual(p.update(NS(finished_req_ids=['a'],scheduled_new_reqs=[],scheduled_cached_reqs=NS(req_ids=['a'],num_computed_tokens=[5],num_output_tokens=[1]),num_scheduled_tokens={'a':1},scheduled_spec_decode_tokens={})),0)
+    def test_lower_endpoint_cutoff(self):
+        import torch
+        g=torch.Generator().manual_seed(42)
+        true=torch.randint(-50,51,(5,512),generator=g).float()
+        lo=true-torch.rand(true.shape,generator=g);hi=true+torch.rand(true.shape,generator=g)
+        k=torch.tensor([1,20,33,64,128]);t=lower_cutoff(lo,k,128)
+        actual=true.topk(128,dim=1).values.gather(1,(k-1)[:,None]).flatten()
+        self.assertTrue(bool((t<=actual).all()))
+        self.assertTrue(bool(((true<actual[:,None])|(hi>=t[:,None])).all()))
+    def test_flashinfer_is_not_a_dynamic_guard(self):
+        class Sampler:pass
+        s=Sampler();s.compute_nans=False;s.return_sampling_mask=False;s.trace_replay_state=None;s.use_flashinfer=True;s.use_xpu_sampler=False
+        s.logits_processors=[type(name,(),{})() for name in ('LogitBiasState','PenaltiesState','BadWordsState')];s.get_logprobs_dims=lambda _:None
+        s.thinking_budget_state=NS(enabled=False);s.sampling_states=NS(top_k=NS(np=[40,5]),top_p=NS(np=[.2,1.]),temperature=NS(np=[1.4,.4]),min_p=NS(np=[0.,0.]),seeds_set=[False,False])
+        ib=NS(num_reqs=2,num_draft_tokens=0,idx_mapping_np=[0,1]);r=NS(batch_sharder=None,speculator=None)
+        opt=dict(k=20,p=.95,temperature=.6)
+        self.assertTrue(allowed(s,ib,None,r,opt,Sampler,2,128));self.assertFalse(allowed(s,ib,None,r,opt,Sampler,2));self.assertFalse(allowed(s,ib,None,r,opt,Sampler,2,32))
+        # Serving can replace the complete sample() call with a full-batch
+        # compact result while keeping the original sharder for bypass.
+        r.batch_sharder=object()
+        self.assertTrue(allowed(s,ib,None,r,opt,Sampler,2,128))
+        s.use_flashinfer=False;s.sampling_states.top_k.np=[20,20];s.sampling_states.top_p.np=[.95,.95];s.sampling_states.temperature.np=[.6,.6];s.sampling_states.seeds_set=[True,True]
+        self.assertFalse(allowed(s,ib,None,r,opt,Sampler,2))
+        r.batch_sharder=None
+        self.assertTrue(allowed(s,ib,None,r,opt,Sampler,2))
+
+if __name__=='__main__':unittest.main(verbosity=2)

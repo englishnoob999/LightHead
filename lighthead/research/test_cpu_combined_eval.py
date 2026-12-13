@@ -1,0 +1,105 @@
+"""Combined throughput/equality: CPU controller and worker-case regressions."""
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+from . import serving_eval as s
+from .test_cpu_reused_verification import settings
+from lighthead.utils.common import read, write
+from lighthead.integration.vllm.offline import lengths
+
+
+class CombinedTests(unittest.TestCase):
+    def test_mode_presets(self):
+        speed=s.apply_benchmark_mode(s.parser(False).parse_args([]))
+        self.assertEqual((speed.rescore_backend,speed.fixed_m,speed.per_c_engine,speed.stock_repeats,speed.require_match),('lt',False,False,1,False))
+        for args in (['--mode','match'],['--rescore-backend','torch-native']):
+            with self.assertRaises(SystemExit):s.parser(False).parse_args(args)
+
+    def test_fixed_batch_repeat_controller(self):
+        with tempfile.TemporaryDirectory() as d,contextlib.redirect_stdout(io.StringIO()):
+            seen=[]
+            def fake_worker(path,*args,**kwargs):
+                cfg=read(path);a=cfg['settings'];root=Path(cfg['root']);mode=cfg['mode'];c=a['concurrency']
+                self.assertEqual(a['benchmark_mode'],'speed');self.assertEqual(a['rescore_backend'],'lt')
+                self.assertFalse(a['staggered']);self.assertNotIn('cases',cfg);self.assertTrue(cfg['timed_benchmark'])
+                self.assertFalse(cfg.get('trace',False));seen.append(mode)
+                n=c*a['output_len'];write(root/'tokens.json',[[7]*a['output_len'] for _ in range(c)]);write(root/'texts.json',['answer']*c)
+                write(root/'result.json',dict(complete=True,diagnostic_only=False,profile=False,mode=mode,tokens=n,tok_s=100.,compact_fast_tokens=n if mode=='speed' else 0,attempted_tokens=n if mode=='speed' else 0,coverage={str(c):dict(compact_fast=1)}))
+                return 0
+            a=s.parser(False).parse_args(['--fixed-m','--per-c-engine','--vanilla-repeats','2','--require-match','--model','model','--out',d+'/out','--batch-sizes','1','2','--waves','1','--input-len','1','--output-len','4'])
+            with patch('lighthead.integration.vllm.contract.resolve_evaluation_model',return_value=(Path(d),{})),patch('lighthead.integration.vllm.workload.bank_tokens',side_effect=lambda a,c,n:[[1]]*n),patch('lighthead.research.e2e_accuracy.run_worker',side_effect=fake_worker),patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0'}):
+                root=s.run(a)
+            self.assertEqual(seen,['stock','stock','speed']*2)
+            self.assertTrue(s.verify_run(root));self.assertEqual(read(root/'manifest.json')['benchmark_mode'],'speed')
+            import csv
+            with (root/'summary.csv').open() as f:rows=list(csv.DictReader(f))
+            self.assertTrue(all(r['benchmark_mode']=='speed' and r['status']=='MATCH' and r['diagnostic_status']=='MATCH_OBSERVED' and float(r['token_match_pct'])==100. for r in rows))
+            write(root/'c2/stock2/tokens.json',[[8]*4,[7]*4]);self.assertFalse(s.verify_run(root))
+            with (root/'summary.csv').open() as f:rows=list(csv.DictReader(f))
+            self.assertEqual(rows[1]['status'],'MATCH');self.assertEqual(rows[1]['diagnostic_status'],'STOCK_NONDETERMINISTIC')
+            write(root/'c2/speed1/tokens.json',[[9]*4,[7]*4]);self.assertFalse(s.verify_run(root))
+            with (root/'summary.csv').open() as f:rows=list(csv.DictReader(f))
+            self.assertEqual(rows[1]['status'],'UNMATCH');self.assertEqual(rows[1]['diagnostic_status'],'STOCK_NONDETERMINISTIC')
+
+    def test_shared_and_per_c_engines(self):
+        for legacy in (False, True):
+            with self.subTest(per_c=legacy), tempfile.TemporaryDirectory() as d:
+                calls=[]
+                def fake_worker(path, *args, **kwargs):
+                    cfg=read(path);calls.append(cfg)
+                    self.assertTrue(cfg['timed_benchmark'])
+                    self.assertFalse(cfg.get('trace',False))
+                    self.assertFalse(cfg.get('stream',False))
+                    for f in cfg.get('cases',[path]):
+                        case=read(f);a=case['settings'];root=Path(case['root']);c=a['concurrency'];mode=case['mode']
+                        n=lengths(c,a['output_len'],a['staggered']);ids=[[7]*x for x in n];total=sum(n)
+                        write(root/'tokens.json',ids);write(root/'texts.json',['answer']*c)
+                        write(root/'result.json',dict(complete=True,diagnostic_only=False,profile=False,mode=mode,tokens=total,
+                            tok_s=110.0 if mode=='speed' else 100.0,compact_fast_tokens=total if mode=='speed' else 0,
+                            attempted_tokens=total if mode=='speed' else 0,coverage={str(m):dict(compact_fast=1) for m in range(1,c+1)}))
+                    return 0
+                a=s.parser(False).parse_args(['--model','JunHowie/Qwen3-8B-GPTQ-Int4','--out',d+'/out','--batch-sizes','1','2','4','--waves','1','--output-len','4','--max-model-len','1024','--warmup-output-len','2'])
+                a.per_c_engine=legacy
+                with patch('lighthead.integration.vllm.contract.resolve_evaluation_model',return_value=(Path(d),{})) as resolve,patch('lighthead.integration.vllm.workload.bank_tokens',side_effect=lambda a,c,n:[[1]]*n),patch('lighthead.research.e2e_accuracy.run_worker',side_effect=fake_worker),patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0'}),contextlib.redirect_stdout(io.StringIO()):
+                    root=s.run(a);self.assertTrue(s.verify_run(root))
+                    resolve.assert_called_once_with('JunHowie/Qwen3-8B-GPTQ-Int4')
+                    self.assertTrue(all(c['settings']['model']==d for c in calls))
+                    self.assertEqual(len(calls),6 if legacy else 2)
+                    self.assertEqual(len(read(root/'manifest.json')['jobs']),6)
+                    import csv
+                    with (root/'summary.csv').open() as f:rows=list(csv.DictReader(f))
+                    self.assertEqual(len(rows),3);self.assertTrue(all(float(r['token_match_pct'])==100 and float(r['text_match_pct'])==100 and r['status']=='MATCH' and r['diagnostic_status']=='MATCH_NO_STOCK_REPEAT' for r in rows))
+                    # Text mismatch must not disappear behind equal token IDs.
+                    write(root/'c2/speed1/texts.json',['different','answer']);self.assertFalse(s.verify_run(root))
+                    with (root/'summary.csv').open() as f:rows=list(csv.DictReader(f))
+                    self.assertEqual(rows[1]['status'],'UNMATCH');self.assertEqual(rows[1]['diagnostic_status'],'MISMATCH')
+                    write(root/'c2/speed1/texts.json',['answer','answer']);z=read(root/'c2/speed1/result.json');z['coverage']['2']['compact_fast']=0;write(root/'c2/speed1/result.json',z)
+                    self.assertFalse(s.verify_run(root))
+                    with (root/'summary.csv').open() as f:rows=list(csv.DictReader(f))
+                    self.assertEqual(rows[1]['status'],'MATCH');self.assertEqual(rows[1]['diagnostic_status'],'INCOMPLETE')
+    def test_timed_case_keeps_texts_and_no_trace(self):
+        counts={}
+        class FakeLLM:
+            llm_engine=NS(has_unfinished_requests=lambda:False)
+            def generate(self,prompts,params,**kw):
+                self.n=len(prompts);counts['lighthead_runtime_m1_route0']=1;counts['lighthead_runtime_m1_attempted']=1
+                return [NS(outputs=[NS(token_ids=[7]*p.max_tokens,text='English text')],prompt_token_ids=q['prompt_token_ids']) for p,q in zip(params,prompts)]
+        def flush(reset=False):
+            if reset:counts.clear()
+            return {'counts':dict(counts),'loaded':{'lighthead_runtime':{'shared_workspace':False,'additional_allocated_bytes':1024,'additional_reserved_bytes':2048}}}
+        with tempfile.TemporaryDirectory() as d,contextlib.redirect_stdout(io.StringIO()):
+            root=Path(d);a=settings(1);a['workload']=str(root/'workload.json');write(a['workload'],dict(prompts=[[1],[2]]))
+            s.evaluate_case(dict(root=d,settings=a,mode='speed',timed_benchmark=True),FakeLLM(),NS,{'linear_backend':'marlin'},flush,[1],[],[],root,lambda _:None)
+            z=read(root/'result.json');self.assertGreater(z['tok_s'],0);self.assertFalse(z['diagnostic_only']);self.assertEqual(read(root/'texts.json'),['English text']);self.assertEqual(z['additional_allocated_bytes_per_rank'],[1024]);self.assertEqual(z['additional_reserved_bytes_per_rank'],[2048]);self.assertFalse(z['workspace_shared_active'])
+    def test_english_demo_prompts(self):
+        p=Path(__file__).resolve().parents[2]/'scripts'/'demo_prompts.json'
+        self.assertTrue(all(t.isascii() and '/no_think' in t for t in json.loads(p.read_text())))
+
+if __name__=='__main__':unittest.main(verbosity=2)

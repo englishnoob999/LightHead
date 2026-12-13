@@ -1,0 +1,64 @@
+"""Three-arm controller and dispatch witness tests, no GPU required."""
+import contextlib
+import csv
+import io
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+
+from . import serving_eval as s
+from .qrita_offline import DispatchWitness
+from lighthead.utils.common import read,write
+from lighthead.integration.vllm.offline import lengths
+
+
+def fake_qrita(logits,k,p,*args,**kwargs):
+    # Qrita fixture: pass through without altering the tensor.
+    return logits
+
+
+class QritaTests(unittest.TestCase):
+    def test_witness_restore_and_dispatch_gate(self):
+        ops=NS(HAS_TRITON=True,apply_top_k_top_p_triton=fake_qrita)
+        torch=NS(float32='f32',cuda=NS(is_current_stream_capturing=lambda:False))
+        w=DispatchWitness(ops,torch);w.arm('warmup_c1')
+        logits=NS(is_cuda=True,dtype='f32',shape=(1,100))
+        ns={'__name__':'vllm.v1.worker.gpu.sample.sampler','ops':ops,'logits':logits}
+        exec('out=ops.apply_top_k_top_p_triton(logits,1,1)',ns)
+        self.assertIs(ns['out'],logits)
+        with self.assertRaises(RuntimeError):w.evidence(1,100)
+        w.restore();self.assertIs(ops.apply_top_k_top_p_triton,fake_qrita)
+        self.assertTrue(w.evidence(1,100)['confirmed'])
+        for c,v in ((2,100),(1,99)):
+            with self.assertRaises(RuntimeError):w.evidence(c,v)
+    def test_three_arm_controller_and_equality_reference(self):
+        with tempfile.TemporaryDirectory() as d,contextlib.redirect_stdout(io.StringIO()):
+            seen=[]
+            def fake_worker(path,*args,**kw):
+                cfg=read(path);mode=cfg['mode'];seen.append(mode)
+                for f in cfg.get('cases',[path]):
+                    case=read(f);a=case['settings'];root=Path(case['root']);c=a['concurrency']
+                    n=lengths(c,a['output_len'],a['staggered']);total=sum(n)
+                    write(root/'tokens.json',[[9 if mode=='qrita' else 7]*x for x in n]);write(root/'texts.json',[mode if mode=='qrita' else 'same']*c)
+                    write(root/'result.json',dict(complete=True,mode=mode,tokens=total,tok_s={'stock':100.,'speed':120.,'qrita':110.}[mode],compact_fast_tokens=total if mode=='speed' else 0,attempted_tokens=total if mode=='speed' else 0,coverage={str(m):dict(compact_fast=1) for m in range(1,c+1)},qrita_dispatch_confirmed=mode=='qrita'))
+                    if mode=='qrita':write(root/'qrita_evidence.json',dict(confirmed=True,restored_before_timing=True,dispatches=[{'shape':[c,100]}]))
+                return 0
+            a=s.parser(False).parse_args(['--compare-qrita','--model','model','--out',d+'/out','--batch-sizes','1','2','--waves','1','--output-len','4','--vanilla-repeats','2','--speed-repeats','2'])
+            with patch('lighthead.integration.vllm.contract.resolve_evaluation_model',return_value=(Path(d),{})),patch('lighthead.integration.vllm.workload.bank_tokens',side_effect=lambda a,c,n:[[1]]*n),patch('lighthead.research.e2e_accuracy.run_worker',side_effect=fake_worker),patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0','VLLM_ENABLE_V1_MULTIPROCESSING':'0'}):
+                root=s.run(a)
+            self.assertEqual(seen,['stock','stock','speed','speed','qrita','qrita']);self.assertTrue(s.verify_run(root))
+            with (root/'qrita_comparison.csv').open() as f:rows=list(csv.DictReader(f))
+            self.assertEqual(len(rows),2);self.assertAlmostEqual(float(rows[0]['lighthead_vs_qrita_pct']),100*(120/110-1));self.assertEqual(rows[0]['qrita_repeats'],'2')
+            with (root/'summary.csv').open() as f:rows=list(csv.DictReader(f))
+            self.assertEqual(len(rows),4);self.assertTrue(all(r['status']=='MATCH' for r in rows))
+            (root/'c1/qrita1/qrita_evidence.json').unlink()
+            with self.assertRaises(OSError):s.verify_run(root)
+    def test_reject_multiprocessing(self):
+        a=s.parser(False).parse_args(['--compare-qrita'])
+        with patch.dict(os.environ,{'VLLM_ENABLE_V1_MULTIPROCESSING':'1'}):
+            with self.assertRaisesRegex(ValueError,'MULTIPROCESSING'):s.run(a)
+
+if __name__=='__main__':unittest.main(verbosity=2)

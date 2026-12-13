@@ -1,0 +1,44 @@
+services:
+  lighthead:
+    container_name: lighthead
+    gpus: all
+    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.34.0}
+    pull_policy: ${LIGHTHEAD_PULL_POLICY:-missing}
+    entrypoint: ["/bin/bash", "/workspace/entrypoint.sh"]
+    command: ["sleep", "infinity"]
+    working_dir: /workspace
+    ipc: host
+    environment:
+      PYTHONPATH: /workspace
+      MAX_JOBS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      LIGHTHEAD_INSTALL_TOOLS: ${LIGHTHEAD_INSTALL_TOOLS:-0}
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+      HF_HOME: /root/.cache/huggingface
+      HF_HUB_CACHE: /root/.cache/huggingface/hub
+      HF_DATASETS_CACHE: /root/.cache/huggingface/datasets
+      TRITON_CACHE_DIR: /cache/triton
+      TORCH_EXTENSIONS_DIR: /cache/torch_extensions
+      XDG_CACHE_HOME: /cache/xdg
+      PIP_CACHE_DIR: /cache/pip
+      MODEL_ID: ${MODEL_ID:-JunHowie/Qwen3-8B-GPTQ-Int4}
+      MODEL_REVISION: ${MODEL_REVISION:-main}
+      HF_TOKEN: ${HF_TOKEN:-}
+      LIGHTHEAD_HF_LOCAL_ONLY: ${LIGHTHEAD_HF_LOCAL_ONLY:-0}
+      LIGHTHEAD_HF_REFRESH: ${LIGHTHEAD_HF_REFRESH:-0}
+      LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS: ${LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS:-0}
+      LIGHTHEAD_HUMMING_AUTOTUNE: ${LIGHTHEAD_HUMMING_AUTOTUNE:-0}
+      LIGHTHEAD_RANDOM_INPUT: ${LIGHTHEAD_RANDOM_INPUT:-0}
+      GPU_MEMORY_UTILIZATION: ${GPU_MEMORY_UTILIZATION:-0.60}
+      KV_CACHE_MEMORY_BYTES: ${KV_CACHE_MEMORY_BYTES:-4294967296}
+    volumes:
+      - .:/workspace
+      - ${HF_CACHE_DIR:-${HOME}/.cache/huggingface}:/root/.cache/huggingface
+      - ./cache:/cache
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/lighthead-ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10m

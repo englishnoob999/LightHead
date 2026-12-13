@@ -1,6 +1,72 @@
-# Serving with LightHead
+# LightHead — use the regular vLLM server
 
-LightHead registers as a general plugin for vLLM 0.34.0. Install it into an existing matching Linux NVIDIA CUDA environment with PyTorch, Triton, Humming, CUDA headers, and a C++ compiler. The PyTorch build must support conditional CUDA graph nodes.
+The normal serving path no longer runs a Stock/Audit/Speed workload, captures
+prompts, searches dispatch configurations, or requires an E2E audit profile.
+The vLLM plugin registers through `vllm.general_plugins`; the worker determines
+TP and available batch sizes from the loaded runner. TP1 and TP2 reuse the existing
+Humming Native INT5 / progressive residual / FP16 recomputation implementation.
+No vLLM source files are patched on disk. This remains an experimental adapter to
+private V2 runner APIs in vLLM 0.34.0, not a generic version-independent plugin.
+
+## Installation and serving
+
+Install into an existing matching vLLM/PyTorch/CUDA/Triton/Humming environment.
+CUDA headers, a C++ compiler and conditional CUDA graph support are required.
+
+```bash
+pip install --no-deps -e .
+export VLLM_PLUGINS=lighthead
+export LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1
+vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --max-num-seqs 16
+```
+
+For TP2 expose two matching GPUs (`CUDA_VISIBLE_DEVICES=0,1`) and add
+`--tensor-parallel-size 2`. Hugging Face model IDs use the standard model cache;
+local checkpoint paths also work. No manual assets or benchmark profiles are needed.
+Installing alone does not activate the plugin: explicitly select `lighthead`.
+The old `LIGHTHEAD_ENABLED=1` remains supported; `LIGHTHEAD_ENABLED=0` opts out.
+
+### Serving compatibility, not a reproducibility profile
+
+Ordinary serving does not globally change vLLM's sampler selection (Qrita or FlashInfer),
+scheduler, prefix caching, batch sharding, or global PyTorch precision flags.
+Eligible decode batches use LightHead's compact sampler. TP1 handles failed
+candidate or sampler certificates with a full FP16 projection and local native
+PyTorch sampling inside the same CUDA graph, with no host predicate read.
+Unsupported batches use the original runner and its sampler. TP2 retains its
+existing collective route decision and original-runner fallback. None of these
+choices changes global sampler settings. Identical seeded draws to every other
+sampler implementation are not promised. Benchmark/demo/verification use an
+isolated reproducibility profile instead.
+
+Top-k, top-p and temperature are read per request, including mixed values in a
+batch, greedy decoding and vLLM-generated seeds. The graph is not specialized to
+request values. Finite positive top-k is accelerated when the required support
+fits a qualified candidate capacity. Stochastic sampling without a finite top-k
+requires full-vocabulary support under the current certificate and uses the
+original runner. Extreme temperatures, unsupported logits processing, prefill
+and missing shapes also bypass LightHead. Async scheduling and prefix caching
+are not disabled; the per-step scheduler guard only selects decode batches.
+With batch-sharded sampling enabled, eligible TP2 steps replace the entire
+sample call with a compact candidate gather and return full-batch token IDs on
+both ranks. Other steps retain the original batch-sharded sampler and all-to-all.
+The adapter does not implement vLLM's batch sharder inside LightHead itself.
+
+```bash
+curl -sS http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"JunHowie/Qwen3-8B-GPTQ-Int4","prompt":"Explain GPU memory bandwidth.","max_tokens":128,"temperature":0.8,"top_k":40,"top_p":0.9}'
+```
+
+Look for `[LightHead] TP1 ready M=...` or `[LightHead] TP2 rank=... ready M=...`.
+TP1 dynamic serving performs no blocking per-token route readback; its full
+fallback stays on the GPU. TP2 retains the existing single collective route
+readback because the distributed fallback cannot be put inside a rank-local
+CUDA conditional node. GPU correctness and throughput of dynamic serving,
+including async scheduling, prefix caching and batch sharding together, remain
+unvalidated; published measurements use the reference evaluation profile.
+A GPU-only sampler smoke test (mixed parameters and forced fallback) is
+available as `python -m lighthead.sampling.dynamic_gpu_smoke`.
 
 ## Speculative decoding (experimental, TP1)
 
@@ -39,6 +105,202 @@ vllm serve Qwen/Qwen3-8B --dtype half --tensor-parallel-size 1 \
   --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"draft_sample_method":"greedy","rejection_sample_method":"standard"}'
 ```
 
-Use greedy requests with `temperature: 0` and `chat_template_kwargs: {"enable_thinking": false}` for the EAGLE-3 example. The worker's `[LightHead] TP1 speculative draft replay` message confirms that a live proposal reached the draft adapter. The graph can fall back to the full projection if the candidate certificate fails.
+For GPU validation, compare generated token IDs and vLLM draft acceptance
+metrics for the same prompts with LightHead off, with its target path enabled,
+and with both paths enabled. Keep the vLLM graph mode fixed for that comparison.
+Use `temperature: 0` and `chat_template_kwargs: {"enable_thinking": false}`
+with this checkpoint. The `[LightHead] TP1 speculative draft replay` log confirms
+that a live proposal reached LightHead. A replay may still use the full
+projection when the certificate fails. End-to-end GPU agreement and throughput
+for the EAGLE-3 draft adapter have yet to be measured.
 
-LightHead initialization requires `LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1`. The head bounds assume round-to-nearest arithmetic and the qualified cuBLASLt and Humming accumulation contracts. Set `LIGHTHEAD_ENABLED=0` to disable the plugin.
+## Runtime settings
+
+| Environment variable | Default | Purpose |
+|---|---|---|
+| `VLLM_PLUGINS` | not explicitly selected | Select `lighthead` to activate |
+| `LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS` | unset | Explicit acceptance of conditional arithmetic assumptions |
+| `LIGHTHEAD_SPEC_DRAFT` | unset | Opt in to supported TP1 greedy draft LM heads |
+| `LIGHTHEAD_MAX_M` | 16 | Maximum exact M, up to 64 (experimental above 16) |
+| `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated exact shapes; other M use Vanilla. Automatic: 1..16 plus 32, 64 and the configured maximum within the engine limit |
+| `LIGHTHEAD_EXPERIMENTAL_BF16` | unset | Opt in to experimental BF16 head support (TP1 only) |
+| `LIGHTHEAD_SHARE_WORKSPACE` | automatic (TP1 Lt: 1; TP2: 0) | Set 0 for private scratch or 1 for shared scratch |
+| `LIGHTHEAD_SEED_COUNT` | 32 | Initial certified seed geometry (not a request top-k limit) |
+| `LIGHTHEAD_CACHE_DIR` | `$XDG_CACHE_HOME/lighthead` or `~/.cache/lighthead` | Trusted local weight-statistics and Native startup cache |
+
+Disable by setting `LIGHTHEAD_ENABLED=0` and clearing any legacy research
+profile variables, or exclude `lighthead` from `VLLM_PLUGINS` and restart.
+TP2 requires matching GPU/sampler contracts and exactly two world ranks.
+Unexpected CUDA/compilation failures stop rather than continuing in a possibly
+corrupted CUDA context. See [evaluation](DEVELOPMENT.md#reference-settings) for
+all settings used to reproduce measured results.
+
+## Startup and caching
+
+The worker reads the real loaded 16-bit head and final norm, builds/reuses the
+weight-only channel statistics (`assets/<key>.pt` under the runtime cache), constructs the quantized Humming payload and
+residual bounds, and performs Native shape qualification (seed and final
+capacity only). Each exact M gets its own graph with a forced fallback check.
+On cache hit the opaque cuBLASLt descriptor is imported only on matching library
+version, checked with AlgoCheck, and freshly bit-compared. A recoverable
+qualification miss triggers isolated requalification or disables that shape. Native discovery and torch.profiler run in a separate process, never in the serving worker.
+No full generation, tokenizer/prompt capture, dispatch search, or per-token
+reference audit is performed as a prerequisite to serving. The cache is separate
+from legacy E2E audit evidence. Do not copy opaque cache records from untrusted
+sources. Joint quantization/payload construction and graph capture still happen
+at startup; these are not yet fully persisted as a ready-to-load GPU payload.
+The C++ wrapper may also be compiled at startup. The ordinary serving path
+runs no per-step diagnostic JSON writes. Humming autotune and dispatch search
+are research-only in this revision; fixed per-M capacity hints are used.
+
+Initial TP1 candidate hints: M=1: 192; M=2: 256; M=3..6: 384; M=7..8:
+512; M=9..16: 1024; M=17..32: 2048; M=33..64: 4096. TP2 defaults to the reference capacity policy (256 for a one-request engine, 1024 for larger engines); the adaptive 256/512/1024 policy is optional.
+Hints may be raised to meet seed geometry. Actual availability is qualified,
+not assumed. Exact M is never padded for native projection. TP2 capacity remains limited to 2048.
+
+## Limitations and numerical contract
+
+The runtime does not waive the directed bounds, candidate inclusion, sampler
+certificate, Native FP16 eligibility checks, or fallback guards. However, the
+previous persistent E2E audit gate is no longer a serving prerequisite. Native
+qualification is finite empirical evidence, not a proof that every input will
+match every GPU implementation. RN/accumulation assumptions remain conditional.
+The combined benchmark observes cross-run agreement; identical
+results on a finite sample do not prove unconditional sequence identity.
+The reviewed model families are Qwen3, Qwen3-MoE and Llama with supported
+head layout. Tied embeddings, BF16 and M>16 are new experimental coverage, not
+validated by the published FP16 benchmark. TP>2 and CUDA Graph allocator-pool sharing
+are not supported. Explicit scratch sharing defaults to on for TP1 Lt; TP2 remains opt-in.
+The dynamic serving path leaves scheduling and caching options intact; their
+interaction with the adapter requires hardware validation.
+
+For independent benchmarks and historical per-step audit, see
+[DEVELOPMENT.md](DEVELOPMENT.md). No developer script is required to start the
+ordinary server.
+
+
+## Experimental head coverage
+
+### Tied embeddings
+
+A tied checkpoint may contain `model.embed_tokens.weight` without a separate
+`lm_head.weight`. Preflight accepts that layout; the live adapter requires
+that the loaded head and token embeddings actually alias the same contiguous
+weight (matching pointer, dtype, shape, stride and device). The original shared
+parameter is read-only, and no separate FP16/BF16 checkpoint weight is created.
+The same quantization, projection and sampler eligibility checks still apply.
+Unsupported model classes/layouts bypass acceleration. TP1 and FP16 TP2 have
+implementation paths; both require GPU validation for tied weights.
+
+### BF16 (TP1 only)
+
+Use `--dtype bfloat16` on the benchmark. The worker opts in automatically and
+uses the same BF16 dtype in both engines. The cuBLASLt plans, actual tensor
+hash, Humming base scale dtype, selective recomputation, output rounding
+intervals, bitwise qualification and fallback all use BF16 rather than casting
+the original head to FP16. Residual sign planes retain FP16 scales, and their
+metadata is built against the actual decoded values with outward rounding.
+
+The experimental arithmetic domain restricts nonzero original weights and
+hidden inputs to absolute values in [2^-45, 2^8], D <= 65536, and stochastic
+temperature to [2^-20, 2^20]. Zeros are allowed. Unsupported weights disable
+the head; out-of-domain hidden states trigger full native fallback. BF16
+inverse-cell radius uses |c|*2^-7 + 2^-126; metadata additionally bounds FP64
+subtraction rounding. Native RN/FP32 accumulation and the Humming operand
+contract remain assumptions. This is an experimental extension of the FP16
+proof, not an independently validated proof of arbitrary BF16 arithmetic.
+
+Ordinary serving requires `LIGHTHEAD_EXPERIMENTAL_BF16=1` and workers with
+`torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False`.
+The plugin does not silently change this setting in serving. The reference
+benchmark sets it in both engines. BF16 is not supported with TP2. Unsupported shapes may fail
+qualification and use Vanilla; a benchmark requires actual acceleration, not
+merely matching full-head fallback. Unexpected CUDA failures are fatal.
+
+### Exact M=32/64
+
+Use `LIGHTHEAD_MAX_M=64` and optionally `LIGHTHEAD_BATCH_SIZES=1,2,4,8,16,32,64`
+in serving, along with a matching `--max-num-seqs 64`. An unlisted exact M
+bypasses LightHead; there is no padding or splitting of the original batch.
+The default max M remains 16. Explicitly requesting 1..64 is possible, but
+requires a separate graph and scratch space for each qualified shape.
+At M=32/64 with seed count 32, TP1 seed/final hints are 1024/2048 and 2048/4096;
+TP2 hints are 1024/2048 and 2048/2048. These are not performance-tuned values.
+The seed union is bounded at 2048. Candidate overflow or a failed certificate
+uses the existing native fallback. Large-M qualification and GPU throughput
+have not been measured yet. The legacy research tools retain their existing
+shape constraints; use the public benchmark and same-state verifier below.
+
+### GPU validation commands
+
+The following examples are intended as first tests, not measured results.
+Check the `startup.json`, `summary.csv`, worker logs and verification coverage
+rather than accepting all-fallback matches as acceleration.
+
+Test a tied FP16 checkpoint (and then BF16 on the same checkpoint):
+
+```bash
+for DTYPE in half bfloat16; do
+  VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 \
+  python3 scripts/benchmark_speed.py --model Qwen/Qwen3-0.6B \
+    --dtype "$DTYPE" --assume-rn --tp 1 --batch-sizes 1 2 4 8 16 \
+    --max-model-len 1024 --output-len 128 --waves 1 \
+    --out "runs/tied_${DTYPE}"
+  CUDA_VISIBLE_DEVICES=0 python3 scripts/verify_same_state.py \
+    --from-run "runs/tied_${DTYPE}" --out "runs/audit_tied_${DTYPE}" \
+    --assume-rn --audit-head
+done
+```
+
+Test large exact decode shapes independently of BF16/tied coverage:
+
+```bash
+VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 \
+python3 scripts/benchmark_speed.py --model JunHowie/Qwen3-8B-GPTQ-Int4 \
+  --dtype half --assume-rn --tp 1 --max-m 64 --head-shapes 32 64 \
+  --batch-sizes 32 64 --fixed-m --max-model-len 1024 \
+  --output-len 128 --waves 1 --out runs/large_m_tp1
+CUDA_VISIBLE_DEVICES=0 python3 scripts/verify_same_state.py \
+  --from-run runs/large_m_tp1 --out runs/audit_large_m_tp1 \
+  --assume-rn --audit-head
+```
+
+The fixed-output-length workload is deliberate: it isolates the requested
+exact M. Staggered requests can reach intermediate, unlisted shapes and bypass
+acceleration. To test all dynamic shapes, include all M you want qualified and
+budget GPU memory accordingly. For TP2 FP16, use `--tp 2`, two visible GPUs and
+omit `--audit-head` (the TP1-only detailed audit); same-state native sampling
+verification is available without that flag.
+
+### Top-p only and workspace
+
+Finite top-k with top-p is supported subject to the existing certificate and
+request eligibility. Unlimited stochastic top-k (e.g. `top_k=-1`) uses Vanilla;
+no sparse top-p-only certificate is implemented. Greedy is a separate case.
+With private workspace each captured M owns graph-local scratch buffers. For
+Qwen3-8B, four FP32 and two INT32 candidate arrays alone require 24*M*151936 bytes.
+Explicit fixed-address scratch sharing is enabled by default for TP1 Lt. Set
+`LIGHTHEAD_SHARE_WORKSPACE=0` to restore private scratch, or `=1` to opt in
+for the public TP2 collective graph. This shares the six
+candidate arrays, seed/final packed weight scratch and cuBLASLt workspace
+between serial head replays. Logical shapes, strides, capacity selection and
+arithmetic are unchanged. All other graph-private allocations, output tokens,
+sampler state and counters remain independent. The restored Lt descriptors are
+rechecked using the actual shared gather and workspace addresses.
+
+TP1 pins shared execution to its first live host thread/CUDA stream; other
+streams use the original runner. TP2 relies on its existing serialized
+collective graph readback. No new GPU wait or per-token allocation is added.
+Graph allocator-pool sharing is deliberately not enabled. Shared audit buffers
+are only valid until the next shared head execution. The public audit consumes
+them before the next replay. Do not use the arena for overlapping replays.
+
+Use `--workspace shared` or `--workspace private` in `benchmark_speed.py`.
+`verify_same_state.py --from-run ...` inherits the workspace mode; an explicit
+`--workspace` can override it. `summary.csv` records the
+maximum per-rank additional allocated/reserved bytes and shared arena bytes;
+`startup.json` and `result.json` retain rank-specific values. These are PyTorch
+allocator measurements at head initialization, not total GPU memory or actual
+KV cache capacity. TP1 offline FP16 E2E tests passed for dynamic M<=16 and fixed M=32/64.
+Dynamic serving (including async scheduling), TP2 sharing and BF16 sharing
+still require GPU validation.

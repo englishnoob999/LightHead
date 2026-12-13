@@ -1,0 +1,61 @@
+"""Disjoint capture and live prompt banks; no random token input by default."""
+import json,random
+CAPTURE_PROMPTS=[
+ 'Write a detailed technical guide to operating a distributed Linux inference service, with practical examples and troubleshooting.',
+ '日本語で、海辺の町を舞台にした長い推理小説を書いてください。会話と情景描写を交えてください。',
+ 'Solve several number theory and probability exercises step by step, checking each calculation.',
+ '编写一篇关于计算机系统和人工智能的详细中文文章，并给出具体例子。',
+ 'Write a Python module for parsing CSV files, with tests, error handling and explanations.',
+ 'Explain the history of astronomy in Spanish, including observations and mathematical models.',
+ '日本語で分散システムの耐障害性、レプリケーション、整合性を詳しく解説してください。',
+ 'Describe an imaginary expedition in the Antarctic as a detailed narrative with dialogue.',
+ 'Explain matrix multiplication and numerical rounding errors using examples in Python and C++.',
+ '用中文一步一步地解答组合数学问题，并解释每个结论。',
+ 'Write a long structured essay comparing renewable energy technologies and their limitations.',
+ '日本語で架空の博物館の展示物について、それぞれ詳しく説明してください。',
+ 'Implement a small HTTP server in Python and discuss security, testing, and performance.',
+ 'Erkläre ausführlich die Grundlagen der Wahrscheinlichkeitsrechnung mit Beispielen.',
+ 'Prove several elementary inequalities and discuss counterexamples to related statements.',
+ 'Write a dialogue between two engineers debugging a GPU kernel, with concrete technical reasoning.',
+]
+LIVE_PROMPTS=[
+ 'Explain how database transactions work, including isolation levels and examples of anomalies.',
+ '日本語で、山間の温泉街を舞台にした長編の物語を書いてください。',
+ '设计一个中文教程，解释网络路由、拥塞控制和实际故障诊断。',
+ 'Solve a collection of algebra, geometry and combinatorics problems, showing the reasoning.',
+ 'Write Rust and Python examples for implementing a bounded queue with concurrent producers.',
+ 'Explica la evolución de los sistemas operativos en español, con ejemplos técnicos.',
+ '日本語でGPUメモリ階層、キャッシュ、並列処理を具体例付きで説明してください。',
+ 'Write a detailed fictional travel diary of an expedition through a desert landscape.',
+]
+
+def prompts(path,default):
+    x=json.loads(path.read_text()) if path else list(default)
+    if not isinstance(x,list) or not x or any(not isinstance(p,str) or not p.strip() for p in x):raise ValueError('prompts must be JSON list of nonempty strings')
+    return x
+
+def tokenize(tok,p):
+    if tok.chat_template:
+        z=tok.apply_chat_template([{'role':'user','content':p}],tokenize=True,add_generation_prompt=True)
+        if hasattr(z,'input_ids'):z=z.input_ids
+        if isinstance(z,dict):z=z['input_ids']
+    else:z=tok.encode(p,add_special_tokens=True)
+    if not isinstance(z,list) or not z or any(type(i)!=int for i in z):raise ValueError('tokenizer contract')
+    return z
+
+def bank_tokens(a,c,count):
+    if a.random_input:
+        rng=random.Random(a.seed);return [[rng.randrange(100,min(c['vocab_size'],10000)) for _ in range(a.input_len)] for _ in range(count)]
+    from transformers import AutoTokenizer
+    tok=AutoTokenizer.from_pretrained(str(a.model),local_files_only=True)
+    ps=prompts(a.prompts,LIVE_PROMPTS);bank=[]
+    for i in range(count):
+        text=ps[i%len(ps)]
+        # Fit without inserting invalid token IDs or padding. Preserve complete chat template
+        # if it fits; trim content and re-template when necessary.
+        z=tokenize(tok,text)
+        while len(z)>a.input_len and len(text)>1:
+            text=text[:max(1,len(text)*3//4)];z=tokenize(tok,text)
+        if len(z)>a.input_len:raise ValueError('input-len too small for model chat template')
+        bank.append(z)
+    return bank
