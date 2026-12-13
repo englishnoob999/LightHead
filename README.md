@@ -17,8 +17,6 @@ for the algorithm and [error bounds](docs/bounds_directed_proof.md).
 
 ## Performance and correctness
 
-## Performance and correctness
-
 On NVIDIA DGX Spark (GB10), LightHead improves end-to-end throughput by **16.33–26.79%** over vLLM with Qrita and **21.57–28.08%** over vLLM without Qrita, with 100% token agreement against the Qrita-disabled reference in all evaluated runs.
 
 ### NVIDIA DGX Spark (GB10)
