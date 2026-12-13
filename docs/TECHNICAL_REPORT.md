@@ -61,7 +61,7 @@ $$B_i=\gamma_n\lVert h\rVert_2 Q_i+\rho(c_i).$$
 
 Then an enclosure for the unrounded approximate dot product is
 
-$$[A_{i,0}^-,A_{i,0}^+]=[\operatorname{RD}(c_i-B_i),\operatorname{RU}(c_i+B_i)],$$
+$$[A_{i,0}^{-}, A_{i,0}^{+}]=[\mathrm{RD}(c_i-B_i), \mathrm{RU}(c_i+B_i)]$$
 
 where RD and RU denote downward and upward rounding. Nonnegative radii and norms are evaluated with outward rounding.
 
@@ -79,7 +79,7 @@ $$\left|h^\top(w_i-q_i^{(j)})\right|\le\sum_G H_G R_{i,j,G}=R_{i,j}.$$
 
 Here $q_i^{(j)}$ refers to the actual permitted decoded base plus its residuals. Including $E_i$, an interval for the native FP16 output is
 
-$$[L_{i,j},U_{i,j}]=\left[\operatorname{RN}_{16}(\operatorname{RD}(A_{i,j}^--(R_{i,j}+E_i))),\ \operatorname{RN}_{16}(\operatorname{RU}(A_{i,j}^++(R_{i,j}+E_i)))\right].$$
+$$[L_{i,j},U_{i,j}]=\left[\mathrm{RN}_{16}(\mathrm{RD}(A_{i,j}^{-}-(R_{i,j}+E_i))),\ \mathrm{RN}_{16}(\mathrm{RU}(A_{i,j}^{+}+(R_{i,j}+E_i)))\right].$$
 
 The implementation rounds the radius sum upward and intersects each newly constructed interval with previous valid intervals. Intersection preserves containment and ensures that refinement cannot widen the surviving interval. The arithmetic used to evaluate the bounds is outward-rounded.
 
@@ -89,7 +89,7 @@ Let $S$ be a set of at least $k$ distinct seeds. In the FP16 implementation, eac
 
 Let $T$ be the $k$-th largest seed lower endpoint and let $\tau$ be the $k$-th largest native logit over the entire vocabulary. Then
 
-$$T\le\operatorname{kth}_{i\in S}z_i\le\tau.$$
+$$T\le\mathrm{kth}_{i\in S}z_i\le\tau.$$
 
 For any token with $U_i<T$, containment implies
 
