@@ -73,7 +73,7 @@ class TunedHead(SegmentHead):
         self.holder_tables=None
         if getattr(a,'holder_steps',0):
             from lighthead.quantization.objectives.holder_screen import HolderTables
-            self.holder_tables=HolderTables(ngamma,er,self.geom,self.n)
+            self.holder_tables=HolderTables(ngamma,er,self.geom,self.n,getattr(a,'holder_residual_norms',None))
         for st in range(0,self.n,a.batch):
             # Decode the already stored raw payload, before Humming transforms it.
             # Never run the expensive search twice or build a bound for different codes.

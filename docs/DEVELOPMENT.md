@@ -286,6 +286,17 @@ prompt strings.
 
 ## Historical research audit
 
+`lighthead evaluate` supports independent quantization ablations:
+
+```bash
+lighthead evaluate MODEL runs/int3-l4 --target head --method lighthead stock \
+  --assume-rn --base-bits 3 --quant-objective l4 --no-activation-weighting
+```
+
+- `--base-bits {3,4,5,6,7}` selects the base bit width. `--residual-stages {2,3}` selects the number of 1-bit refinements.
+- `--quant-objective {l2,l3,l4,maxabs}` selects the base-scale fitting objective. `--no-activation-weighting` uses a uniform fitting proxy in place of RMSNorm weights. `--no-diagonal-scaling` uses the identity diagonal in the screening bound.
+- Runtime screening uses L2. For initial-bound diagnostics, `lighthead ablation joint` accepts `--holder-steps 32 --holder-residual-norms 2 3 4` and reports alternatives with dual activation norms alongside the L2 baseline.
+
 `lighthead evaluate`, `lighthead benchmark`, `lighthead trace`, `lighthead tune`,
 `lighthead dispatch`, and `scripts/evaluate.sh` retain the original native and
 per-step audit/accuracy and dispatch/tuning pipeline. Their strict evidence

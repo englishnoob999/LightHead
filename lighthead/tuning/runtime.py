@@ -19,7 +19,7 @@ def meta(layer):
     if c is None:c=getattr(layer,'humming_metas',{}).get('')
     if c is None:raise RuntimeError('Humming transformed layer config unavailable')
     if not hasattr(c,'to_str'):raise RuntimeError('unsupported Humming config serialization')
-    if c.a_dtype.num_bits!=16 or c.b_dtype.num_bits!=5 or str(layer.torch_dtype)!='torch.float16':raise RuntimeError('only W5A16/FP16 supported')
+    if c.a_dtype.num_bits!=16 or c.b_dtype.num_bits not in range(3,8) or str(layer.torch_dtype)!='torch.float16':raise RuntimeError('only W3–W7 with FP16 activations supported')
     if getattr(c,'num_experts',0) or getattr(c,'has_bias',False):raise RuntimeError('dense unbiased head only')
     return c
 

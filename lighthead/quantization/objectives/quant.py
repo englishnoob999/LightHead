@@ -72,7 +72,7 @@ def _select(w,g,obj,baseline_scale,codefn,initial,grid,iters,baseline_codes=None
 
 
 def fit_base(w,bits,g,obj,signed=False,grid=9,iters=3):
-    if w.ndim!=2 or w.shape[1]!=obj.d or obj.g!=g or not 4<=bits<=7 or grid<1 or iters<0:raise ValueError('invalid quant config')
+    if w.ndim!=2 or w.shape[1]!=obj.d or obj.g!=g or not 3<=bits<=7 or grid<1 or iters<0:raise ValueError('invalid quant config')
     # Preserve fused residual bit-for-bit in the baseline. For experimental modes the
     # exact legacy candidate is always included in the search.
     q,s,c=fit_quant(w,bits,g,'l2',grid=grid,iters=iters,return_codes=True)

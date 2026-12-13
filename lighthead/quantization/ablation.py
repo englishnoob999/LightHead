@@ -1,33 +1,43 @@
 """Independent offline ablation controls. Runtime interval arithmetic is unchanged."""
 from dataclasses import dataclass
+import re
 
 @dataclass(frozen=True)
 class QuantizationOptions:
     objective: str = 'l3'
     activation_weighting: bool = True
     diagonal_scaling: bool = True
+    base_bits: int = 5
 
     def __post_init__(self):
-        if self.objective not in ('l2','l3','maxabs'):
-            raise ValueError('quantization objective must be l2, l3 or maxabs')
+        if self.objective not in ('l2','l3','l4','maxabs'):
+            raise ValueError('quantization objective must be l2, l3, l4 or maxabs')
+        if self.base_bits not in range(3,8):
+            raise ValueError('base bit width must be in 3..7')
 
     @property
     def objective_name(self):
-        return 'weighted_l3' if self.objective=='l3' else 'norm2'
+        return {'l2':'norm2','l3':'weighted_l3','l4':'norm4','maxabs':'norm2'}[self.objective]
 
     def variant(self, stages=3):
         if stages not in (2,3):raise ValueError('unsupported residual stages')
-        base='progressive_int5' if stages==3 else 'progressive_int5_two_residuals'
-        if self==QuantizationOptions():return base
+        base=f'progressive_int{self.base_bits}'
+        if stages == 2:
+            base += '_two_residuals'
+        if self == QuantizationOptions(base_bits=self.base_bits):
+            return base
         return f'{base}__{self.objective}__{"rmsnorm" if self.activation_weighting else "uniform"}__{"diagonal" if self.diagonal_scaling else "identity"}'
 
 
 def split_variant(variant):
     parts=variant.split('__')
-    if len(parts)==1:return variant,QuantizationOptions()
-    if len(parts)!=4 or parts[0] not in ('progressive_int5','progressive_int5_two_residuals') or parts[2] not in ('rmsnorm','uniform') or parts[3] not in ('diagonal','identity'):
-        raise ValueError('invalid progressive INT5 ablation variant')
-    return parts[0],QuantizationOptions(parts[1],parts[2]=='rmsnorm',parts[3]=='diagonal')
+    base = re.fullmatch(r'progressive_int([3-7])(?:_two_residuals)?', parts[0])
+    if len(parts) == 1:
+        options = QuantizationOptions(base_bits=int(base[1])) if base else QuantizationOptions()
+        return variant, options
+    if len(parts) != 4 or not base or parts[2] not in ('rmsnorm','uniform') or parts[3] not in ('diagonal','identity'):
+        raise ValueError('invalid progressive ablation variant')
+    return parts[0], QuantizationOptions(parts[1], parts[2]=='rmsnorm', parts[3]=='diagonal', int(base[1]))
 
 
 def signed_maxabs(w,bits,group):

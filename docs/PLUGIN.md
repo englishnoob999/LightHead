@@ -44,9 +44,11 @@ batch, greedy decoding and vLLM-generated seeds. The graph is not specialized to
 request values. Finite positive top-k is accelerated when the required support
 fits a qualified candidate capacity. Stochastic sampling without a finite top-k
 requires full-vocabulary support under the current certificate and uses the
-original runner. Extreme temperatures, unsupported logits processing, prefill
-and missing shapes also bypass LightHead. Async scheduling and prefix caching
-are not disabled; the per-step scheduler guard only selects decode batches.
+original runner. Extreme temperatures, unsupported logits processing and
+missing shapes also bypass LightHead. Serving selects the LM-head shape from
+the rows vLLM gathers for sampling, including mixed prefill/decode steps.
+vLLM still suppresses output for unfinished prefill chunks and computes prompt
+logprobs separately. Async scheduling and prefix caching remain available.
 With batch-sharded sampling enabled, eligible TP2 steps replace the entire
 sample call with a compact candidate gather and return full-batch token IDs on
 both ranks. Other steps retain the original batch-sharded sampler and all-to-all.
@@ -59,8 +61,10 @@ curl -sS http://127.0.0.1:8000/v1/completions \
 ```
 
 Look for `[LightHead] TP1 ready M=...` or `[LightHead] TP2 rank=... ready M=...`.
-TP1 dynamic serving performs no blocking per-token route readback; its full
-fallback stays on the GPU. TP2 retains the existing single collective route
+TP1 dynamic serving keeps fallback on the GPU. When the candidate set passes
+qualification but the compact top-p cutoff is inconclusive, the single-capacity
+path tries the native filter with the retained logits before recomputing the
+full head. TP2 retains the existing single collective route
 readback because the distributed fallback cannot be put inside a rank-local
 CUDA conditional node. GPU correctness and throughput of dynamic serving,
 including async scheduling, prefix caching and batch sharding together, remain
@@ -76,8 +80,10 @@ verification batch (`temperature: 0`) that has no logits processing, grammar
 mask, or requested logprobs. The existing head certificate preserves all
 maximum-logit ties. vLLM still computes accepted prefixes, correction and bonus
 tokens, and the sampled/rejected counts. Other batches use the original target
-projection. `LIGHTHEAD_BATCH_SIZES` counts **logits rows** for target verification.
-For example, two requests with four drafts each need an M=10 path.
+projection. `LIGHTHEAD_BATCH_SIZES` counts **logits rows** for target verification,
+including rows from prefill requests in the same step. For example, two requests
+with four drafts each need an M=10 path. Eligible greedy steps before the first
+draft is available can also use the target path.
 
 Set `LIGHTHEAD_SPEC_DRAFT=1` to qualify the greedy draft LM head from its own
 weights. The draft path counts one row per proposal request. It supports
@@ -86,7 +92,7 @@ the vLLM 0.34 native `Eagle3LlamaForCausalLM` implementation. The EAGLE-3
 path selects the best certified candidate directly in the target vocabulary,
 including ties in target-token order. A failed certificate calls the original
 EAGLE-3 projection and greedy sampler. Probabilistic drafts, local argmax
-reduction, adaptive verification, and unsupported layouts use the vLLM path.
+reduction, acceptance estimation, and unsupported layouts use the vLLM path.
 
 Select PIECEWISE CUDA graphs to run the draft sampler outside vLLM's full
 draft graph while keeping LightHead's own head graphs. `--enforce-eager` is

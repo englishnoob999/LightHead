@@ -3,7 +3,7 @@ Experimental neutral FP16 TP1 model-family extension; all original live guards r
 """
 import functools,inspect,json,os
 from pathlib import Path
-from lighthead.sampling.policy import Policy,allowed,f32
+from lighthead.sampling.policy import Policy,allowed,f32,serving_rows
 from lighthead.native.lt_backend.gate import validated_caps
 from lighthead.native.lt_backend.cache import identity_config,read_entry,revoke
 from lighthead.utils.common import sha
@@ -145,12 +145,12 @@ def install(runtime_config=None):
     def prepare_speculative(runner, spec):
         from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
-        if (getattr(runner, 'lora_config', None) is not None
-                or spec.rejection_sample_method != 'standard'
-                or spec.enable_adaptive_verification):
+        if getattr(runner, 'lora_config', None) is not None:
             print('[LightHead] Stock only: unsupported speculative configuration', flush=True)
             return
-        if (type(runner.model_state) is DefaultModelState
+        if (spec.rejection_sample_method == 'standard'
+                and not spec.enable_adaptive_verification
+                and type(runner.model_state) is DefaultModelState
                 and type(runner.sampler) is mod.Sampler
                 and type(runner.rejection_sampler) is RejectionSampler
                 and runner.batch_sharder is None):
@@ -174,7 +174,8 @@ def install(runtime_config=None):
             from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import StandaloneARSpeculator
             expected_drafter = StandaloneARSpeculator
         if (type(drafter) is not expected_drafter or drafter.draft_logits is not None
-                or drafter.draft_watermarker is not None or drafter.use_local_argmax_reduction):
+                or drafter.draft_watermarker is not None or drafter.use_local_argmax_reduction
+                or drafter.acceptance_estimator is not None):
             return
         reason, max_reqs = eligible_runner(
             runner, verification=False, model_config=drafter.draft_model_config,
@@ -442,11 +443,9 @@ def install(runtime_config=None):
     @functools.wraps(old_execute)
     def execute(self,*a,**kw):
         state['m'] = 0
-        if self is state['runner'] and mode != 'stock':
+        if not dynamic and self is state['runner'] and mode != 'stock':
             schedule = a[0] if a else kw['scheduler_output']
-            state['m'] = state['policy'].update(
-                schedule, verification=state['verification'] is not None,
-            )
+            state['m'] = state['policy'].update(schedule)
         try:
             return old_execute(self,*a,**kw)
         except BaseException:
@@ -455,8 +454,11 @@ def install(runtime_config=None):
     @functools.wraps(old_runner)
     @torch.inference_mode()
     def runner(self,hidden_states,input_batch,grammar_output):
-        m=state['m'];state['m']=0;ib=input_batch;s=self.sampler;p=state['paths'].get(m)
+        m=state['m'];state['m']=0;ib=input_batch
         if mode=='stock' or self is not state['runner'] or torch.cuda.is_current_stream_capturing():return old_runner(self,hidden_states,ib,grammar_output)
+        if dynamic:
+            m = serving_rows(ib)
+        s=self.sampler;p=state['paths'].get(m)
         verification = state['verification']
         if verification is not None:
             if verification_allowed(self, s, ib, grammar_output, m, verification.paths):

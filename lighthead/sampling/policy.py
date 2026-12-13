@@ -1,4 +1,4 @@
-"""Fail-closed scheduler guard, based on scheduler policy policy but all-M."""
+"""Sampling eligibility for serving and fixed reference evaluations."""
 import struct,math
 
 def f32(x):return struct.unpack('f',struct.pack('f',x))[0]
@@ -33,26 +33,33 @@ def safe(p,k,top_p,temp,dynamic=False):
 
 class Policy:
     def __init__(self,k,p,temp,dynamic=False):self.k=k;self.p=p;self.temp=temp;self.dynamic=dynamic;self.requests={}
-    def update(self,s,*,verification=False):
+    def update(self,s):
         for rid in getattr(s,'finished_req_ids',()) or ():self.requests.pop(rid,None)
         new=getattr(s,'scheduled_new_reqs',None);cached=getattr(s,'scheduled_cached_reqs',None);counts=getattr(s,'num_scheduled_tokens',None);drafts=getattr(s,'scheduled_spec_decode_tokens',None)
         if new is None or cached is None or counts is None or drafts is None:return 0
         for r in new:
             tokens=getattr(r,'prompt_token_ids',None);self.requests[r.req_id]=(len(tokens) if tokens is not None else None,safe(getattr(r,'sampling_params',None),self.k,self.p,self.temp,self.dynamic))
         m=len(counts)
-        if new or (drafts and not verification) or not 1<=m<=64:return 0
+        if new or drafts or not 1<=m<=64:return 0
         ids=getattr(cached,'req_ids',None);computed=getattr(cached,'num_computed_tokens',None);produced=getattr(cached,'num_output_tokens',None)
         if any(x is None or len(x)!=m for x in (ids,computed,produced)) or set(ids)!=set(counts):return 0
         for rid,c,o in zip(ids,computed,produced):
             prompt,allowed=self.requests.get(rid,(None,False))
-            if not(allowed and prompt is not None and counts[rid]==1+len(drafts.get(rid,())) and c>=prompt and (o>=0 if self.dynamic else o>0)):return 0
-        return sum(counts.values()) if verification else m
+            if not(allowed and prompt is not None and counts[rid]==1 and c>=prompt and (o>=0 if self.dynamic else o>0)):return 0
+        return m
+
+def serving_rows(batch):
+    # The runner gathers this many hidden states for the LM head. Scheduled
+    # prefill token counts are transformer rows, not sampling rows.
+    return batch.logits_indices.numel()
+
 
 def allowed(s,ib,grammar,runner,opt,sampler_type,m,max_k=None):
     dynamic=max_k is not None
     try:
-        if (type(s) is not sampler_type or grammar is not None or ib.num_reqs!=m or ib.num_draft_tokens!=0 or len(ib.idx_mapping_np)!=m or (not dynamic and getattr(runner,'batch_sharder',None) is not None) or getattr(runner,'speculator',None) is not None or s.compute_nans or s.return_sampling_mask or s.trace_replay_state is not None or (s.use_flashinfer and not dynamic) or s.use_xpu_sampler):return False
+        if (type(s) is not sampler_type or grammar is not None or ib.num_reqs!=m or ib.num_draft_tokens!=0 or len(ib.idx_mapping_np)!=m or (not dynamic and getattr(runner,'batch_sharder',None) is not None) or s.compute_nans or s.return_sampling_mask or s.trace_replay_state is not None or (s.use_flashinfer and not dynamic) or s.use_xpu_sampler):return False
         if [type(t).__name__ for t in s.logits_processors]!=['LogitBiasState','PenaltiesState','BadWordsState']:return False
+        bias, penalties, bad_words = s.logits_processors
         idx=ib.idx_mapping_np;st=s.sampling_states
         if len(set(int(i) for i in idx))!=m or s.get_logprobs_dims(idx) is not None:return False
         for i in idx:
@@ -60,6 +67,10 @@ def allowed(s,ib,grammar,runner,opt,sampler_type,m,max_k=None):
             if i<0 or (s.thinking_budget_state.enabled and bool(s.thinking_budget_state.use_thinking_budget[i])):return False
             if float(st.min_p.np[i])!=0.:return False
             if dynamic:
+                # Match the enabled processors on the actual request slots.
+                # Prompt logprobs use their own projection in vLLM.
+                if bias.use_logit_bias[i] or penalties.use_penalty[i] or bad_words.num_bad_words.np[i]:
+                    return False
                 if effective_parameters(st.top_k.np[i],st.top_p.np[i],st.temperature.np[i],max_k) is None:return False
                 if str(getattr(getattr(runner,'model_config',None),'dtype',None))=='torch.bfloat16':
                     t=float(st.temperature.np[i])

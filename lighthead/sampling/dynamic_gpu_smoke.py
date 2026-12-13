@@ -41,6 +41,8 @@ def main():
             if not torch.equal(s.token,reference):raise RuntimeError(f'dynamic serving/native mismatch case={case}')
             route=int(s.route.item())
             if case and route==0:raise RuntimeError('forced fallback was not taken')
+            if case==1 and route!=3:raise RuntimeError('uncertified head must use full projection')
+            if case==2 and route!=1:raise RuntimeError('certified distinct candidates must reuse native filtering')
             if route==0:accepted+=1
             else:fallbacks+=1
     if not accepted or not fallbacks:raise RuntimeError('missing compact or fallback coverage')

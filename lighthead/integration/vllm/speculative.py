@@ -12,8 +12,6 @@ def draft_enabled(spec):
         and os.getenv("LIGHTHEAD_SPEC_DRAFT") == "1"
         and spec.method in ("draft_model", "eagle3")
         and spec.draft_sample_method == "greedy"
-        and spec.rejection_sample_method == "standard"
-        and not spec.enable_adaptive_verification
         and not spec.use_local_argmax_reduction
     )
 
@@ -31,8 +29,6 @@ def verification_allowed(runner, sampler, batch, grammar_output, rows, paths):
         rows not in paths
         or grammar_output is not None
         or runner.batch_sharder is not None
-        or batch.has_prefill
-        or batch.num_draft_tokens <= 0
         or batch.logits_indices.numel() != rows
         or batch.num_reqs + batch.num_draft_tokens != rows
         or sampler.compute_nans
@@ -41,12 +37,18 @@ def verification_allowed(runner, sampler, batch, grammar_output, rows, paths):
     ):
         return False
     indices = batch.idx_mapping_np
+    if len(indices) != batch.num_reqs or any(int(i) < 0 for i in indices):
+        return False
+    states = sampler.sampling_states
+    if batch.num_draft_tokens == 0:
+        # Ordinary sampling can apply top-p independently of
+        # needs_logits_processing and split an argmax tie.
+        if any(states.top_p.np[i] != 1.0 for i in indices):
+            return False
     return (
-        len(indices) == batch.num_reqs
-        and all(int(index) >= 0 for index in indices)
-        and not sampler.needs_logits_processing[indices].any()
+        not sampler.needs_logits_processing[indices].any()
         and sampler.get_logprobs_dims(indices) is None
-        and all(sampler.sampling_states.temperature.np[index] == 0.0 for index in indices)
+        and all(states.temperature.np[index] == 0.0 for index in indices)
     )
 
 

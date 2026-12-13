@@ -15,6 +15,10 @@ class WorkflowTests(unittest.TestCase):
     def test_feature_switches(self):
         a=parser().parse_args(['--humming-autotune','--no-dispatch-search','--no-fused-refinement','--no-hierarchical-seed','--residual-stages','2'])
         self.assertTrue(a.humming_autotune);self.assertFalse(a.dispatch_search);self.assertFalse(a.fused_refinement);self.assertFalse(a.hierarchical_seed);self.assertEqual(a.residual_stages,2)
+    def test_quantization_ablation_flags(self):
+        a=parser().parse_args(['--base-bits','3','--quant-objective','l4','--no-activation-weighting','--no-diagonal-scaling'])
+        self.assertEqual((a.base_bits,a.quant_objective),(3,'l4'))
+        self.assertFalse(a.activation_weighting);self.assertFalse(a.diagonal_scaling)
     def test_head_only(self):
         jobs,skip=selection(['stock','lighthead'],'head','topk');self.assertEqual(jobs,[('head','stock','topk'),('head','lighthead','topk')]);self.assertEqual(skip,[])
     def test_all(self):

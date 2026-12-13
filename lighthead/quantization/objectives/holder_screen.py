@@ -12,9 +12,13 @@ from lighthead.core.residual_base.spec import q
 P_VALUES=(1.5,1.7)
 
 class HolderTables:
-    def __init__(self,ngamma,er,geo,n):
+    def __init__(self,ngamma,er,geo,n,residual_norms=None):
         self.plans=[]
-        for p in P_VALUES:
+        # The stock L2 bound is recorded separately by diagnose().
+        powers = P_VALUES if residual_norms is None else tuple(
+            q / (q - 1) for q in dict.fromkeys(residual_norms) if q != 2
+        )
+        for p in powers:
             d=lp_diag(ngamma,er,p);g=Geometry('screen',geo.groups,d,'global')
             self.plans.append((p,g,torch.empty((n,len(g.groups)),device=d.device,dtype=torch.float32)))
     def add(self,st,env):

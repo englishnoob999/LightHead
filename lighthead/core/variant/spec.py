@@ -9,8 +9,11 @@ DEFAULT=(
 )
 def parse_variant(s):
     from lighthead.quantization.ablation import split_variant
-    s, ablation = split_variant(s)
-    s = {"progressive_int5": "int5_residual3:fused:weighted_l3:signed", "progressive_int5_two_residuals": "int5_residual2:fused:weighted_l3:signed"}.get(s,s)
+    s, _ = split_variant(s)
+    base = re.fullmatch(r'progressive_int([3-7])(_two_residuals)?', s)
+    if base:
+        stages = 2 if base[2] else 3
+        s = f'int{base[1]}_residual{stages}:fused:weighted_l3:signed'
     keep=[];rescue=0;small_group=False
     for t in s.split(':'):
         if re.fullmatch(r'rescue(768|1024|1536|2048|3072|4096|6144|8192)',t):

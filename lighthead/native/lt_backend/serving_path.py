@@ -124,6 +124,8 @@ class DynamicServingPath(DynamicCapacityPath):
         def full_fallback():
             self.y.copy_(full_linear(x,h.w))
             return self.y
-        samp.finish_dynamic(head_good,full_fallback,if_body)
+        # The ordinary serving plan has one final capacity and a fixed key buffer.
+        candidate_keys = self._keys[self.capmax] if len(self.active_caps) == 1 else None
+        samp.finish_dynamic(head_good,full_fallback,if_body,keys=candidate_keys)
         account[(1,)](samp.route,self.used_capacity,uc,self.route_counts,self.capacity_counts,self.capacity_fast_counts,self.candidate_sum,self.candidate_max,tuple(self.native),num_warps=1)
         return samp.token

@@ -45,39 +45,44 @@ class BatchSampler:
         else:
             certify_rows[(self.m,)](self.scaled,keys,head_good,self.force,self.threshold,self.good,self.reason,self.cap,self.n,self.k,self.p,fp32(1.-self.p),b,num_warps=4,enable_fp_fusion=False)
             sample_rows[(self.m,)](self.scaled,keys,self.threshold,self.good,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,num_warps=4)
-    def finish_dynamic(self,head_good,stock,if_body):
+    def finish_dynamic(self,head_good,stock,if_body,*,keys=None):
         """Finish a local serving draw without a host route decision.
 
-        A failed certificate recomputes dense logits on the GPU and uses the
-        same native sampling contract. This is local to the intercepted
-        batch; the vLLM sampler object and its configuration stay untouched.
+        An inconclusive top-p cutoff can use the full-vocabulary sampler
+        buffer with certified candidate logits. Recompute the head for an
+        invalid candidate set or a tie split by native top-p.
         Distributed callers cannot put NCCL collectives inside this IF and
         therefore use DeferredSampler's own completion path.
         """
         from lighthead.integration.tensor_parallel.sync_kernels import select_route
         select_route[(1,)](head_good,self.good,self.reason,self.route,self.m,tr.next_power_of_2(self.m),num_warps=1)
-        if_body(self.route!=0,lambda:self.native(stock()))
+        if keys is not None:
+            if_body(self.route == 2, lambda: self.candidate_native(keys))
+            if_body(self.route >= 2, lambda: self.native(stock()))
+        else:
+            if_body(self.route != 0, lambda: self.native(stock()))
         return self.token
     def execute(self,keys,values,head_good,full,stock,if_body):
         self.scaled.copy_(values)
         self.certify_and_draw(keys,head_good)
         self.route.zero_()
         if self.dynamic:
-            return self.finish_dynamic(head_good,stock,if_body)
-        def candidate():
-            self.filtered.fill_(-torch.inf)
-            k.scatter[(tr.cdiv(self.cap,128),self.m)](keys,self.scaled,self.filtered,self.n,self.cap,128,num_warps=4)
-            self.native(self.filtered,already_scaled=True)
-            vs,perm=self.scaled.sort(dim=1);ids=keys.gather(1,perm).long();valid=(ids>=0)&(ids<self.n)
-            kept=torch.isfinite(self.filtered.gather(1,ids.clamp(0,self.n-1)))&valid
-            split=((vs[:,1:]==vs[:,:-1])&torch.isfinite(vs[:,1:])&(kept[:,1:]!=kept[:,:-1])).any()
-            self.route.copy_(torch.where(split,2,1))
+            return self.finish_dynamic(head_good,stock,if_body,keys=keys)
         def full_head():self.native(full);self.route.fill_(3)
         def full_recompute():
             self.native(stock());self.route.copy_(torch.where(self.route==2,2,4))
-        if_body(head_good&(self.reason==1).any()&(self.reason!=4).all(),candidate)
+        if_body(head_good&(self.reason==1).any()&(self.reason!=4).all(),lambda:self.candidate_native(keys))
         if_body(~head_good,full_head)
         if_body(head_good&((self.reason==4).any()|(self.route==2)),full_recompute)
+    def candidate_native(self, keys):
+        self.filtered.fill_(-torch.inf)
+        k.scatter[(tr.cdiv(self.cap,128),self.m)](keys,self.scaled,self.filtered,self.n,self.cap,128,num_warps=4)
+        self.native(self.filtered,already_scaled=True)
+        vs,perm=self.scaled.sort(dim=1);ids=keys.gather(1,perm).long();valid=(ids>=0)&(ids<self.n)
+        kept=torch.isfinite(self.filtered.gather(1,ids.clamp(0,self.n-1)))&valid
+        split=((vs[:,1:]==vs[:,:-1])&torch.isfinite(vs[:,1:])&(kept[:,1:]!=kept[:,:-1])).any()
+        self.route.copy_(torch.where(split,2,1))
+
     def materialize(self,keys):
         if int(self.route.item())!=0:return self.filtered.clone()
         out=torch.full_like(self.filtered,-torch.inf);vals=torch.where(self.scaled>=self.threshold[:,None],self.scaled,-torch.inf)

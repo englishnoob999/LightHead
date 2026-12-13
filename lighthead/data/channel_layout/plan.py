@@ -62,7 +62,7 @@ class Layout:
     def validate(self):
         if self.perm.dtype!=torch.long or not torch.equal(self.perm.cpu().sort().values,torch.arange(self.d)):raise ValueError('invalid permutation')
         if self.diag.shape!=(self.d,) or not torch.isfinite(self.diag).all() or (self.diag<=0).any():raise ValueError('bad diagonal')
-        if not 0<=self.high_count<self.d or min(self.group,self.align)<1 or self.low_bits not in (4,5,6,7,8) or self.high_bits not in (6,8,16) or self.mode not in ('max','l2','affine','affine_l2'):raise ValueError('bad layout')
+        if not 0<=self.high_count<self.d or min(self.group,self.align)<1 or self.low_bits not in (3,4,5,6,7,8) or self.high_bits not in (6,8,16) or self.mode not in ('max','l2','affine','affine_l2'):raise ValueError('bad layout')
         return self
 
 def layout(asset,domain,order,select,count,low_bits,high_bits,group,align,mode,device):

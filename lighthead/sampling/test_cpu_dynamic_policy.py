@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace as NS
-from lighthead.sampling.policy import effective_parameters,safe,Policy,allowed,lower_cutoff,f32
+from lighthead.sampling.policy import effective_parameters,safe,Policy,allowed,lower_cutoff,f32,serving_rows
 
 def params(k=20,p=.95,t=.6,seed=None):
     return NS(top_k=k,top_p=p,temperature=t,seed=seed,min_p=0,repetition_penalty=1,frequency_penalty=0,presence_penalty=0,min_tokens=0,logprobs=None,prompt_logprobs=None,n=1)
@@ -50,10 +50,19 @@ class DynamicSamplingTests(unittest.TestCase):
         class Sampler:pass
         s=Sampler();s.compute_nans=False;s.return_sampling_mask=False;s.trace_replay_state=None;s.use_flashinfer=True;s.use_xpu_sampler=False
         s.logits_processors=[type(name,(),{})() for name in ('LogitBiasState','PenaltiesState','BadWordsState')];s.get_logprobs_dims=lambda _:None
+        bias, penalties, bad_words = s.logits_processors
+        bias.use_logit_bias = [False, False]
+        penalties.use_penalty = [False, False]
+        bad_words.num_bad_words = NS(np=[0, 0])
         s.thinking_budget_state=NS(enabled=False);s.sampling_states=NS(top_k=NS(np=[40,5]),top_p=NS(np=[.2,1.]),temperature=NS(np=[1.4,.4]),min_p=NS(np=[0.,0.]),seeds_set=[False,False])
-        ib=NS(num_reqs=2,num_draft_tokens=0,idx_mapping_np=[0,1]);r=NS(batch_sharder=None,speculator=None)
+        ib=NS(num_reqs=2,num_draft_tokens=0,idx_mapping_np=[0,1],has_prefill=True,
+              num_tokens=513,logits_indices=NS(numel=lambda:2));r=NS(batch_sharder=None,speculator=object())
         opt=dict(k=20,p=.95,temperature=.6)
-        self.assertTrue(allowed(s,ib,None,r,opt,Sampler,2,128));self.assertFalse(allowed(s,ib,None,r,opt,Sampler,2));self.assertFalse(allowed(s,ib,None,r,opt,Sampler,2,32))
+        self.assertTrue(allowed(s,ib,None,r,opt,Sampler,serving_rows(ib),128));self.assertFalse(allowed(s,ib,None,r,opt,Sampler,2));self.assertFalse(allowed(s,ib,None,r,opt,Sampler,2,32))
+        for flags in (bias.use_logit_bias, penalties.use_penalty, bad_words.num_bad_words.np):
+            flags[1] = True
+            self.assertFalse(allowed(s,ib,None,r,opt,Sampler,2,128))
+            flags[1] = False
         # Serving can replace the complete sample() call with a full-batch
         # compact result while keeping the original sharder for bypass.
         r.batch_sharder=object()

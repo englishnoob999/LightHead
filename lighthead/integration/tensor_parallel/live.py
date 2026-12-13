@@ -43,7 +43,7 @@ def install(runtime_config=None):
     from vllm.v1.sample.ops import topk_topp_sampler as fmod
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
-    from lighthead.sampling.policy import Policy,allowed
+    from lighthead.sampling.policy import Policy,allowed,serving_rows
     from lighthead.sampling.sampler import check_native
     from lighthead.core.compact.graph import qualify_temperature
     from lighthead.data.checkpoint_tools.capture import digest
@@ -284,7 +284,7 @@ def install(runtime_config=None):
         save();return result
     @functools.wraps(old_execute)
     def execute(self,*a,**kw):
-        state['m']=state['policy'].update(a[0] if a else kw['scheduler_output']) if self is state['runner'] and (mode!='stock' or profile) else 0
+        state['m']=state['policy'].update(a[0] if a else kw['scheduler_output']) if (not dynamic or profile) and self is state['runner'] and (mode!='stock' or profile) else 0
         try:return old_execute(self,*a,**kw)
         except BaseException:state['m']=0;raise
     @functools.wraps(old_runner)
@@ -298,12 +298,14 @@ def install(runtime_config=None):
                 result=profile_stock(state,m,lambda:old_runner(self,hidden_states,ib,grammar_output))
                 return result
             return old_runner(self,hidden_states,ib,grammar_output)
+        if dynamic:
+            m = serving_rows(ib)
         if cfg.get('strategy')=='rank0_refinement':
             from .centralized import run
             return run(state,cfg,self,hidden_states,ib,grammar_output,m,old_runner,old_sample,allowed,mod.Sampler,get_tp_group().device_group,tensor_model_parallel_all_gather,save,agree)
         p=state['paths'].get(m);h=hidden_states;s=self.sampler
-        # The scheduler M is replicated, and path availability was negotiated
-        # at startup. No extra compact gather on unsupported scheduler batches.
+        # Sampling rows before vLLM's batch sharder are replicated across TP ranks.
+        # Path availability was negotiated at startup.
         if dynamic and p is None:
             return old_runner(self,h,ib,grammar_output)
         inds=ib.logits_indices;mapping=ib.expanded_idx_mapping;seeds=s.sampling_states.seeds.gpu;positions=ib.positions
@@ -329,7 +331,7 @@ def install(runtime_config=None):
             from .sync_kernels import attach_metadata,decision as readback_packet
             from .sync_wire import payload
             if graph_gather:
-                # SchedulerOutput is replicated by vLLM TP. Select the graph
+                # The unsharded InputBatch is replicated by vLLM TP. Select the graph
                 # independently of allowed()/local tensor checks. Audit votes
                 # before replay; speed uses the same validated scheduler contract.
                 selected=select_graph(m,state['collective_graphs'])
@@ -337,7 +339,7 @@ def install(runtime_config=None):
                     dispatch=torch.tensor([m,selected],device=h.device,dtype=torch.int64)
                     peers=[torch.empty_like(dispatch) for _ in range(2)]
                     dist.all_gather(peers,dispatch,group=get_tp_group().device_group)
-                    if not torch.equal(peers[0],peers[1]):raise RuntimeError('replicated scheduler M / graph selection mismatch')
+                    if not torch.equal(peers[0],peers[1]):raise RuntimeError('replicated sampling row count / graph selection mismatch')
                 collective=state['collective_graphs'][selected]
                 ready,route,local_sparse,union=collective.replay(eligible,h,inds,seeds,mapping,positions,states=s.sampling_states if dynamic else None)
                 if profile and mode=='speed' and ready:

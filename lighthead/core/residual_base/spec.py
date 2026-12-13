@@ -3,7 +3,7 @@ import re,statistics,math
 PLANES={'none':(), 'residual1':(1,), 'residual2':(1,1), 'residual3':(1,1,1), 'direct2':(2,), 'residual2then1':(2,1), 'residual1then2':(1,2)}
 DEFAULT=('int4_none','int4_residual1','int4_residual2','int4_residual3','int4_direct2','int4_residual2then1','int4_residual1then2','int5_none','int5_residual1','int5_residual2','int5_residual3','int6_none','int6_residual1','int7_none')
 def parse_variant(s):
-    m=re.fullmatch(r'int([4567])_([a-z0-9]+)(?:@([0-9]+)x([0-9]+))?',s)
+    m=re.fullmatch(r'int([34567])_([a-z0-9]+)(?:@([0-9]+)x([0-9]+))?',s)
     if not m:raise ValueError('invalid variant: '+s)
     b,method,cta,tile=m.groups();b=int(b);cta=int(cta or 512);tile=int(tile or 1)
     if method not in PLANES or not 1<=cta<=16384 or tile not in (1,2,4,8):raise ValueError('invalid variant: '+s)

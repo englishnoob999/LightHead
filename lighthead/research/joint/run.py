@@ -13,8 +13,12 @@ def main():
     p.add_argument('--model',type=Path,required=True);p.add_argument('--asset',type=Path,required=True);p.add_argument('--capture',type=Path);p.add_argument('--out',type=Path,required=True)
     p.add_argument('--trace-depth',action='store_true',help='instrument fused rows to record residual depth; timing includes telemetry stores');p.add_argument('--strict-cross-counts',action='store_true',help='also require identical eager/graph candidate counts (diagnostic, not a correctness requirement)');p.add_argument('--limit',type=int,default=128);p.add_argument('--timing-steps',type=int,default=384);p.add_argument('--sample-k',type=int,default=20);p.add_argument('--variants',nargs='+',default=list(DEFAULT),help='fused residual variant plus :norm15/:norm2/:weighted_l3/:norm243/:bound2/:bound15/:bound17, :signed, :qg64, :cap1024 etc.');p.add_argument('--profile-steps',type=int,default=0,help='separate eager stage event timings; not included in graph timings');p.add_argument('--holder-steps',type=int,default=0,help='separate initial-stage Holder diagnostic on evenly spaced inputs; not a runtime implementation');p.add_argument('--grid',type=int,default=9);p.add_argument('--iters',type=int,default=3);p.add_argument('--seed',type=int,default=106);p.add_argument('--auto-probes',type=int,default=8);p.add_argument('--auto-shapes',default='32,64,128,256,384,512,768,1024,1536,2048,3072,4096');p.add_argument('--auto-final-min',type=int,default=512);p.add_argument('--bench-iters',type=int,default=20);p.add_argument('--rounds',type=int,default=3)
     p.add_argument('--trace-progress',action='store_true');p.add_argument('--joint-passes',type=int,default=1);p.add_argument('--progress-every',type=int,default=8)
+    p.add_argument('--holder-residual-norms',type=int,nargs='+',choices=(2,3,4),
+                   help='initial-bound diagnostics: residual norm with its dual activation norm')
     a=p.parse_args()
     if min(a.joint_passes,a.progress_every)<1:p.error('positive joint-passes and progress-every required')
+    if a.holder_residual_norms is not None and a.holder_steps == 0:
+        p.error('--holder-residual-norms requires --holder-steps')
     if not 1<=a.sample_k<=32 or min(a.limit,a.timing_steps,a.auto_probes,a.auto_final_min,a.bench_iters,a.rounds)<1 or a.auto_final_min>8192 or a.grid<2 or a.iters<0 or len(set(a.variants))!=len(a.variants) or a.profile_steps<0 or a.holder_steps<0:p.error('invalid ablation options')
     try: specs=[parse_variant(s) for s in a.variants]
     except ValueError as e:p.error(str(e))
@@ -77,6 +81,7 @@ def main():
         ng=asset['stats']['original']['norm'].to(w.device).double();timing_ids=set(torch.linspace(0,len(h)-1,min(a.timing_steps,len(h))).long().unique().tolist())
         profile_ids=set(torch.linspace(0,len(h)-1,min(a.profile_steps,len(h))).long().unique().tolist()) if a.profile_steps else set()
         cfg.holder_steps=a.holder_steps
+        cfg.holder_residual_norms=a.holder_residual_norms
         holder_ids=set(torch.linspace(0,len(h)-1,min(a.holder_steps,len(h))).long().unique().tolist()) if a.holder_steps else set()
         for name,(bits,method,cta,tile,policy,group,objective,signed,requested_cap,qg,order,plane_obj,joint,jp) in zip(a.variants,specs):
             cfg.joint_mode=joint;cfg.joint_power=jp;cfg.joint_passes=a.joint_passes;cfg.quant_objective=objective;cfg.full_signed=signed;cfg.plane_objective=plane_obj;cfg.group=qg
