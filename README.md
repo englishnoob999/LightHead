@@ -14,8 +14,6 @@ native-precision fallback.
 - **100% observed same-state sampled-token agreement** (36,864/36,864, earlier private-workspace run).
 - **99.00% fast-path coverage** in same-state verification.
 - Automatic initialization and caching, dynamic M=1–16, and TP1/TP2 support.
-- Experimental BF16 (TP1), tied embeddings, and exact M=32/64 support.
-- Default TP1 [workspace sharing](docs/PLUGIN.md#top-p-only-and-workspace) across batch shapes.
 
 ## Performance & Correctness
 
@@ -113,12 +111,19 @@ LightHead can run its own head graph. Look for
 adapter was invoked. See the [serving guide](docs/PLUGIN.md#speculative-decoding-experimental-tp1)
 for supported layouts and fallback behavior.
 
-### Experimental head coverage
+### Precision and batch sizes
 
-Tied embeddings use the original shared weight storage. BF16 (TP1 only) and
-larger exact decode batches are opt-in. FP16 TP1 M=32/64 has been tested in fixed-batch runs; BF16 and tied embeddings require further GPU validation.
-FP16 M=1–16 remains the default shape range. See [experimental head coverage](docs/PLUGIN.md#experimental-head-coverage)
-for settings and verification commands.
+- **FP16:** LightHead can accelerate eligible heads at TP=1 or TP=2.
+- **BF16:** LightHead acceleration is experimental and available at TP=1
+  with `LIGHTHEAD_EXPERIMENTAL_BF16=1`. A BF16 TP=2 engine runs with stock
+  vLLM, including when the LightHead plugin is enabled.
+- **Batch size:** LightHead qualifies exact LM-head row counts. The default
+  covers up to 16 rows per step. Set `LIGHTHEAD_MAX_M=64` to opt in to larger
+  shapes such as 32 and 64 rows. Steps whose row count was not qualified use
+  the stock vLLM head. The vLLM scheduler uses `--max-num-seqs`.
+
+See the [serving guide](docs/PLUGIN.md#experimental-head-coverage) for BF16
+requirements, tied embeddings, and the shapes selected by default.
 
 ### Docker and existing model cache
 
