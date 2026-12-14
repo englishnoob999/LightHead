@@ -4,18 +4,6 @@ LightHead is a training-free, calibration-free vLLM plugin for LM head
 acceleration that improved end-to-end throughput by **up to 26.79%** on
 NVIDIA DGX Spark compared with vLLM.
 
-## How it works
-
-1. Use Humming Native INT5 for a fast approximate projection over the full vocabulary.
-2. Use error bounds and up to three 1-bit residual refinement stages to eliminate
-   tokens that cannot affect sampling.
-3. Recompute the remaining logits from the original 16-bit weights. If the
-   candidate or sampler check fails, run the full native-precision head.
-
-The full-vocabulary pass uses low-bit arithmetic, and the 16-bit pass usually
-projects only a small set of candidates. See the [technical report](docs/TECHNICAL_REPORT.md)
-for the algorithm and [error bounds](docs/bounds_directed_proof.md).
-
 ## Performance and correctness
 
 On NVIDIA DGX Spark (GB10), LightHead improves end-to-end throughput by **16.33–26.79%** over vLLM with Qrita and **21.57–28.08%** over vLLM without Qrita, with 100% token agreement against the Qrita-disabled reference in all evaluated runs.
@@ -49,6 +37,18 @@ Both benchmarks use Qwen3-8B-GPTQ-Int4, vLLM 0.34.0, and TP=1.
 Throughput values are means of three timed runs per configuration.
 All 744 generated sequences (372 per GPU) matched the Qrita-disabled
 vLLM reference token-for-token. See the [benchmark setup and verification commands](docs/DEVELOPMENT.md#reported-tp1-results).
+
+## How it works
+
+1. Use Humming Native INT5 for a fast approximate projection over the full vocabulary.
+2. Use error bounds and up to three 1-bit residual refinement stages to eliminate
+   tokens that cannot affect sampling.
+3. Recompute the remaining logits from the original 16-bit weights. If the
+   candidate or sampler check fails, run the full native-precision head.
+
+The full-vocabulary pass uses low-bit arithmetic, and the 16-bit pass usually
+projects only a small set of candidates. See the [technical report](docs/TECHNICAL_REPORT.md)
+for the algorithm and [error bounds](docs/bounds_directed_proof.md).
 
 ## Quick start
 
