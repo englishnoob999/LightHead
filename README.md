@@ -1,8 +1,7 @@
 # LightHead
 
 LightHead is a training-free, calibration-free vLLM plugin for LM head
-acceleration that improved end-to-end throughput by **up to 26.79%** on
-NVIDIA DGX Spark compared with vLLM.
+acceleration that improved end-to-end throughput.
 
 ## Performance and correctness
 
