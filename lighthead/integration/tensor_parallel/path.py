@@ -11,7 +11,7 @@ class LocalPath(BatchPath):
     def __init__(self,head,x,native,cap,seed_count,stock,policy='qualified',rank=0,external_projection=False,packet_topk=None,graph=True,packet_support=None,dynamic=False,greedy_vocab_start=None):
         self.cap=cap;self.stock=stock;self.policy=policy;self.rank=rank;self.dynamic=dynamic
         self.greedy_vocab_start=greedy_vocab_start
-        self.runtime_k=torch.full((x.shape[0],),1 if greedy_vocab_start is not None else head.sample_k,device=x.device,dtype=torch.int32) if dynamic else None
+        self.runtime_k=torch.full((x.shape[0],),head.sample_k,device=x.device,dtype=torch.int32) if dynamic and greedy_vocab_start is None else None
         self.packet_topk=packet_topk;self.packet_support=packet_support;self.packet_cap=packet_support if packet_support is not None else cap if packet_topk is None else packet_topk
         if not 1<=self.packet_cap<=cap:raise ValueError('invalid wire capacity')
         self.stats=torch.zeros(3,device=x.device,dtype=torch.int64)
@@ -24,7 +24,8 @@ class LocalPath(BatchPath):
         bad=s['bad'].clone();self.bad=bad
         self.route.zero_();self.used_capacity.zero_()
         ids=torch.empty(c,device=x.device,dtype=torch.int32);ct=torch.zeros(1,device=x.device,dtype=torch.int32)
-        union_compact[(tr.cdiv(n,256 if m<=16 else 64),)](s['mask'],ids,ct,bad,n,m,tr.next_power_of_2(m),c,256 if m<=16 else 64,num_warps=4)
+        row_tile=tr.next_power_of_2(m);vocab_tile=min(64,4096//row_tile) if m>16 else 256
+        union_compact[(tr.cdiv(n,vocab_tile),)](s['mask'],ids,ct,bad,n,m,row_tile,c,vocab_tile,num_warps=4)
         self.packed_count=ct
         flags=torch.empty(1,device=x.device,dtype=torch.bool)
         route_plan[(1,)](ct,s['ok'],self.force,bad,flags,n,(c,),num_warps=1)

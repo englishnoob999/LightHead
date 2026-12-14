@@ -138,8 +138,8 @@ for the EAGLE-3 draft adapter have yet to be measured.
 | `USE_LIGHTHEAD` | unset | Set `1` to enable LightHead and accept its arithmetic assumptions |
 | `VLLM_PLUGINS` | unset | Include `lighthead` if using a vLLM plugin allowlist |
 | `LIGHTHEAD_SPEC_DRAFT` | unset | Opt in to supported TP1 greedy draft LM heads |
-| `LIGHTHEAD_MAX_M` | 16 | Maximum exact M, up to 64 (experimental above 16) |
-| `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated exact shapes; other M use Vanilla. Automatic: 1..16 plus 32, 64 and the configured maximum within the engine limit |
+| `LIGHTHEAD_MAX_M` | 16 for ordinary serving; automatic up to 128 for speculative serving | Maximum exact M. Ordinary serving supports up to 64. Speculative target shapes above 64 are experimental |
+| `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated exact shapes. Ordinary serving selects 1..16 plus 32, 64 and the configured maximum within the engine limit. Speculative serving also uses vLLM's decode widths |
 | `LIGHTHEAD_EXPERIMENTAL_BF16` | unset | Opt in to experimental BF16 head support (TP1 only) |
 | `LIGHTHEAD_SHARE_WORKSPACE` | automatic (TP1 Lt: 1; TP2: 0) | Set 0 for private scratch or 1 for shared scratch |
 | `LIGHTHEAD_SEED_COUNT` | 32 | Initial certified seed geometry (not a request top-k limit) |
@@ -174,7 +174,7 @@ are research-only in this revision; fixed per-M capacity hints are used.
 Initial TP1 candidate hints: M=1: 192; M=2: 256; M=3..6: 384; M=7..8:
 512; M=9..16: 1024; M=17..32: 2048; M=33..64: 4096. TP2 defaults to the reference capacity policy (256 for a one-request engine, 1024 for larger engines); the adaptive 256/512/1024 policy is optional.
 Hints may be raised to meet seed geometry. Actual availability is qualified,
-not assumed. Exact M is never padded for native projection. TP2 capacity remains limited to 2048.
+not assumed. Exact M is never padded for native projection. Ordinary TP2 capacity remains limited to 2048.
 
 ## Limitations and numerical contract
 
@@ -244,7 +244,7 @@ with the original vLLM path and receives no LightHead acceleration.
 one-token decode it equals the number of decoding requests. Speculative
 verification can project multiple rows per request, including the bonus-token row.
 
-- The default `LIGHTHEAD_MAX_M=16` selects shapes from M=1 up to the lower
+- For ordinary serving, the default `LIGHTHEAD_MAX_M=16` selects shapes from M=1 up to the lower
   of 16 and the engine limit.
 - For ordinary serving with `--max-num-seqs 64`, set `LIGHTHEAD_MAX_M=64`
   to select M=1–16 plus M=32 and M=64 for qualification.
@@ -252,12 +252,20 @@ verification can project multiple rows per request, including the bonus-token ro
   For example, `LIGHTHEAD_BATCH_SIZES=16,24,32,48,64` selects those shapes
   with `LIGHTHEAD_MAX_M=64` and `--max-num-seqs 64`.
 
+Speculative serving automatically adds exact target shapes based on vLLM's
+maximum requests and configured draft widths. It captures every small shape
+up to 16, then uses power-of-two request counts and the largest request count
+that fits each width. For example, 32 requests and three draft tokens select
+M=1–16, 32, 64 and 128. An explicit `LIGHTHEAD_MAX_M` or
+`LIGHTHEAD_BATCH_SIZES` can limit startup work and graph memory.
+
 Serving uses the original vLLM head whenever the exact row count is absent
 or fails startup qualification. `--max-num-seqs` still controls scheduler
 capacity independently. Each qualified shape needs a graph and scratch space.
 Driver and kernel qualification can further limit which shapes become available.
 
-With the default 32 seeds, M=64 reaches the 2,048-entry seed-union limit.
+With the default 32 seeds, M=64 reaches the ordinary 2,048-entry seed-union
+limit. Speculative targets use a separate 4,096-entry limit for up to M=128.
 FP16 TP1 fixed-batch tests covered M=32 and M=64. Large-M dynamic serving
 and TP2 performance still need GPU validation.
 

@@ -27,8 +27,8 @@ def target_capacities(config, min_shard):
     for rows in config['batch_sizes']:
         if rows * seeds > min_shard:
             continue
-        grid = geometry(min_shard, 1, seeds, rows, limit=2048)
-        _, hint = tp2_capacities(rows, config)
+        grid = geometry(min_shard, 1, seeds, rows, limit=4096, speculative=True)
+        _, hint = tp2_capacities(rows, config, speculative=True)
         seed = next(cap for cap in grid if cap >= rows * seeds)
         final = next((cap for cap in grid if cap >= hint), grid[-1])
         shapes[rows] = (sorted({seed, final}), final)

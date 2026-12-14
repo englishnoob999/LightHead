@@ -1,16 +1,31 @@
 """Exact-M startup shapes and bounded candidate geometry; no GPU dependency."""
 MAX_M=64
 MAX_SEED_UNION=2048
+MAX_SPEC_M=128
+MAX_SPEC_SEED_UNION=4096
 
-def shapes(max_m, explicit=None):
-    if not 1<=max_m<=MAX_M: raise ValueError('max M must be 1..64')
+def shapes(max_m, explicit=None, *, decode_widths=None):
+    limit=MAX_M if decode_widths is None else MAX_SPEC_M
+    if not 1<=max_m<=limit: raise ValueError(f'max M must be 1..{limit}')
     if explicit is None:
-        return sorted(set(range(1,min(max_m,16)+1)) | {m for m in (32,64,max_m) if m<=max_m})
-    if not explicit or any(type(m) is not int or not 1<=m<=MAX_M for m in explicit):
-        raise ValueError('head shapes must be integers in 1..64')
+        selected=set(range(1,min(max_m,16)+1))
+        if decode_widths is None:
+            selected.update(m for m in (32,64,max_m) if m<=max_m)
+        else:
+            # Keep all small shapes and a bounded number of exact shapes for
+            # each decode width vLLM can schedule. Include the largest that fits.
+            for width,max_requests in decode_widths.items():
+                requests=min(max_requests,max_m//width)
+                if requests:
+                    selected.add(requests*width)
+                    selected.update((1<<i)*width for i in range(requests.bit_length()))
+        return sorted(selected)
+    if not explicit or any(type(m) is not int or not 1<=m<=limit for m in explicit):
+        raise ValueError(f'head shapes must be integers in 1..{limit}')
     selected=sorted(set(m for m in explicit if m<=max_m))
     if not selected: raise ValueError('no configured Head shape within engine maximum')
     return selected
 
-def geometry_ok(max_m, seed_count):
-    return 1<=max_m<=MAX_M and 1<=seed_count<=256 and max_m*seed_count<=MAX_SEED_UNION
+def geometry_ok(max_m, seed_count, *, speculative=False):
+    max_rows,max_union=(MAX_SPEC_M,MAX_SPEC_SEED_UNION) if speculative else (MAX_M,MAX_SEED_UNION)
+    return 1<=max_m<=max_rows and 1<=seed_count<=256 and max_m*seed_count<=max_union

@@ -312,7 +312,7 @@ def install(runtime_config=None):
         key['fp64_gumbel']=bool(fp64)
         key['precision_env']={k:os.getenv(k) for k in ('CUBLAS_WORKSPACE_CONFIG','VLLM_MARLIN_USE_ATOMIC_ADD','VLLM_BATCH_INVARIANT','VLLM_USE_FLASHINFER_SAMPLER','LIGHTHEAD_FORCE_PYTORCH_SAMPLER','NVIDIA_TF32_OVERRIDE')}
         if public:
-            startup_shapes={m:capacities(m,cfg['seed_count'],opt['k'],1) for m in cfg['batch_sizes']}
+            startup_shapes={m:capacities(m,cfg['seed_count'],opt['k'],1,speculative=greedy_logits) for m in cfg['batch_sizes']}
             prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],budget,algos)
         try:
             h=NativeRescoreHead(w,asset,cfg['variant'],cfg['bound_group'],9,3,cfg['ctas'],'humming',pipeline=cfg['pipeline'],warps=cfg['warps'],seed_backend=cfg['seed_backend'])

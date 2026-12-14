@@ -24,6 +24,34 @@ class Flags(list):
 
 
 class SpeculativeTests(unittest.TestCase):
+    def test_target_graph_shapes_follow_speculative_decode_widths(self):
+        from lighthead.integration.shape_policy import shapes
+        from lighthead.integration.public_runtime import capacities, options
+        from lighthead.integration.tensor_parallel.speculative import target_capacities
+        from tempfile import TemporaryDirectory
+
+        self.assertEqual(shapes(128, decode_widths={1: 32, 4: 32}),
+                         [*range(1, 17), 32, 64, 128])
+        self.assertEqual(shapes(32, decode_widths={1: 32, 2: 16, 4: 4}),
+                         [*range(1, 17), 32])
+        self.assertEqual(shapes(96, decode_widths={1: 32, 4: 32})[-2:], [64, 96])
+        with TemporaryDirectory() as directory:
+            env = {'LIGHTHEAD_CACHE_DIR': directory, 'USERPROFILE': directory}
+            widths = {1: 32, 4: 32}
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(options(1)['batch_sizes'], list(range(1, 17)))
+                self.assertEqual(options(1, decode_widths=widths)['batch_sizes'][-1], 128)
+                config = options(2, decode_widths=widths)
+                self.assertEqual(target_capacities(config, 8192)[128], ([4096], 4096))
+                os.environ['LIGHTHEAD_MAX_M'] = '64'
+                os.environ['LIGHTHEAD_BATCH_SIZES'] = '16,48,64,128'
+                self.assertEqual(options(1, decode_widths=widths)['batch_sizes'], [16, 48, 64])
+            with patch.dict(os.environ, {**env, 'LIGHTHEAD_SEED_COUNT': '64'}, clear=True):
+                self.assertEqual(options(1, decode_widths=widths)['batch_sizes'][-1], 64)
+        self.assertEqual(capacities(128, 32, 1, 1, speculative=True), ([4096], 4096))
+        with self.assertRaises(ValueError):
+            capacities(128, 32, 1, 1)
+
     def test_sharded_target_range_and_capacities(self):
         from lighthead.integration.tensor_parallel.speculative import shard_range, target_capacities
         from lighthead.integration.vllm.contract import validate_config

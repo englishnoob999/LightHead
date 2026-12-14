@@ -96,6 +96,15 @@ class PublicRuntimeTests(unittest.TestCase):
         with patch.dict(sys.modules,{'vllm':vllm,'vllm.distributed':dist,'vllm.v1.worker.gpu.model_runner':mr}),patch.dict(os.environ,env,clear=True),patch.object(pr,'_registered',False),patch.object(pr,'eligible_runner',return_value=(None,32)),patch.object(pr,'options',return_value={'public_startup':True}) as opts,patch('lighthead.integration.bootstrap.plugin.install'),patch('lighthead.integration.vllm.live.install') as hook:
             pr.register();self.assertEqual(Runner().load_model(),'loaded');opts.assert_called_once_with(1,16);hook.assert_called_once_with({'public_startup':True})
             self.assertNotIn('CUBLAS_WORKSPACE_CONFIG',os.environ);self.assertNotIn('VLLM_MARLIN_USE_ATOMIC_ADD',os.environ);self.assertEqual(os.environ['VLLM_USE_FLASHINFER_SAMPLER'],'1');self.assertNotIn('LIGHTHEAD_FORCE_PYTORCH_SAMPLER',os.environ)
+            runner=Runner()
+            runner.speculative_config=NS(num_speculative_tokens=3)
+            resolve_widths=Mock(return_value={4:32,2:16})
+            runner.vllm_config=NS(get_decode_cudagraph_query_lens=resolve_widths)
+            pr._registered=False;opts.reset_mock();hook.reset_mock()
+            pr.register();self.assertEqual(runner.load_model(),'loaded')
+            resolve_widths.assert_called_once_with(4)
+            opts.assert_called_once_with(1,decode_widths={1:32,2:16,4:32})
+            hook.assert_called_once_with({'public_startup':True})
 
     def test_runner_contract(self):
         import torch

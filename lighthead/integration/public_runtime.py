@@ -10,20 +10,35 @@ import tempfile
 from pathlib import Path
 from lighthead.sampling.policy import f32
 from lighthead.integration.bootstrap import rn_assumptions_accepted
-from lighthead.integration.shape_policy import shapes,geometry_ok
+from lighthead.integration.shape_policy import MAX_M,MAX_SPEC_M,MAX_SPEC_SEED_UNION,shapes,geometry_ok
 
 _registered=False
 
 
-def options(tp, max_m=None):
-    m=int(os.getenv('LIGHTHEAD_MAX_M','16')) if max_m is None else max_m
-    k=int(os.getenv('LIGHTHEAD_TOP_K','20'));s=int(os.getenv('LIGHTHEAD_SEED_COUNT','32'))
-    p=f32(float(os.getenv('LIGHTHEAD_TOP_P','0.95')));t=f32(float(os.getenv('LIGHTHEAD_TEMPERATURE','0.6')))
-    if tp<1 or not (1<=m<=64 and 1<=k<=s<=256 and 0<p<=1 and 0<t<float('inf')):
-        raise ValueError('LightHead requires positive TP, MAX_M=1..64, 1<=top_k<=seed_count<=256, valid top_p/temperature')
-    if not geometry_ok(m,s):raise ValueError('LightHead seed geometry exceeds 2048')
+def options(tp, max_m=None, *, decode_widths=None):
+    speculative=decode_widths is not None
+    limit=MAX_SPEC_M if speculative else MAX_M
+    configured_max=os.getenv('LIGHTHEAD_MAX_M')
+    if max_m is None:
+        max_m_default=limit if speculative else 16
+        m=int(configured_max) if configured_max is not None else max_m_default
+    else:
+        m=max_m
+    s=int(os.getenv('LIGHTHEAD_SEED_COUNT','32'))
+    if speculative:
+        k,p,t=1,1.,1.
+    else:
+        k=int(os.getenv('LIGHTHEAD_TOP_K','20'))
+        p=f32(float(os.getenv('LIGHTHEAD_TOP_P','0.95')));t=f32(float(os.getenv('LIGHTHEAD_TEMPERATURE','0.6')))
+    if tp<1 or not (1<=m<=limit and 1<=k<=s<=256 and 0<p<=1 and 0<t<float('inf')):
+        raise ValueError(f'LightHead requires positive TP, MAX_M=1..{limit}, 1<=top_k<=seed_count<=256, valid top_p/temperature')
+    if speculative:
+        m=min(m,max(width*count for width,count in decode_widths.items()))
+        if configured_max is None and max_m is None:
+            m=min(m,MAX_SPEC_SEED_UNION//s)
+    if not geometry_ok(m,s,speculative=speculative):raise ValueError('LightHead seed geometry exceeds the startup capacity limit')
     requested=os.getenv('LIGHTHEAD_BATCH_SIZES')
-    selected=shapes(m,[int(v) for v in requested.split(',')] if requested else None)
+    selected=shapes(m,[int(v) for v in requested.split(',')] if requested else None,decode_widths=decode_widths)
     cache=Path(os.getenv('LIGHTHEAD_CACHE_DIR',str(Path(os.getenv('XDG_CACHE_HOME',str(Path.home()/'.cache')))/'lighthead'))).expanduser().resolve()
     cache.mkdir(parents=True,exist_ok=True)
     diag=os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR');root=Path(diag or tempfile.mkdtemp(prefix='runtime-',dir=cache)).resolve();root.mkdir(parents=True,exist_ok=True)
@@ -47,7 +62,9 @@ def options(tp, max_m=None):
         cfg['tp2_capacity_override']=int(os.getenv('LIGHTHEAD_TP2_CAPACITY','0'))
         cfg['tp2_assets_override']=os.getenv('LIGHTHEAD_DEV_TP2_ASSETS') if diag else None
         cfg['profile']=bool(diag and os.getenv('LIGHTHEAD_DEV_TP_PROFILE')=='1')
-        if cfg['tp2_capacity_policy'] not in ('reference','adaptive') or cfg['tp2_capacity_override'] not in (0,64,96,128,192,256,384,512,768,1024,1536,2048):
+        overrides=(0,64,96,128,192,256,384,512,768,1024,1536,2048)
+        if speculative:overrides+=(3072,4096)
+        if cfg['tp2_capacity_policy'] not in ('reference','adaptive') or cfg['tp2_capacity_override'] not in overrides:
             raise ValueError('invalid TP2 capacity policy or override')
         if cfg['tp2_capacity_override'] and cfg['tp2_capacity_override']<max(k,max(selected)*s):
             raise ValueError('TP2 capacity override must fit the largest seed union')
@@ -56,24 +73,24 @@ def options(tp, max_m=None):
     return cfg
 
 
-def capacities(m,seed_count,k,tp,*,hint=None):
+def capacities(m,seed_count,k,tp,*,hint=None,speculative=False):
     # Performance hints only. No padding M. Overflow goes to exact fallback.
     from lighthead.native.lt_backend.gate import geometry
-    grid=geometry(4096,k,seed_count,m,limit=4096 if tp==1 and m>16 else 2048)
+    grid=geometry(4096,k,seed_count,m,limit=4096 if speculative or (tp==1 and m>16) else 2048,speculative=speculative)
     if hint is None:hint=(192 if m==1 else 256 if m==2 else 384 if m<=6 else 512 if m<=8 else 1024 if m<=16 else 2048 if m<=32 else 4096) if tp==1 else (256 if m<=2 else 512 if m<=8 else 1024 if m<=16 else 2048)
     seed=next(c for c in grid if c>=m*seed_count)
     final=next(c for c in grid if c>=max(hint,seed,k))
     return sorted({seed,final}),final
 
 
-def tp2_capacities(m,cfg):
+def tp2_capacities(m,cfg,*,speculative=False):
     # The reference dynamic benchmark used cap=1024 for every M. C=1
     # also has independent measured evidence for a smaller cap=256.
     # These are reproducible presets, not a claim of optimality on every GPU.
     override=cfg.get('tp2_capacity_override',0)
     policy=cfg.get('tp2_capacity_policy','reference')
     hint=override or ((256 if max(cfg['batch_sizes'])==1 else 1024 if m<=16 else 2048) if policy=='reference' else None)
-    return capacities(m,cfg['seed_count'],cfg['sampler']['k'],2,hint=hint)
+    return capacities(m,cfg['seed_count'],1 if speculative else cfg['sampler']['k'],2,hint=hint,speculative=speculative)
 
 
 def cache_key(data):
@@ -276,13 +293,18 @@ def register():
                     )
                     if draft_reason is None:
                         reason, c = None, draft_limit
-            if reason is None:
-                c *= 1 + spec.num_speculative_tokens
         if reason:
             print('[LightHead] Stock only:',reason,flush=True);return original(self,*a,**kw)
-        maximum=int(os.getenv('LIGHTHEAD_MAX_M','16'))
-        if not 1<=maximum<=64:raise ValueError('LIGHTHEAD_MAX_M must be 1..64')
-        cfg=options(tp,min(c,maximum))
+        if spec is not None and not developer:
+            width=1+spec.num_speculative_tokens
+            query_lens=getattr(getattr(self,'vllm_config',None),'get_decode_cudagraph_query_lens',None)
+            widths=query_lens(width) if query_lens is not None else {width:c}
+            # A speculative engine can still schedule ordinary sampling rows.
+            cfg=options(tp,decode_widths={**widths,1:c})
+        else:
+            maximum=int(os.getenv('LIGHTHEAD_MAX_M','16'))
+            if not 1<=maximum<=MAX_M:raise ValueError(f'LIGHTHEAD_MAX_M must be 1..{MAX_M}')
+            cfg=options(tp,min(c,maximum))
         # Both original live installers own their runner hook thereafter. No file
         # based runtime config, benchmark process, or worker extension required.
         GPUModelRunner.load_model=original

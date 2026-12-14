@@ -1,10 +1,12 @@
 """Capacity geometry and audit evidence. Pure Python; no model-specific tables."""
 from lighthead.native.audit_gate.gate import validated_caps as old_validated
+from lighthead.integration.shape_policy import MAX_M,MAX_SPEC_M
 
 
-def geometry(n,k,seed_count,m,limit=4096):
+def geometry(n,k,seed_count,m,limit=4096,*,speculative=False):
     # Geometric probe grid, not a claim about actual cuBLAS tile sizes.
-    if not (1<=k<=seed_count<=256 and 1<=m<=64 and m*seed_count<=n and 1<=limit<=4096):
+    max_rows=MAX_SPEC_M if speculative else MAX_M
+    if not (1<=k<=seed_count<=256 and 1<=m<=max_rows and m*seed_count<=n and 1<=limit<=4096):
         raise ValueError('invalid capacity geometry')
     hi=min(n,limit);lo=1<<(max(64,k)-1).bit_length()
     caps=set();c=lo

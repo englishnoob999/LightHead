@@ -36,9 +36,7 @@ class DynamicServingPath(DynamicCapacityPath):
         self.stock_draft_tokens = stock_draft_tokens
         if draft_targets is not None:
             self.draft_tokens = torch.empty(m, device=dev, dtype=torch.int64)
-        if greedy_logits:
-            self.greedy_k = torch.ones(m, device=dev, dtype=torch.int32)
-        else:
+        if not greedy_logits:
             self.samplers={c:BatchSampler(m,n,c,dev,head.sample_k,p,temp,fp64,dynamic=dynamic,dtype=x.dtype) for c in self.active_caps}
             self.sampler=self.samplers[self.capmax]
             self._materializers={c:s.materialize for c,s in self.samplers.items()}
@@ -59,7 +57,8 @@ class DynamicServingPath(DynamicCapacityPath):
     def execute(self,if_body,warm=False):
         x=self.x;h=self.head;m=self.m;n=self.n;dev=x.device;capmax=self.capmax
         samp = None if self.greedy_logits else self.sampler
-        runtime_k = self.greedy_k if self.greedy_logits else samp.K
+        # Greedy paths use the fixed K=1 on the head and need no large-K branch.
+        runtime_k = None if self.greedy_logits else samp.K
         full_linear=F.linear
         # The original seed GEMM has its own independently qualified shape.
         # Final capacity may be smaller than M*seed_count when rows overlap.
@@ -69,7 +68,9 @@ class DynamicServingPath(DynamicCapacityPath):
             samp.route.zero_();samp.reason.fill_(3)
         ui=torch.empty(capmax,device=dev,dtype=torch.int32);uc=torch.zeros(1,device=dev,dtype=torch.int32)
         if m==1:pack_final[(tr.cdiv(capmax,128),)](s['seed'],s['terminal_lists'][0],s['terminal'],s['mask'],ui,uc,bad,n,self.seed_count,capmax,128,num_warps=4)
-        else:union_compact[(tr.cdiv(n,256 if m<=16 else 64),)](s['mask'],ui,uc,bad,n,m,tr.next_power_of_2(m),capmax,256 if m<=16 else 64,num_warps=4)
+        else:
+            row_tile=tr.next_power_of_2(m);vocab_tile=min(64,4096//row_tile) if m>16 else 256
+            union_compact[(tr.cdiv(n,vocab_tile),)](s['mask'],ui,uc,bad,n,m,row_tile,capmax,vocab_tile,num_warps=4)
         self.packed_ids=ui;self.packed_count=uc
         flags=torch.empty(len(self.active_caps),device=dev,dtype=torch.bool)
         plan[(1,)](uc,s['ok'],self.force,bad,self.enabled,flags,n,tuple(self.active_caps),num_warps=1)

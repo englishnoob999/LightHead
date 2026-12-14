@@ -6,6 +6,7 @@ padding, copy or synchronization is added to replay. Views are created during
 capture with their original contiguous logical shapes and a zero offset.
 """
 import threading
+from lighthead.integration.shape_policy import MAX_SPEC_M
 
 
 def resolve_workspace(requested, tp):
@@ -23,7 +24,7 @@ class SharedWorkspace:
     def __init__(self, weight, max_m, max_capacity, lt_bytes):
         import torch
         n,d=weight.shape
-        if not 1<=max_m<=64 or not 1<=max_capacity<=n or lt_bytes<0:
+        if not 1<=max_m<=MAX_SPEC_M or not 1<=max_capacity<=n or lt_bytes<0:
             raise ValueError('invalid shared workspace geometry')
         self.n,self.d,self.max_m,self.max_capacity=n,d,max_m,max_capacity
         self.bounds={name:torch.empty((max_m,n),device=weight.device,

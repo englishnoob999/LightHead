@@ -215,7 +215,8 @@ def install(runtime_config=None):
         # Screen real rows only. Native descriptors above still qualify against
         # vLLM's original local GEMM width, including physical padding.
         h,padded=build_shard_head(real_w,asset,cfg['variant'],ctas=cfg['ctas'],warps=cfg['warps'],pipeline=cfg['pipeline'],seed_backend=cfg['seed_backend']);h.sample_k=1 if spec_target else opt['k'];del asset
-        grid=capacity_grid(s,h.sample_k,cfg['seed_count'],max(shape_ms),limit=2048);paths={};shapes={};samplers={}
+        grid=None if spec_target else capacity_grid(s,h.sample_k,cfg['seed_count'],max(shape_ms),limit=2048)
+        paths={};shapes={};samplers={}
         configs,planned=load_rank_plan(cfg.get('tuning_plan'),h,r['sha256'],cfg['variant'],rank,shape_ms,dict(cfg,fp64_gumbel=bool(self.sampler.use_fp64_gumbel)))
         bind(h,configs);startup_check(h,configs)
         if graph_gather and not spec_target:
@@ -237,7 +238,7 @@ def install(runtime_config=None):
                 requested,cap_request=startup_shapes[m]
                 if spec_target:
                     # The smallest shard can add its exact width to the grid.
-                    valid_capacity=max(requested)<=min(s,2048)
+                    valid_capacity=max(requested)<=min(s,4096)
                 else:
                     valid_capacity=all(c in grid for c in requested)
                 if not valid_capacity:raise RuntimeError('public capacity outside actual shard geometry')
