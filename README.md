@@ -71,7 +71,7 @@ Use greedy requests (`temperature: 0`) for target acceleration.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 USE_LIGHTHEAD=1 \
-LIGHTHEAD_SPEC_DRAFT=1 vllm serve Qwen/Qwen3-8B --dtype half --tensor-parallel-size 1 \
+LIGHTHEAD_SPEC_DRAFT=1 vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --tensor-parallel-size 1 \
   --max-model-len 2048 --max-num-seqs 1 \
   --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
   --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"draft_sample_method":"greedy","rejection_sample_method":"standard"}'
