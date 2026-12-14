@@ -58,7 +58,7 @@ conditional CUDA graphs, Triton, FlashInfer, and Humming Native.
 ```bash
 python3 -m pip install --no-deps -e .
 
-VLLM_PLUGINS=lighthead LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1 \
+USE_LIGHTHEAD=1 \
   vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --max-num-seqs 16
 ```
 
@@ -71,7 +71,7 @@ This example enables LightHead on the target and draft heads at TP=1.
 Use greedy requests (`temperature: 0`) for target acceleration.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 VLLM_PLUGINS=lighthead LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1 \
+CUDA_VISIBLE_DEVICES=0 USE_LIGHTHEAD=1 \
 LIGHTHEAD_SPEC_DRAFT=1 vllm serve Qwen/Qwen3-8B --dtype half --tensor-parallel-size 1 \
   --max-model-len 2048 --max-num-seqs 1 \
   --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
