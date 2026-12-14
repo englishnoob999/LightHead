@@ -4,6 +4,94 @@ from .contract import geometry,choose_cap,validate_evidence,centralized_fallback
 from .plan import shared_capacity
 
 class TestCPU(unittest.TestCase):
+    def test_speculative_winner_merge_and_fallback(self):
+        from .speculative import merge_winners
+
+        ids = torch.tensor([[5, 8], [0, 12], [4, 9], [7, 15]])
+        logits = torch.tensor([[-4., -3.], [3., 3.], [-0., 0.], [4., 3.]], dtype=torch.float16)
+        packet = (ids << 16) | (logits.view(torch.int16).long() & 65535)
+        self.assertEqual(merge_winners(packet, 16, 8, 2).tolist(), [8, 0, 4, 7])
+        for invalid in (-1, 5 << 16, 16 << 16, (8 << 16) | 0x7E00):
+            broken = packet.clone()
+            broken[0, 1] = invalid
+            self.assertIsNone(merge_winners(broken, 16, 8, 2))
+
+    def test_speculative_winner_merge_across_padded_shards(self):
+        from .speculative import merge_winners, shard_range
+
+        gen = torch.Generator().manual_seed(27)
+        for tp in (3, 4, 8):
+            with self.subTest(tp=tp):
+                stride = 8
+                vocab = stride * tp - 3
+                logits = torch.randint(-8, 9, (16, vocab), generator=gen).half()
+                logits[0, :] = -0.0
+                logits[0, -1] = 0.0
+                shards = []
+                for rank in range(tp):
+                    start, end = shard_range(vocab, stride, tp, rank)
+                    value, offset = logits[:, start:end].max(dim=1)
+                    word = ((start + offset) << 16) | (value.view(torch.int16).long() & 65535)
+                    shards.append(word)
+                packet = torch.stack(shards, dim=1)
+                self.assertTrue(torch.equal(merge_winners(packet, vocab, stride, tp), logits.argmax(1)))
+                for rank in range(tp):
+                    invalid = packet.clone()
+                    invalid[1, rank] = -1
+                    self.assertIsNone(merge_winners(invalid, vocab, stride, tp))
+                packet[0, -1] = vocab << 16
+                self.assertIsNone(merge_winners(packet, vocab, stride, tp))
+
+    def test_speculative_projection_uses_stock_if_either_rank_fails(self):
+        from collections import Counter
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock
+        from .speculative import DistributedGreedyProjection
+
+        x = torch.zeros((2, 8), dtype=torch.float16)
+        packet = torch.tensor([[1 << 16], [2 << 16]])
+        peer = torch.tensor([[10 << 16], [11 << 16]])
+        gather = Mock(return_value=torch.cat((packet, peer), 1))
+        path = NS(x=x, m=2, rank=1, run=Mock(return_value=packet))
+        drafter = NS(draft_logits=None)
+        model = NS(compute_sample_logits=Mock(return_value='stock'))
+        projection = DistributedGreedyProjection({2: path}, None, Counter(), gather, 16, 8, 2, drafter)
+        projection.bind_target(model)
+        self.assertEqual(model.compute_sample_logits(x), 'stock')
+        gather.assert_not_called()
+        with projection.for_sample():
+            actual = model.compute_sample_logits(x)
+            self.assertEqual(actual.argmax(1).tolist(), [1, 2])
+            self.assertEqual(torch.isfinite(actual).sum(1).tolist(), [1, 1])
+            peer[1, 0] = -1
+            gather.return_value = torch.cat((packet, peer), 1)
+            self.assertEqual(model.compute_sample_logits(x), 'stock')
+            drafter.draft_logits = object()
+            gather.return_value = torch.full_like(gather.return_value, -1)
+            self.assertEqual(model.compute_sample_logits(x), 'stock')
+            self.assertTrue((gather.call_args.args[0] == -1).all())
+        self.assertEqual(path.run.call_count, 2)
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'requires CUDA and Triton')
+    def test_speculative_local_winner_cuda(self):
+        from .speculative import merge_winners
+        from .speculative_wire import encode_winners
+
+        device = 'cuda'
+        keys = torch.tensor([[5, 0, 8, 3], [7, 2, 8, 4]], device=device, dtype=torch.int32)
+        vals = torch.tensor([[0., -0., -torch.inf, -1.], [3., 4., -torch.inf, 0.]], device=device)
+        good = torch.tensor(True, device=device)
+        left = encode_winners(keys, vals, good, 8, 0)
+        right = encode_winners(keys, vals + 1, good, 8, 8)
+        tail_keys = torch.tensor([[0, 1, 5, 5], [3, 2, 5, 5]], device=device, dtype=torch.int32)
+        tail_vals = torch.tensor([[1., 2., -torch.inf, -torch.inf], [4., 3., -torch.inf, -torch.inf]], device=device)
+        tail = encode_winners(tail_keys, tail_vals, good, 5, 16)
+        self.assertEqual(merge_winners(torch.cat((left, right, tail), 1), 21, 8, 3).tolist(), [17, 10])
+        self.assertEqual((left >> 16).flatten().tolist(), [0, 2])
+        good.fill_(False)
+        invalid = encode_winners(keys, vals, good, 8, 8)
+        self.assertIsNone(merge_winners(torch.cat((left, invalid, tail), 1), 21, 8, 3))
+
     def test_named_worker_rpc(self):
         from unittest.mock import Mock, patch
         from .worker_rpc import LightHeadTP2WorkerExtension, flush_workers, METHOD

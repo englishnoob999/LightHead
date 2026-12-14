@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from lighthead.utils.common import read, write, csvwrite
+from lighthead.integration.bootstrap import rn_assumptions_accepted
 from .divergence import load_trace
 from .serving_eval import parser as evaluation_parser
 
@@ -191,5 +192,5 @@ def main(argv=None):
         except ValueError as exc:p.error(str(exc))
         workloads=direct_workloads(a)
     if a.speed_repeats<1:p.error('positive --speed-repeats required')
-    if not(a.assume_rn or os.getenv('LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS')=='1'):p.error('explicit conditional RN assumptions required')
+    if not(a.assume_rn or rn_assumptions_accepted()):p.error('explicit conditional RN assumptions required')
     return execute(a.out,workloads,a.speed_repeats)

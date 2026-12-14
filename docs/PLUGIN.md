@@ -3,7 +3,7 @@
 The normal serving path no longer runs a Stock/Audit/Speed workload, captures
 prompts, searches dispatch configurations, or requires an E2E audit profile.
 The vLLM plugin registers through `vllm.general_plugins`; the worker determines
-TP and available batch sizes from the loaded runner. TP1 and TP2 reuse the existing
+TP and available batch sizes from the loaded runner. The serving paths reuse the existing
 Humming Native INT5 / progressive residual / FP16 recomputation implementation.
 No vLLM source files are patched on disk. This remains an experimental adapter to
 private V2 runner APIs in vLLM 0.34.0, not a generic version-independent plugin.
@@ -15,16 +15,17 @@ CUDA headers, a C++ compiler and conditional CUDA graph support are required.
 
 ```bash
 pip install --no-deps -e .
-export VLLM_PLUGINS=lighthead
-export LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1
+export USE_LIGHTHEAD=1
 vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --max-num-seqs 16
 ```
 
 For TP2 expose two matching GPUs (`CUDA_VISIBLE_DEVICES=0,1`) and add
 `--tensor-parallel-size 2`. Hugging Face model IDs use the standard model cache;
 local checkpoint paths also work. No manual assets or benchmark profiles are needed.
-Installing alone does not activate the plugin: explicitly select `lighthead`.
-The old `LIGHTHEAD_ENABLED=1` remains supported; `LIGHTHEAD_ENABLED=0` opts out.
+`USE_LIGHTHEAD=1` enables the plugin and accepts the arithmetic assumptions
+behind candidate screening. If you already set `VLLM_PLUGINS`, include `lighthead`
+in that list. Existing `LIGHTHEAD_ENABLED` and `LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS`
+settings still work when `USE_LIGHTHEAD` is unset.
 
 ### Serving compatibility, not a reproducibility profile
 
@@ -72,7 +73,7 @@ unvalidated; published measurements use the reference evaluation profile.
 A GPU-only sampler smoke test (mixed parameters and forced fallback) is
 available as `python -m lighthead.sampling.dynamic_gpu_smoke`.
 
-## Speculative decoding (experimental, TP1)
+## Speculative decoding (experimental)
 
 Use vLLM's regular `--speculative-config` option. With standard rejection
 sampling, LightHead can accelerate the target LM head for an all-greedy
@@ -86,7 +87,7 @@ with four drafts each need an M=10 path. Eligible greedy steps before the first
 draft is available can also use the target path.
 
 Set `LIGHTHEAD_SPEC_DRAFT=1` to qualify the greedy draft LM head from its own
-weights. The draft path counts one row per proposal request. It supports
+weights on TP1. The draft path counts one row per proposal request. It supports
 standalone `draft_model` checkpoints with the reviewed model/head layouts and
 the vLLM 0.34 native `Eagle3LlamaForCausalLM` implementation. The EAGLE-3
 path selects the best certified candidate directly in the target vocabulary,
@@ -99,10 +100,20 @@ draft graph while keeping LightHead's own head graphs. `--enforce-eager` is
 also available for a smoke test. With full vLLM draft graph replay, vLLM runs
 the original draft projection inside its graph.
 
+For TP=2 or higher, use `--dtype half --tensor-parallel-size N` with a target
+and draft combination that vLLM supports at the chosen TP size. LightHead
+accelerates the greedy target head with standard rejection sampling, fixed
+draft allocation, and vLLM's default unsharded sampler. Each rank sends its
+best certified token per logits row. Physical vocabulary padding is excluded
+from the candidates. If any shard fails the certificate, all ranks use the
+original projection. The draft head uses vLLM. Look for
+`[LightHead] TP<N> speculative target accelerated` on the first successful live
+step. `LIGHTHEAD_BATCH_SIZES` still counts target logits rows. The standard
+LightHead sampling path for serving without speculation supports TP1 and TP2.
+
 ```bash
 export CUDA_VISIBLE_DEVICES=0
-export VLLM_PLUGINS=lighthead
-export LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1
+export USE_LIGHTHEAD=1
 export LIGHTHEAD_SPEC_DRAFT=1
 
 vllm serve Qwen/Qwen3-8B --dtype half --tensor-parallel-size 1 \
@@ -124,8 +135,8 @@ for the EAGLE-3 draft adapter have yet to be measured.
 
 | Environment variable | Default | Purpose |
 |---|---|---|
-| `VLLM_PLUGINS` | not explicitly selected | Select `lighthead` to activate |
-| `LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS` | unset | Explicit acceptance of conditional arithmetic assumptions |
+| `USE_LIGHTHEAD` | unset | Set `1` to enable LightHead and accept its arithmetic assumptions |
+| `VLLM_PLUGINS` | unset | Include `lighthead` if using a vLLM plugin allowlist |
 | `LIGHTHEAD_SPEC_DRAFT` | unset | Opt in to supported TP1 greedy draft LM heads |
 | `LIGHTHEAD_MAX_M` | 16 | Maximum exact M, up to 64 (experimental above 16) |
 | `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated exact shapes; other M use Vanilla. Automatic: 1..16 plus 32, 64 and the configured maximum within the engine limit |
@@ -134,9 +145,10 @@ for the EAGLE-3 draft adapter have yet to be measured.
 | `LIGHTHEAD_SEED_COUNT` | 32 | Initial certified seed geometry (not a request top-k limit) |
 | `LIGHTHEAD_CACHE_DIR` | `$XDG_CACHE_HOME/lighthead` or `~/.cache/lighthead` | Trusted local weight-statistics and Native startup cache |
 
-Disable by setting `LIGHTHEAD_ENABLED=0` and clearing any legacy research
-profile variables, or exclude `lighthead` from `VLLM_PLUGINS` and restart.
-TP2 requires matching GPU/sampler contracts and exactly two world ranks.
+Disable by setting `USE_LIGHTHEAD=0` or excluding `lighthead` from
+`VLLM_PLUGINS`, then restart the server.
+The ordinary TP2 compact sampler requires matching GPU/sampler contracts and
+exactly two world ranks.
 Unexpected CUDA/compilation failures stop rather than continuing in a possibly
 corrupted CUDA context. See [evaluation](DEVELOPMENT.md#reference-settings) for
 all settings used to reproduce measured results.
@@ -175,8 +187,9 @@ The combined benchmark observes cross-run agreement; identical
 results on a finite sample do not prove unconditional sequence identity.
 The reviewed model families are Qwen3, Qwen3-MoE and Llama with supported
 head layout. Tied embeddings, BF16 and M>16 are new experimental coverage, not
-validated by the published FP16 benchmark. TP>2 and CUDA Graph allocator-pool sharing
-are not supported. Explicit scratch sharing defaults to on for TP1 Lt; TP2 remains opt-in.
+validated by the published FP16 benchmark. TP>2 is experimental and supports
+the greedy speculative target path. Explicit scratch sharing defaults to on for
+TP1 Lt and is opt-in for multi-GPU paths.
 The dynamic serving path leaves scheduling and caching options intact; their
 interaction with the adapter requires hardware validation.
 

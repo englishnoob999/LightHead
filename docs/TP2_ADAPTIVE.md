@@ -22,7 +22,7 @@ measured waves. Re-measure the legacy graph strategy in this new harness.
 ## Commands (inside existing TP2 container)
 
 ```bash
-export LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1
+export USE_LIGHTHEAD=1
 export HF_HUB_OFFLINE=1 LIGHTHEAD_HF_LOCAL_ONLY=1
 export MODEL="$(python3 -m lighthead.data.model_cache JunHowie/Qwen3-8B-GPTQ-Int4 --local-only)"
 python3 -m torch.distributed.run --standalone --nproc-per-node=2 \

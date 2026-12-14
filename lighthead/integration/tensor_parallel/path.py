@@ -8,9 +8,10 @@ from lighthead.core.metadata.kernels import pack_union
 from .wire import encode_local,encode_local_topk,encode_local_support
 
 class LocalPath(BatchPath):
-    def __init__(self,head,x,native,cap,seed_count,stock,policy='qualified',rank=0,external_projection=False,packet_topk=None,graph=True,packet_support=None,dynamic=False):
+    def __init__(self,head,x,native,cap,seed_count,stock,policy='qualified',rank=0,external_projection=False,packet_topk=None,graph=True,packet_support=None,dynamic=False,greedy_vocab_start=None):
         self.cap=cap;self.stock=stock;self.policy=policy;self.rank=rank;self.dynamic=dynamic
-        self.runtime_k=torch.full((x.shape[0],),head.sample_k,device=x.device,dtype=torch.int32) if dynamic else None
+        self.greedy_vocab_start=greedy_vocab_start
+        self.runtime_k=torch.full((x.shape[0],),1 if greedy_vocab_start is not None else head.sample_k,device=x.device,dtype=torch.int32) if dynamic else None
         self.packet_topk=packet_topk;self.packet_support=packet_support;self.packet_cap=packet_support if packet_support is not None else cap if packet_topk is None else packet_topk
         if not 1<=self.packet_cap<=cap:raise ValueError('invalid wire capacity')
         self.stats=torch.zeros(3,device=x.device,dtype=torch.int64)
@@ -39,8 +40,12 @@ class LocalPath(BatchPath):
         self.route.copy_(good.to(torch.int32));self.used_capacity[0].copy_(good.to(torch.int32)*c)
         # A failure sends only a status and sentinel slots; the distributed caller
         # performs the original full projection on BOTH ranks outside this graph.
-        self.y=(encode_local_support(self.keys,self.values,self.route,n,self.rank,h.sample_k,self.packet_support) if self.packet_support is not None else encode_local(self.keys,self.values,self.route,n,self.rank) if self.packet_topk is None
-                else encode_local_topk(self.keys,self.values,self.route,n,self.rank,self.packet_topk))
+        if self.greedy_vocab_start is not None:
+            from .speculative_wire import encode_winners
+            self.y=encode_winners(self.keys,self.values,good,n,self.greedy_vocab_start)
+        else:
+            self.y=(encode_local_support(self.keys,self.values,self.route,n,self.rank,h.sample_k,self.packet_support) if self.packet_support is not None else encode_local(self.keys,self.values,self.route,n,self.rank) if self.packet_topk is None
+                    else encode_local_topk(self.keys,self.values,self.route,n,self.rank,self.packet_topk))
         self.stats[0].add_(1);self.stats[1].add_(self.route.to(torch.int64));self.stats[2].add_(ct.reshape(()).to(torch.int64))
         return self.y
 

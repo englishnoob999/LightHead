@@ -11,6 +11,7 @@ import sys
 import time
 from pathlib import Path
 from lighthead.utils.common import write,csvwrite
+from lighthead.integration.bootstrap import rn_assumptions_accepted
 
 
 def compare(reference,actual):
@@ -40,7 +41,7 @@ def worker(config):
             if k not in ('LIGHTHEAD_CACHE_DIR',):os.environ.pop(k,None)
     from lighthead.integration.public_runtime import VERIFICATION_ENV
     os.environ.update(VERIFICATION_ENV)
-    os.environ.update(VLLM_PLUGINS='lighthead',LIGHTHEAD_ENABLED='1',LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS='1',LIGHTHEAD_DEV_DIAGNOSTICS_DIR=str(root),LIGHTHEAD_DEV_REFERENCE='1' if mode=='stock' else '0',LIGHTHEAD_MAX_M=str(a['max_m']),LIGHTHEAD_TOP_K=str(a['sample_k']),LIGHTHEAD_SEED_COUNT=str(a['seed_count']),LIGHTHEAD_TOP_P=str(a['top_p']),LIGHTHEAD_TEMPERATURE=str(a['temperature']),VLLM_WORKER_MULTIPROC_METHOD='spawn',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1')
+    os.environ.update(VLLM_PLUGINS='lighthead',LIGHTHEAD_ENABLED='1',USE_LIGHTHEAD='1',LIGHTHEAD_DEV_DIAGNOSTICS_DIR=str(root),LIGHTHEAD_DEV_REFERENCE='1' if mode=='stock' else '0',LIGHTHEAD_MAX_M=str(a['max_m']),LIGHTHEAD_TOP_K=str(a['sample_k']),LIGHTHEAD_SEED_COUNT=str(a['seed_count']),LIGHTHEAD_TOP_P=str(a['top_p']),LIGHTHEAD_TEMPERATURE=str(a['temperature']),VLLM_WORKER_MULTIPROC_METHOD='spawn',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1')
     if cfg.get('batch_invariant') or a.get('rescore_backend','lt') not in (None,'lt') or a.get('benchmark_mode','speed')!='speed':
         raise ValueError('source uses a removed diagnostic; run a new benchmark')
     workspace=a.get('workspace','private')
@@ -341,7 +342,7 @@ def main(verify=False):
     if a.head_shapes is None and a.max_m>16:
         from lighthead.integration.shape_policy import shapes
         a.head_shapes=sorted(set(shapes(a.max_m))|set(a.batch_sizes))
-    if not(a.assume_rn or os.getenv('LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS')=='1'):p.error('explicit conditional RN assumptions required')
+    if not(a.assume_rn or rn_assumptions_accepted()):p.error('explicit conditional RN assumptions required')
     if not (all(1<=m<=a.max_m<=64 for m in a.batch_sizes) and 1<=a.sample_k<=a.seed_count<=256 and a.seed_count*a.max_m<=2048 and 0<a.top_p<=1 and 0<a.temperature<float('inf') and min(a.waves,a.input_len,a.output_len,a.warmup_output_len,a.stock_repeats,a.speed_repeats)>0 and (a.max_model_len is None or a.max_model_len>=a.input_len+max(a.output_len,a.warmup_output_len))):p.error('invalid settings')
     if not verify:
         try:apply_benchmark_mode(a)

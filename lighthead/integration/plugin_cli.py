@@ -4,6 +4,7 @@ The profile replays audited engine options, not arbitrary engine arguments.
 import argparse,csv,json,os,shlex,subprocess,sys
 from pathlib import Path
 from lighthead.utils.common import write
+from lighthead.integration.bootstrap import rn_assumptions_accepted
 
 
 def read(p):return json.loads(Path(p).read_text())
@@ -83,7 +84,7 @@ def export_main():
 def configure():
     p=argparse.ArgumentParser(description='Prepare assets, qualify every exact M, run Stock/Audit/Speed, export vLLM plugin profile.')
     p.add_argument('model');p.add_argument('--out',type=Path,required=True);p.add_argument('--tp',type=int,choices=[1,2],default=1);p.add_argument('--max-batch-size',type=int,choices=range(1,17),default=8);p.add_argument('--input-len',type=int,default=128);p.add_argument('--output-len',type=int,default=512);p.add_argument('--max-model-len',type=int);p.add_argument('--waves',type=int,default=4);p.add_argument('--seed',type=int,default=1270000);p.add_argument('--sample-k',type=int,default=20);p.add_argument('--seed-count',type=int,default=32);p.add_argument('--top-p',type=float,default=.95);p.add_argument('--temperature',type=float,default=.6);p.add_argument('--asset',type=Path);p.add_argument('--tp-capacity',type=int,default=1024);p.add_argument('--gpu-memory-utilization',type=float,default=.6);p.add_argument('--kv-cache-memory-bytes',type=int,default=4294967296);p.add_argument('--linear-backend',choices=['marlin','humming'],default='marlin');p.add_argument('--assume-rn',action='store_true');p.add_argument('--allow-paired-divergence',action='store_true');a=p.parse_args()
-    if not(a.assume_rn or os.getenv('LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS')=='1'):p.error('read proof assumptions, then explicitly pass --assume-rn')
+    if not(a.assume_rn or rn_assumptions_accepted()):p.error('read proof assumptions, then explicitly pass --assume-rn')
     out=a.out.resolve();out.mkdir(parents=True,exist_ok=False);root=out/'qualification'
     cmd=[sys.executable,'-m','lighthead','evaluate',a.model,str(root),'--tp',str(a.tp),'--target','e2e','--metric','all','--method','stock','lighthead','--dynamic-m','--e2e-harness','offline','--batch-sizes',str(a.max_batch_size),'--assume-rn']
     for k in ('input_len','output_len','waves','seed','sample_k','seed_count','top_p','temperature','gpu_memory_utilization','kv_cache_memory_bytes','linear_backend','tp_capacity'):

@@ -1,8 +1,20 @@
 """Opt-in vLLM plugin entry point. No hook unless explicitly configured."""
 import os
 
+def rn_assumptions_accepted(*, legacy_truthy=False):
+    selected = os.getenv('USE_LIGHTHEAD')
+    if selected is not None:
+        return selected == '1'
+    legacy = os.getenv('LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS', '')
+    if legacy_truthy:
+        return legacy.strip().lower() in ('1', 'true', 'yes', 'on')
+    return legacy == '1'
+
 def public_enabled():
     """vLLM discovers installed plugins by default; explicit selection is opt-in."""
+    selected = os.getenv('USE_LIGHTHEAD')
+    if selected is not None:
+        return selected == '1'
     enabled=os.getenv('LIGHTHEAD_ENABLED')
     if enabled is not None:
         return enabled=='1'
@@ -10,6 +22,8 @@ def public_enabled():
 
 
 def register():
+    if os.getenv('USE_LIGHTHEAD') == '0':
+        return
     # Legacy research profile interface. All worker processes inherit the same path.
     if os.getenv('LIGHTHEAD_PLUGIN_CONFIG'):
         import json

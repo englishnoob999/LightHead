@@ -43,6 +43,7 @@ def install(runtime_config=None):
     from vllm.v1.sample.ops import topk_topp_sampler as fmod
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
     from lighthead.sampling.policy import Policy,allowed,serving_rows
     from lighthead.sampling.sampler import check_native
     from lighthead.core.compact.graph import qualify_temperature
@@ -53,10 +54,12 @@ def install(runtime_config=None):
     from lighthead.native.lt_backend.gate import geometry as capacity_grid,validated_caps
     from lighthead.integration.vllm.shard import build_shard_head
     from lighthead.integration.vllm.live import fingerprint
-    from lighthead.integration.vllm.contract import model_class_ok,tied_storage_ok
+    from lighthead.integration.vllm.contract import model_class_ok,tied_storage_ok,validate_config
+    from lighthead.integration.vllm.speculative import verification_allowed
     from .path import LocalPath
     from .sampler import DeferredSampler
     from .packet import decode
+    from .speculative import DistributedGreedyProjection,merge_winners,shard_range,target_capacities,target_supported
     from lighthead.tuning.runtime import bind,identity,startup_check
     from .plan import load_rank_plan,shared_capacity,capacity_for_m
     cfg=runtime_config if runtime_config is not None else json.loads(Path(os.environ['LIGHTHEAD_TP_CONFIG']).read_text());public=cfg.get('public_startup',False);mode=cfg['mode'];root=Path(cfg['root']);opt=cfg['sampler'];ms=cfg['batch_sizes']
@@ -76,7 +79,7 @@ def install(runtime_config=None):
     single_gather=cfg.get('strategy') in SYNC
     if cfg.get('strategy')=='single_gather_graph' and ms!=[cfg['bench']['concurrency']]:raise RuntimeError('legacy collective graph requires exactly one configured M')
     profile=bool(cfg.get('profile',False))
-    state=dict(runner=None,paths={},m=0,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic),counts=Counter(),shapes={},bad=0,rank=None,meta={})
+    state=dict(runner=None,paths={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic),counts=Counter(),shapes={},bad=0,rank=None,meta={})
     def save():
         if state['rank'] is None or (public and not os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR')):return
         if profile:
@@ -101,7 +104,7 @@ def install(runtime_config=None):
         return dict(rank=state['rank'],mode=mode,scope=state['meta'].get('diagnostic_scope','startup'))
     _flush=flush
     def agree(flag,device):
-        # Collective outside CUDA graph; integer sum over exactly two ranks.
+        # Collective outside the CUDA graph, scoped to this TP group.
         t=torch.tensor([int(flag)],device=device,dtype=torch.int32)
         dist.all_reduce(t,group=get_tp_group().device_group)
         return int(t.item())
@@ -109,20 +112,36 @@ def install(runtime_config=None):
     @torch.inference_mode()
     def load(self,*a,**kw):
         result=old_load(self,*a,**kw);state['runner']=self;rank=get_tensor_model_parallel_rank();state['rank']=rank
-        if get_tensor_model_parallel_world_size()!=2 or get_pp_group().world_size!=1:raise RuntimeError('LightHead TP2 requires TP2 PP1')
-        state['meta']=dict(ready=False,rank=rank,tp=2,mode=mode,reference='pytorch_native')
+        tp=get_tensor_model_parallel_world_size()
+        if tp<2 or get_pp_group().world_size!=1:raise RuntimeError('LightHead sharded head requires TP>=2 and PP1')
+        state['meta']=dict(ready=False,rank=rank,tp=tp,mode=mode,reference='pytorch_native')
         if mode=='stock':state['meta']['ready']=True;save();return result
+        spec=getattr(self,'speculative_config',None)
+        has_spec=spec is not None or getattr(self,'speculator',None) is not None
+        spec_target=public and dynamic and target_supported(self,spec,RejectionSampler)
         def model_contract():
-            model=self.model;hf=self.model_config.hf_config;lm=model.lm_head;lp=model.logits_processor;w=lm.weight;n,d,s=geometry(hf.to_dict())
-            if (not model_class_ok(model,hf) or not tied_storage_ok(model,hf,lm) or type(self.model_state) is not DefaultModelState or type(self.sampler) is not mod.Sampler or getattr(self,'speculator',None) is not None or getattr(self,'lora_config',None) is not None or self.model_config.dtype!=torch.float16 or w.dtype!=torch.float16 or not w.is_contiguous() or tuple(w.shape)!=(s,d) or lm.tp_size!=2 or not isinstance(lm.quant_method,(UnquantizedEmbeddingMethod,UnquantizedLinearMethod)) or getattr(lm,'bias',None) is not None or getattr(lp,'head_dtype',None) not in (None,torch.float16) or getattr(lp,'soft_cap',None) is not None or getattr(lp,'logits_as_input',False) or float(getattr(lp,'scale',1.))!=1. or lp.org_vocab_size!=n):raise RuntimeError('LightHead TP2 unsupported model/state/head layout')
+            if (has_spec or tp>2) and not spec_target:
+                raise RuntimeError('sharded speculative target requires standard rejection, fixed draft allocation and unsharded sampling')
+            model=self.model;hf=self.model_config.hf_config;lm=model.lm_head;lp=model.logits_processor;w=lm.weight
+            if spec_target:
+                n,d=validate_config(hf.to_dict(),require_vocab_alignment=False)
+                stride=int(lm.num_embeddings_per_partition)
+                start,end=shard_range(n,stride,tp,rank)
+            else:
+                n,d,stride=geometry(hf.to_dict())
+                start,end=rank*stride,(rank+1)*stride
+            if (not model_class_ok(model,hf,require_vocab_alignment=not spec_target) or not tied_storage_ok(model,hf,lm) or type(self.model_state) is not DefaultModelState or type(self.sampler) is not mod.Sampler or getattr(self,'lora_config',None) is not None or self.model_config.dtype!=torch.float16 or w.dtype!=torch.float16 or not w.is_contiguous() or tuple(w.shape)!=(stride,d) or lm.tp_size!=tp or not isinstance(lm.quant_method,(UnquantizedEmbeddingMethod,UnquantizedLinearMethod)) or getattr(lm,'bias',None) is not None or getattr(lp,'head_dtype',None) not in (None,torch.float16) or getattr(lp,'soft_cap',None) is not None or getattr(lp,'logits_as_input',False) or float(getattr(lp,'scale',1.))!=1. or lp.org_vocab_size!=n):raise RuntimeError('LightHead unsupported sharded model/state/head layout')
             si=lm.shard_indices
-            if si.org_vocab_start_index!=rank*s or si.num_org_vocab_padding!=0:raise RuntimeError('unexpected TP shard order/padding')
+            if si.org_vocab_start_index!=start or si.org_vocab_end_index!=end or si.num_org_vocab_padding!=stride-(end-start):
+                raise RuntimeError('unexpected TP shard order/padding')
+            if spec_target and (lm.num_added_embeddings!=0 or lm.org_vocab_size_padded!=tp*stride):
+                raise RuntimeError('unexpected added or nonuniform vocabulary partition')
             # The strict reference uses a full-logits gather. In serving the
             # hook replaces the entire sample() call: qualified steps gather
             # compact candidates and return full-batch token IDs on both ranks;
             # all bypass/fallback steps retain the original batch sharder.
             if not dynamic and getattr(self,'batch_sharder',None) is not None:raise RuntimeError('LightHead TP2 verification requires disabled sampler batch sharding')
-            return model,hf,lm,lp,w,n,d,s
+            return model,hf,lm,lp,w,n,d,stride,start,end
         if public:
             problem=None
             try:local=model_contract()
@@ -130,11 +149,12 @@ def install(runtime_config=None):
             # The model is loaded on the worker device on both ranks. Vote even
             # if a local model or layout is unsupported. Never unilateral bypass.
             device=self.device
-            if agree(local is not None,device)!=2:
-                state['disabled']=True;print('[LightHead] TP2 Stock only:',problem or 'peer model unsupported',flush=True);return result
-            model,hf,lm,lp,w,n,d,s=local
-        else:model,hf,lm,lp,w,n,d,s=model_contract()
-        if single_gather:
+            if agree(local is not None,device)!=tp:
+                state['disabled']=True;print(f'[LightHead] TP{tp} Stock only:',problem or 'peer model unsupported',flush=True);return result
+        else:local=model_contract()
+        model,hf,lm,lp,w,n,d,stride,start,end=local
+        s=end-start
+        if single_gather and not spec_target:
             # Identical compact arithmetic and fixed packet shape are required
             # for independently derived fallback decisions. Check once, outside
             # the timed decode path; no rank-specific native sampler is used.
@@ -153,8 +173,14 @@ def install(runtime_config=None):
         before=torch.cuda.memory_allocated(w.device);reserved=torch.cuda.memory_reserved(w.device)
         if public:
             from lighthead.integration.public_runtime import asset_for,final_norm,tp2_capacities,native_startup,prime_native
+            startup_shapes=(target_capacities(cfg,n-(tp-1)*stride) if spec_target
+                            else {m:tp2_capacities(m,cfg) for m in ms})
+            if not startup_shapes:
+                state['disabled']=True;print(f'[LightHead] TP{tp} Stock only: no LM-head shape fits every shard',flush=True);return result
+        shape_ms=list(startup_shapes) if public else ms
+        real_w=w[:s] if s!=stride else w
         if public and not cfg.get('tp2_assets_override'):
-            wh=digest(w);file,asset=asset_for(w,final_norm(model),wh,cfg['asset_cache']);r=dict(weight=wh,sha256=sha(file))
+            wh=digest(w);file,asset=asset_for(real_w,final_norm(model),digest(real_w) if s!=stride else wh,cfg['asset_cache']);r=dict(weight=wh,sha256=sha(file))
         else:
             assets=Path(cfg['tp2_assets_override'] if public else cfg['assets']);man=json.loads((assets/'manifest.json').read_text());r=man['assets'][str(rank)];file=assets/r['file'];wh=digest(w)
             if not man.get('complete') or man['n']!=n or man['d']!=d or r['weight']!=wh or r['sha256']!=sha(file):raise RuntimeError('rank-specific asset mismatch')
@@ -169,10 +195,11 @@ def install(runtime_config=None):
             fixed={k:v for k,v in cfg.items() if k not in ('mode','root','cache_dir','asset_cache','batch_sizes','profile','tp2_assets_override')};fixed['asset']=str(file.resolve());fixed['tuning_plan_sha']=None
         else:
             fixed={k:v for k,v in cfg.items() if k not in ('mode','root','evidence','assets','bench')};fixed['engine_contract']={k:cfg['bench'][k] for k in ('model','linear_backend','concurrency','input_len','output_len','warmup','gpu_memory_utilization','kv_cache_memory_bytes','eager')};fixed['engine_contract']['max_model_len']=cfg['bench'].get('max_model_len');fixed['asset']=str(file.resolve());fixed['tuning_plan_sha']=sha(cfg['tuning_plan']) if cfg.get('tuning_plan') else None
-        key=fingerprint(w,wh,fixed,old_sample,old_runner);key['lt_version']=int(lib.lib.hs_version());key['rank']=rank;key['fp64_gumbel']=bool(self.sampler.use_fp64_gumbel);key['dispatch_env']={k:v for k,v in os.environ.items() if k.startswith(('CUBLAS_','TORCH_CUBLAS_','PYTORCH_CUDA_','NVIDIA_TF32_','VLLM_MARLIN_'))};key['tp']=2;key['asset_sha256']=r['sha256'];key['projection_sha']=sha(inspect.getsourcefile(old_apply));key['quant_method_sha']=sha(inspect.getsourcefile(type(lm.quant_method)));key['model_state_sha']=sha(inspect.getsourcefile(type(self.model_state).compute_sample_logits));key['tensor_parallel_sources']={p.name:sha(p) for p in Path(__file__).parent.glob('*.py')};key['precision']={'tf32':torch.backends.cuda.matmul.allow_tf32,'fp16_reduced':torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,'fp16_accum':getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',None)}
+        key=fingerprint(w,wh,fixed,old_sample,old_runner);key['lt_version']=int(lib.lib.hs_version());key['rank']=rank;key['fp64_gumbel']=bool(self.sampler.use_fp64_gumbel);key['dispatch_env']={k:v for k,v in os.environ.items() if k.startswith(('CUBLAS_','TORCH_CUBLAS_','PYTORCH_CUDA_','NVIDIA_TF32_','VLLM_MARLIN_'))};key['tp']=tp;key['asset_sha256']=r['sha256'];key['projection_sha']=sha(inspect.getsourcefile(old_apply));key['quant_method_sha']=sha(inspect.getsourcefile(type(lm.quant_method)));key['model_state_sha']=sha(inspect.getsourcefile(type(self.model_state).compute_sample_logits));key['tensor_parallel_sources']={p.name:sha(p) for p in Path(__file__).parent.glob('*.py')};key['precision']={'tf32':torch.backends.cuda.matmul.allow_tf32,'fp16_reduced':torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,'fp16_accum':getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',None)}
+        if spec_target:key['vocab_shard']=[start,end,stride]
         # Canonical JSON normalizes any tuples before evidence comparison.
         if not public:key['rank_assets_manifest_sha']=sha(assets/'manifest.json')
-        if graph_gather:key['collective_graph_contract']=dict(nccl=str(torch.cuda.nccl.version()),backend='dedicated_nccl_group',environment={k:v for k,v in os.environ.items() if k.startswith(('NCCL_','TORCH_NCCL_'))})
+        if graph_gather and not spec_target:key['collective_graph_contract']=dict(nccl=str(torch.cuda.nccl.version()),backend='dedicated_nccl_group',environment={k:v for k,v in os.environ.items() if k.startswith(('NCCL_','TORCH_NCCL_'))})
         key=json.loads(json.dumps(key,sort_keys=True));state['key']=key
         evidence=None
         if mode=='speed' and not public:evidence=validate_evidence(json.loads((Path(cfg['evidence'])/f'rank{rank}.json').read_text()),key,ms,cfg['min_audit_batches'])
@@ -184,14 +211,14 @@ def install(runtime_config=None):
             if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra
             state['meta']['additional_bytes']=extra;save();return result
         if public:
-            startup_shapes={m:tp2_capacities(m,cfg) for m in ms}
             prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],cfg['workspace_mib']*1024**2,cfg['full_algos'])
-        h,padded=build_shard_head(w,asset,cfg['variant'],ctas=cfg['ctas'],warps=cfg['warps'],pipeline=cfg['pipeline'],seed_backend=cfg['seed_backend']);h.sample_k=opt['k'];del asset
-        # No TP1 tuning config is reused. Each shard independently qualifies Native GEMM.
-        grid=capacity_grid(s,opt['k'],cfg['seed_count'],max(ms),limit=2048);paths={};shapes={};samplers={}
-        configs,planned=load_rank_plan(cfg.get('tuning_plan'),h,r['sha256'],cfg['variant'],rank,ms,dict(cfg,fp64_gumbel=bool(self.sampler.use_fp64_gumbel)))
+        # Screen real rows only. Native descriptors above still qualify against
+        # vLLM's original local GEMM width, including physical padding.
+        h,padded=build_shard_head(real_w,asset,cfg['variant'],ctas=cfg['ctas'],warps=cfg['warps'],pipeline=cfg['pipeline'],seed_backend=cfg['seed_backend']);h.sample_k=1 if spec_target else opt['k'];del asset
+        grid=capacity_grid(s,h.sample_k,cfg['seed_count'],max(shape_ms),limit=2048);paths={};shapes={};samplers={}
+        configs,planned=load_rank_plan(cfg.get('tuning_plan'),h,r['sha256'],cfg['variant'],rank,shape_ms,dict(cfg,fp64_gumbel=bool(self.sampler.use_fp64_gumbel)))
         bind(h,configs);startup_check(h,configs)
-        if graph_gather:
+        if graph_gather and not spec_target:
             from .collective_graph import new_graph_group,CollectiveHeadGraph
             state['graph_group']=new_graph_group(rank)
             state['collective_graphs']={}
@@ -199,17 +226,24 @@ def install(runtime_config=None):
         if public and cfg.get('share_workspace'):
             if not graph_gather:raise RuntimeError('shared TP2 workspace requires serial collective graph')
             from lighthead.native.lt_backend.workspace import SharedWorkspace
-            scratch=SharedWorkspace(w,max(ms),max(c for cs,_ in startup_shapes.values() for c in cs),cfg['workspace_mib']*1024**2)
+            scratch=SharedWorkspace(real_w,max(shape_ms),max(c for cs,_ in startup_shapes.values() for c in cs),cfg['workspace_mib']*1024**2)
             h.shared_workspace=scratch
         hits=[];profiled=[];missing=[]
-        for m in ms:
-            x=torch.zeros((m,d),device=w.device,dtype=w.dtype);requested=planned.get(str(m),capacity_for_m(m,cfg['capacity'],cfg.get('adaptive_capacity',False),cfg.get('wire_capacity',0) if cfg['strategy'].startswith('support_gather') else 0));cap_request=shared_capacity(grid,requested)
+        for m in shape_ms:
+            x=torch.zeros((m,d),device=w.device,dtype=w.dtype)
+            if not public:
+                requested=planned.get(str(m),capacity_for_m(m,cfg['capacity'],cfg.get('adaptive_capacity',False),cfg.get('wire_capacity',0) if cfg['strategy'].startswith('support_gather') else 0));cap_request=shared_capacity(grid,requested)
             if public:
                 requested,cap_request=startup_shapes[m]
-                if cap_request not in grid or any(c not in grid for c in requested):raise RuntimeError('public TP2 capacity outside actual shard geometry')
+                if spec_target:
+                    # The smallest shard can add its exact width to the grid.
+                    valid_capacity=max(requested)<=min(s,2048)
+                else:
+                    valid_capacity=all(c in grid for c in requested)
+                if not valid_capacity:raise RuntimeError('public capacity outside actual shard geometry')
                 b,q,caps,hit,_=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],stock,cfg['workspace_mib']*1024**2,cfg['full_algos'],cap_request,prepared=prepared,scratch=scratch)
-                # Collective decision BEFORE either rank constructs a graph.
-                if agree(cap_request in caps and any(c>=m*cfg['seed_count'] for c in caps),w.device)!=2:
+                # Agree before any rank constructs a graph for this shape.
+                if agree(cap_request in caps and any(c>=m*cfg['seed_count'] for c in caps),w.device)!=tp:
                     if b is not None:b.close()
                     missing.append(m);continue
                 seed,cap=choose_cap(caps,m,cfg['seed_count'],cap_request)
@@ -229,9 +263,32 @@ def install(runtime_config=None):
             for test in (x,torch.randn_like(x)*.125):
                 if bits_bad(stock(test),projection(test,w)):projection_ok=False
             if public:
-                if agree(projection_ok,w.device)!=2:
+                if agree(projection_ok,w.device)!=tp:
                     b.close();missing.append(m);continue
             elif not projection_ok:raise RuntimeError('rank native projection differs from F.linear')
+            if spec_target:
+                # Qualify the actual distributed projection before using the
+                # independently qualified local shard as its reference.
+                gen=torch.Generator(device=w.device).manual_seed(17439+m)
+                test=torch.randn(x.shape,device=w.device,dtype=w.dtype,generator=gen)*.125
+                reference=self.model_state.compute_sample_logits(test)
+                shard_ok=(reference is not None and reference.shape==(m,n)
+                          and reference.dtype==w.dtype
+                          and not bits_bad(reference[:,start:end].contiguous(),stock(test)[:,:s].contiguous()))
+                if agree(shard_ok,w.device)!=tp:
+                    b.close();missing.append(m);continue
+                h.bind_native(b)
+                path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
+                               cfg['policy'],rank=rank,dynamic=True,greedy_vocab_start=start)
+                path.force.fill_(True)
+                forced=merge_winners(tensor_model_parallel_all_gather(path.run(test),dim=-1),n,stride,tp)
+                path.force.zero_()
+                greedy=merge_winners(tensor_model_parallel_all_gather(path.run(test),dim=-1),n,stride,tp)
+                correct=forced is None and (greedy is None or torch.equal(greedy,reference.argmax(dim=1)))
+                if agree(correct,w.device)!=tp:
+                    b.close();missing.append(m);continue
+                path.stats.zero_();paths[m]=path
+                continue
             width,support=packet_geometry(cfg['strategy'],cap,opt['k'],cfg.get('wire_capacity',32))
             h.bind_native(b);path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,cfg['policy'],rank=rank,packet_topk=opt['k'] if cfg['strategy'] in ('single_gather','single_gather_graph','representative','local_topk') else None,packet_support=width if support else None,graph=not graph_gather,dynamic=dynamic)
             sampler=DeferredSampler(m,n,path.packet_cap,w.device,opt['k'],opt['p'],opt['temperature'],self.sampler.use_fp64_gumbel,sync_rows=(m if graph_gather else max(ms)) if single_gather else None,graph=not graph_gather,sync_allow_pad=single_gather and (support or cfg['strategy'].startswith('full_gather')),dynamic=dynamic) if not representative or rank==0 else None
@@ -256,7 +313,17 @@ def install(runtime_config=None):
                 finally:path.force.zero_()
             path.stats.zero_();paths[m]=path;shapes[str(m)]=dict(cap=cap,packet_cap=path.packet_cap,seed_cap=seed,qualification=q,audited=0,sparse=0,global_fast=0,global_fallback=0,sparse_global_fast=0,both_sparse_global_fast=0,union_sum=0,union_max=0)
         if public and not paths:
-            state['disabled']=True;print('[LightHead] TP2 Stock only: no common Native-qualified shape',flush=True);return result
+            state['disabled']=True;print(f'[LightHead] TP{tp} Stock only: no common Native-qualified shape',flush=True);return result
+        if spec_target:
+            verification=DistributedGreedyProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,n,stride,tp,self.speculator)
+            verification.bind_target(self.model_state)
+            state.update(verification=verification,paths=paths)
+            torch.cuda.synchronize(w.device)
+            extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
+            if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra
+            state['meta'].update(ready=True,additional_bytes=extra,speculative_target_shapes=sorted(paths))
+            print(f'[LightHead] TP{tp} speculative target rank={rank} ready M={sorted(paths)}',flush=True)
+            return result
         # Exhaustive binary16 order check on the full global sampler width.
         temp_cases=qualify_temperature(opt['temperature'],n,w.device)
         if single_gather and not graph_gather:
@@ -300,6 +367,12 @@ def install(runtime_config=None):
             return old_runner(self,hidden_states,ib,grammar_output)
         if dynamic:
             m = serving_rows(ib)
+        verification=state['verification']
+        if verification is not None:
+            if verification_allowed(self,self.sampler,ib,grammar_output,m,verification.paths):
+                with verification.for_sample():
+                    return old_runner(self,hidden_states,ib,grammar_output)
+            return old_runner(self,hidden_states,ib,grammar_output)
         if cfg.get('strategy')=='rank0_refinement':
             from .centralized import run
             return run(state,cfg,self,hidden_states,ib,grammar_output,m,old_runner,old_sample,allowed,mod.Sampler,get_tp_group().device_group,tensor_model_parallel_all_gather,save,agree)

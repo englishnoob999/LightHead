@@ -24,6 +24,39 @@ class Flags(list):
 
 
 class SpeculativeTests(unittest.TestCase):
+    def test_sharded_target_range_and_capacities(self):
+        from lighthead.integration.tensor_parallel.speculative import shard_range, target_capacities
+        from lighthead.integration.vllm.contract import validate_config
+
+        self.assertEqual([shard_range(896, 320, 3, rank) for rank in range(3)],
+                         [(0, 320), (320, 640), (640, 896)])
+        with self.assertRaises(ValueError):
+            shard_range(640, 320, 3, 2)
+        model = dict(model_type='llama', vocab_size=4097, hidden_size=768)
+        with self.assertRaises(ValueError):
+            validate_config(model)
+        self.assertEqual(validate_config(model, require_vocab_alignment=False), (4097, 768))
+        cfg = dict(batch_sizes=[1, 2, 8, 16], seed_count=32, sampler={'k': 20})
+        self.assertEqual(target_capacities(cfg, 300),
+                         {1: ([64, 300], 300), 2: ([64, 300], 300), 8: ([256, 300], 300)})
+
+    def test_tp2_target_config_uses_original_unsharded_standard_sampler(self):
+        from lighthead.integration.tensor_parallel.speculative import target_supported
+
+        class RejectionSampler:
+            pass
+
+        runner = NS(rejection_sampler=RejectionSampler(), batch_sharder=None)
+        spec = NS(rejection_sample_method='standard', enable_adaptive_verification=False)
+        self.assertTrue(target_supported(runner, spec, RejectionSampler))
+        self.assertFalse(target_supported(runner, None, RejectionSampler))
+        for owner, field, value in (
+            (runner, 'batch_sharder', object()), (runner, 'rejection_sampler', object()),
+            (spec, 'rejection_sample_method', 'block'), (spec, 'enable_adaptive_verification', True),
+        ):
+            with self.subTest(field=field), patch.object(owner, field, value):
+                self.assertFalse(target_supported(runner, spec, RejectionSampler))
+
     def test_target_keeps_full_logits_for_unqualified_requests(self):
         runner = NS(batch_sharder=None)
         sampler = NS(compute_nans=False, return_sampling_mask=False,
