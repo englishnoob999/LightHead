@@ -1,12 +1,14 @@
 # LightHead — fast LM head for vLLM
 
-LightHead is a training-free, calibration-free vLLM plugin that accelerates
-the language model's output projection. It uses INT5 to screen the vocabulary,
-then recomputes the remaining logits using the checkpoint's original 16-bit
-LM-head weights. The checkpoint requires no changes.
+LightHead is a training-free, calibration-free vLLM plugin for LM head
+acceleration that improved end-to-end throughput by **up to 26.79%** on
+NVIDIA DGX Spark compared with vLLM.
 
-- **Up to 1.28× end-to-end throughput** on NVIDIA DGX Spark compared with vLLM without Qrita (**+28.08%**).
-- **Up to +26.79% throughput** on DGX Spark compared with vLLM with Qrita.
+After an INT5 pass, LightHead progressively prunes candidates to reduce FP16
+recomputation. It recomputes only the remaining logits with the original weights,
+preserving exact token agreement with vLLM under the
+[stated assumptions](docs/TECHNICAL_REPORT.md).
+
 - **744/744 evaluated sequences matched token-for-token** against the Qrita-disabled vLLM reference across DGX Spark and NVIDIA L40S.
 
 **DGX Spark · Qwen3-8B-GPTQ-Int4 · vLLM 0.34.0 · TP=1 · concurrency 1**
