@@ -8,6 +8,7 @@ services:
     command: ["sleep", "infinity"]
     working_dir: /workspace
     ipc: host
+    ports: ["127.0.0.1:8000:8000"]
     environment:
       PYTHONPATH: /workspace
       MAX_JOBS: "1"
