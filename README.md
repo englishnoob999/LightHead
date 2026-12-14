@@ -1,23 +1,64 @@
-# LightHead
+# LightHead — fast LM head for vLLM
 
 LightHead is a training-free, calibration-free vLLM plugin that accelerates
-the language model's output projection using the original checkpoint.
+the language model's output projection. It uses INT5 to screen the vocabulary,
+then recomputes the remaining logits using the checkpoint's original 16-bit
+LM-head weights. The checkpoint requires no changes.
 
-## How it works
+- **Up to 1.28× end-to-end throughput** on NVIDIA DGX Spark compared with vLLM without Qrita (**+28.08%**).
+- **Up to +26.79% throughput** on DGX Spark compared with vLLM with Qrita.
+- **744/744 evaluated sequences matched token-for-token** against the Qrita-disabled vLLM reference across DGX Spark and NVIDIA L40S.
 
-1. Use Humming Native INT5 for a fast approximate projection over the full vocabulary.
-2. Use error bounds and up to three 1-bit residual refinement stages to eliminate
-   tokens that cannot affect sampling.
-3. Recompute the remaining logits from the original 16-bit weights. If the
-   candidate or sampler check fails, run the full native-precision head.
+**DGX Spark · Qwen3-8B-GPTQ-Int4 · vLLM 0.34.0 · TP=1 · concurrency 1**
 
-The full-vocabulary pass uses low-bit arithmetic, and the 16-bit pass usually
-projects only a small set of candidates. See the [technical report](docs/TECHNICAL_REPORT.md)
-for the algorithm and [error bounds](docs/bounds_directed_proof.md).
+```text
+End-to-end throughput (tok/s)
+vLLM without Qrita   ████████████████████       39.09
+vLLM with Qrita      ████████████████████       39.48
+LightHead            █████████████████████████  50.06
+```
+
+[Full benchmark results](#performance-and-correctness) ·
+[Technical report](docs/TECHNICAL_REPORT.md)
+
+## Quick start
+
+Install into a matching CUDA environment with vLLM 0.34.0, PyTorch with
+conditional CUDA graphs, Triton, FlashInfer, and Humming Native.
+
+```bash
+python3 -m pip install --no-deps -e .
+
+USE_LIGHTHEAD=1 \
+  vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --max-num-seqs 16
+```
+
+`USE_LIGHTHEAD=1` enables the plugin and accepts its arithmetic assumptions.
+Ordinary FP16 sampling acceleration supports TP=1 and TP=2. For experimental BF16 at TP=1,
+larger batch shapes, and model compatibility, see the [serving guide](docs/PLUGIN.md).
+
+### Speculative decoding with EAGLE-3
+
+This example enables LightHead on the target and draft heads at TP=1.
+Use greedy requests (`temperature: 0`) for target acceleration.
+With TP=2 or higher, LightHead can accelerate the greedy target head on
+compatible models. See [multi-GPU serving](docs/PLUGIN.md#speculative-decoding-experimental).
+
+```bash
+CUDA_VISIBLE_DEVICES=0 USE_LIGHTHEAD=1 \
+LIGHTHEAD_SPEC_DRAFT=1 vllm serve Qwen/Qwen3-8B --dtype half --tensor-parallel-size 1 \
+  --max-model-len 2048 --max-num-seqs 1 \
+  --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
+  --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"draft_sample_method":"greedy","rejection_sample_method":"standard"}'
+```
 
 ## Performance and correctness
 
-On NVIDIA DGX Spark (GB10), LightHead improves end-to-end throughput by **16.33–26.79%** over vLLM with Qrita and **21.57–28.08%** over vLLM without Qrita, with 100% token agreement against the Qrita-disabled reference in all evaluated runs.
+Both benchmarks use Qwen3-8B-GPTQ-Int4, vLLM 0.34.0, and TP=1. Throughput is
+the mean of three timed runs per configuration. Token agreement compares the
+744 generated sequences (372 per GPU, including repeated workloads) against
+the Qrita-disabled vLLM reference.
+[Benchmark setup and verification commands](docs/DEVELOPMENT.md#reported-tp1-results)
 
 ### NVIDIA DGX Spark (GB10)
 
@@ -44,40 +85,17 @@ On NVIDIA L40S, LightHead improves end-to-end throughput by **12.46–13.86%** o
 
 </details>
 
-Both benchmarks use Qwen3-8B-GPTQ-Int4, vLLM 0.34.0, and TP=1.
-Throughput values are means of three timed runs per configuration.
-All 744 generated sequences (372 per GPU) matched the Qrita-disabled
-vLLM reference token-for-token. See the [benchmark setup and verification commands](docs/DEVELOPMENT.md#reported-tp1-results).
+## How it works
 
-## Quick start
+1. Use Humming Native INT5 for a fast approximate projection over the full vocabulary.
+2. Use error bounds and up to three 1-bit residual refinement stages to eliminate
+   tokens that cannot affect sampling.
+3. Recompute the remaining logits from the original 16-bit weights. If the
+   candidate or sampler check fails, run the full native-precision head.
 
-Install into a matching CUDA environment with vLLM 0.34.0, PyTorch with
-conditional CUDA graphs, Triton, FlashInfer, and Humming Native.
-
-```bash
-python3 -m pip install --no-deps -e .
-
-VLLM_PLUGINS=lighthead LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1 \
-  vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --max-num-seqs 16
-```
-
-Ordinary FP16 sampling acceleration supports TP=1 and TP=2. For experimental BF16 at TP=1,
-larger batch shapes, and model compatibility, see the [serving guide](docs/PLUGIN.md).
-
-### Speculative decoding with EAGLE-3
-
-This example enables LightHead on the target and draft heads at TP=1.
-Use greedy requests (`temperature: 0`) for target acceleration.
-With TP=2 or higher, LightHead can accelerate the greedy target head on
-compatible models. See [multi-GPU serving](docs/PLUGIN.md#speculative-decoding-experimental).
-
-```bash
-CUDA_VISIBLE_DEVICES=0 VLLM_PLUGINS=lighthead LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1 \
-LIGHTHEAD_SPEC_DRAFT=1 vllm serve Qwen/Qwen3-8B --dtype half --tensor-parallel-size 1 \
-  --max-model-len 2048 --max-num-seqs 1 \
-  --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
-  --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"draft_sample_method":"greedy","rejection_sample_method":"standard"}'
-```
+The full-vocabulary pass uses low-bit arithmetic, and the 16-bit pass usually
+projects only a small set of candidates. See the [technical report](docs/TECHNICAL_REPORT.md)
+for the algorithm and [error bounds](docs/bounds_directed_proof.md).
 
 ## Demo
 

@@ -9,6 +9,7 @@ import os
 import tempfile
 from pathlib import Path
 from lighthead.sampling.policy import f32
+from lighthead.integration.bootstrap import rn_assumptions_accepted
 from lighthead.integration.shape_policy import shapes,geometry_ok
 
 _registered=False
@@ -231,8 +232,8 @@ def register():
     if _registered:return
     incompatible=('HS090_CONFIG','HS096_CONFIG','HS098_CONFIG','HS099_CONFIG','HS100_CONFIG','HS101_CONFIG','HS103_CONFIG','HS104_CONFIG','HS120_CONFIG','HS122_CONFIG','HS074_MODE','HS076_CAPTURE','HS088_PREFILL')
     if any(os.getenv(k) for k in incompatible):raise RuntimeError('LightHead cannot be combined with historical Head hooks')
-    if os.getenv('LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS')!='1':
-        raise RuntimeError('LightHead: explicitly accept conditional RN assumptions; see docs/PLUGIN.md')
+    if not rn_assumptions_accepted():
+        raise RuntimeError('LightHead: set USE_LIGHTHEAD=1 to accept the arithmetic assumptions; see docs/PLUGIN.md')
     developer=bool(os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR'))
     if not os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR'):os.environ.pop('LIGHTHEAD_DIAGNOSTICS_FILE',None)
     if os.getenv('VLLM_BATCH_INVARIANT') not in (None,'0') or os.getenv('VLLM_HUMMING_INPUT_QUANT_CONFIG'):

@@ -15,16 +15,17 @@ CUDA headers, a C++ compiler and conditional CUDA graph support are required.
 
 ```bash
 pip install --no-deps -e .
-export VLLM_PLUGINS=lighthead
-export LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1
+export USE_LIGHTHEAD=1
 vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --max-num-seqs 16
 ```
 
 For TP2 expose two matching GPUs (`CUDA_VISIBLE_DEVICES=0,1`) and add
 `--tensor-parallel-size 2`. Hugging Face model IDs use the standard model cache;
 local checkpoint paths also work. No manual assets or benchmark profiles are needed.
-Installing alone does not activate the plugin: explicitly select `lighthead`.
-The old `LIGHTHEAD_ENABLED=1` remains supported; `LIGHTHEAD_ENABLED=0` opts out.
+`USE_LIGHTHEAD=1` enables the plugin and accepts the arithmetic assumptions
+behind candidate screening. If you already set `VLLM_PLUGINS`, include `lighthead`
+in that list. Existing `LIGHTHEAD_ENABLED` and `LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS`
+settings still work when `USE_LIGHTHEAD` is unset.
 
 ### Serving compatibility, not a reproducibility profile
 
@@ -112,8 +113,7 @@ LightHead sampling path for serving without speculation supports TP1 and TP2.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0
-export VLLM_PLUGINS=lighthead
-export LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1
+export USE_LIGHTHEAD=1
 export LIGHTHEAD_SPEC_DRAFT=1
 
 vllm serve Qwen/Qwen3-8B --dtype half --tensor-parallel-size 1 \
@@ -135,8 +135,8 @@ for the EAGLE-3 draft adapter have yet to be measured.
 
 | Environment variable | Default | Purpose |
 |---|---|---|
-| `VLLM_PLUGINS` | not explicitly selected | Select `lighthead` to activate |
-| `LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS` | unset | Explicit acceptance of conditional arithmetic assumptions |
+| `USE_LIGHTHEAD` | unset | Set `1` to enable LightHead and accept its arithmetic assumptions |
+| `VLLM_PLUGINS` | unset | Include `lighthead` if using a vLLM plugin allowlist |
 | `LIGHTHEAD_SPEC_DRAFT` | unset | Opt in to supported TP1 greedy draft LM heads |
 | `LIGHTHEAD_MAX_M` | 16 | Maximum exact M, up to 64 (experimental above 16) |
 | `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated exact shapes; other M use Vanilla. Automatic: 1..16 plus 32, 64 and the configured maximum within the engine limit |
@@ -145,8 +145,8 @@ for the EAGLE-3 draft adapter have yet to be measured.
 | `LIGHTHEAD_SEED_COUNT` | 32 | Initial certified seed geometry (not a request top-k limit) |
 | `LIGHTHEAD_CACHE_DIR` | `$XDG_CACHE_HOME/lighthead` or `~/.cache/lighthead` | Trusted local weight-statistics and Native startup cache |
 
-Disable by setting `LIGHTHEAD_ENABLED=0` and clearing any legacy research
-profile variables, or exclude `lighthead` from `VLLM_PLUGINS` and restart.
+Disable by setting `USE_LIGHTHEAD=0` or excluding `lighthead` from
+`VLLM_PLUGINS`, then restart the server.
 The ordinary TP2 compact sampler requires matching GPU/sampler contracts and
 exactly two world ranks.
 Unexpected CUDA/compilation failures stop rather than continuing in a possibly

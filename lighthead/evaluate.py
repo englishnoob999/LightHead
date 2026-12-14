@@ -5,6 +5,7 @@ from lighthead.benchmarks.head_eval import TASKS
 from lighthead.utils.common import write,csvwrite,sha
 from lighthead.data.model_cache import resolve_model,enabled
 from lighthead.quantization.ablation import QuantizationOptions
+from lighthead.integration.bootstrap import rn_assumptions_accepted
 from lighthead.integration.tensor_parallel.strategies import STRATEGIES,DYNAMIC,GRAPH
 
 
@@ -24,7 +25,7 @@ def parser():
     p.add_argument('--holdout-batches',type=int,default=64);p.add_argument('--train-batches',type=int,default=24);p.add_argument('--iters',type=int,default=16);p.add_argument('--rounds',type=int,default=3)
     p.add_argument('--waves',type=int,default=4);p.add_argument('--input-len',type=int,default=128);p.add_argument('--output-len',type=int,default=512);p.add_argument('--max-model-len',type=int,help='override benchmark/server context limit; default max(1024,input+output+32)');p.add_argument('--seed',type=int,default=1270000);p.add_argument('--port',type=int,default=8000);p.add_argument('--categorical-draws',type=int,default=64)
     p.add_argument('--flashsampling-repo',type=Path,default=Path(os.getenv('LIGHTHEAD_FLASHSAMPLING_REPO','third_party/FlashSampling')));p.add_argument('--random-input',action='store_true',default=enabled('LIGHTHEAD_RANDOM_INPUT'))
-    p.add_argument('--assume-rn',action='store_true',default=enabled('LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS'));p.add_argument('--resume',action='store_true',help='reuse only completed evaluation jobs with identical settings');p.add_argument('--c1-trace-evidence',type=Path)
+    p.add_argument('--assume-rn',action='store_true',default=rn_assumptions_accepted(legacy_truthy=True));p.add_argument('--resume',action='store_true',help='reuse only completed evaluation jobs with identical settings');p.add_argument('--c1-trace-evidence',type=Path)
     return p
 
 
@@ -85,7 +86,7 @@ def main():
     ms=sorted(set(a.batch_sizes));needs_lighthead=any(j[1]=='lighthead' for j in jobs);needs_head=any(j[0]=='head' for j in jobs)
     if not(all(1<=m<=16 for m in ms) and 1<=a.sample_k<=a.seed_count<=256 and 0<a.top_p<=1 and a.temperature>0 and min(a.holdout_batches,a.train_batches,a.iters,a.rounds,a.waves,a.categorical_draws)>0 and a.output_len>=64 and a.input_len>=2 and 0<a.gpu_memory_utilization<=1):p.error('invalid test parameters')
     if a.max_model_len is not None and a.max_model_len<a.input_len+a.output_len:p.error('--max-model-len must cover input+output lengths')
-    if needs_lighthead and not a.assume_rn:p.error('Read the proof assumptions; use --assume-rn or LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1')
+    if needs_lighthead and not a.assume_rn:p.error('Read the proof assumptions; use --assume-rn or USE_LIGHTHEAD=1')
     if a.tuning_plan and not a.humming_autotune:p.error('--tuning-plan requires --humming-autotune; default is OFF')
     if any(j[1]=='qrita' for j in jobs) and not 0<a.top_p<1:p.error('Qrita comparison requires active top-p')
     model=resolve_model(a.model,a.revision,local_only=enabled('LIGHTHEAD_HF_LOCAL_ONLY') or enabled('HF_HUB_OFFLINE'),refresh=enabled('LIGHTHEAD_HF_REFRESH'))

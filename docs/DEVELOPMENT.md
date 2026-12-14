@@ -31,11 +31,11 @@ Use `LIGHTHEAD_PULL_POLICY=never` before starting Compose to prohibit image pull
 
 Each evaluation command is independent of the serving Quick Start. Install the
 package in the matching GPU environment and pass `--assume-rn` (or explicitly
-export `LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1`). No previous shell exports are
+export `USE_LIGHTHEAD=1`). No previous shell exports are
 required. The worker clears inherited LightHead and Batch Invariance overrides
 and applies the following settings before importing vLLM:
 
-- `VLLM_PLUGINS=lighthead`, `LIGHTHEAD_ENABLED=1`, `LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1`, `VLLM_USE_FLASHINFER_SAMPLER=0`, `CUBLAS_WORKSPACE_CONFIG=:4096:8`, `VLLM_MARLIN_USE_ATOMIC_ADD=0`, `VLLM_WORKER_MULTIPROC_METHOD=spawn`.
+- `VLLM_PLUGINS=lighthead`, `LIGHTHEAD_ENABLED=1`, `USE_LIGHTHEAD=1`, `VLLM_USE_FLASHINFER_SAMPLER=0`, `CUBLAS_WORKSPACE_CONFIG=:4096:8`, `VLLM_MARLIN_USE_ATOMIC_ADD=0`, `VLLM_WORKER_MULTIPROC_METHOD=spawn`.
 - FP16, PP1, Marlin by default (`--linear-backend marlin`), native PyTorch sampling, synchronous scheduling (`--no-async-scheduling`), prefix caching (`--disable-prefix-caching`) and batch-sharded sampling (`--disable-batch-sharded-sampling`) disabled, FlashInfer autotune disabled, `generation_config=vllm`, FULL_DECODE_ONLY CUDA graphs. Batch Invariance is disabled.
 - GPU memory utilization 0.60, KV cache 4 GiB, per-engine max sequences and capture sizes determined by requested C; temperature 0.6, top-k 20, top-p 0.95, seed capacity 32 and explicit request seeds. Context length, input/output length, repeats and waves are controlled by CLI arguments.
 - Model IDs are resolved once by the controller to a standard Hugging Face cache snapshot before offline workers start. Local checkpoint paths also work. Missing model files are downloaded if needed; `HF_HUB_OFFLINE=1` or `LIGHTHEAD_HF_LOCAL_ONLY=1` requires a complete cached snapshot. `MODEL_REVISION` optionally selects a revision (default `main`). Runtime weight-statistics `.pt` assets and Native startup records are created automatically under `LIGHTHEAD_CACHE_DIR` (default `~/.cache/lighthead` or `$XDG_CACHE_HOME/lighthead`). No manual asset preparation or prior run is required for the public evaluation scripts.

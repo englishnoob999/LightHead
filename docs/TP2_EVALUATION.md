@@ -26,7 +26,7 @@ under `docs/` before opting in to the RN assumptions.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1
-export HF_HUB_OFFLINE=1 LIGHTHEAD_HF_LOCAL_ONLY=1 LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS=1
+export HF_HUB_OFFLINE=1 LIGHTHEAD_HF_LOCAL_ONLY=1 USE_LIGHTHEAD=1
 export MODEL_ID=JunHowie/Qwen3-8B-GPTQ-Int4
 export MODEL="$(python3 -m lighthead.data.model_cache "$MODEL_ID" --local-only)"
 python3 -m lighthead gpu-info --tensor-parallel-size 2 --require-conditional

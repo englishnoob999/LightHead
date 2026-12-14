@@ -50,6 +50,22 @@ class PublicRuntimeTests(unittest.TestCase):
         with patch.dict(os.environ,{'VLLM_PLUGINS':'other'},clear=True),patch('lighthead.integration.public_runtime.register') as hook:
             register();hook.assert_not_called()
 
+    def test_use_lighthead_opt_in_and_legacy_compatibility(self):
+        from lighthead.evaluate import parser
+        from lighthead.integration.bootstrap import register, rn_assumptions_accepted
+
+        legacy = {'LIGHTHEAD_ENABLED': '1', 'LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS': '1'}
+        for env, expected in (({'USE_LIGHTHEAD': '1'}, True),
+                              (legacy, True),
+                              ({**legacy, 'USE_LIGHTHEAD': '0', 'LIGHTHEAD_PLUGIN_CONFIG': 'unused.json'}, False),
+                              ({}, False)):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True), \
+                    patch('lighthead.integration.public_runtime.register') as hook:
+                register()
+                self.assertEqual(hook.called, expected)
+                self.assertEqual(rn_assumptions_accepted(), expected)
+                self.assertEqual(parser().parse_args([]).assume_rn, expected)
+
     def test_serving_and_verification_environment_are_separate(self):
         from lighthead.integration.public_runtime import setup_environment,VERIFICATION_ENV
         with patch.dict(os.environ,{},clear=True):
@@ -67,6 +83,7 @@ class PublicRuntimeTests(unittest.TestCase):
             self.assertEqual(os.environ['VLLM_MARLIN_USE_ATOMIC_ADD'],'1')
 
     def test_minimal_serving_registration(self):
+        import torch  # preload outside sys.modules patch
         import sys
         from types import ModuleType,SimpleNamespace as NS
         from lighthead.integration import public_runtime as pr
@@ -75,7 +92,7 @@ class PublicRuntimeTests(unittest.TestCase):
         vllm=ModuleType('vllm');vllm.__version__='0.34.0';vllm.envs=NS(VLLM_USE_FLASHINFER_SAMPLER=False)
         dist=ModuleType('vllm.distributed');dist.get_tensor_model_parallel_world_size=lambda:1;dist.get_pp_group=lambda:NS(world_size=1)
         mr=ModuleType('vllm.v1.worker.gpu.model_runner');mr.GPUModelRunner=Runner
-        env=dict(VLLM_PLUGINS='lighthead',LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS='1',VLLM_USE_FLASHINFER_SAMPLER='1')
+        env=dict(USE_LIGHTHEAD='1',VLLM_USE_FLASHINFER_SAMPLER='1')
         with patch.dict(sys.modules,{'vllm':vllm,'vllm.distributed':dist,'vllm.v1.worker.gpu.model_runner':mr}),patch.dict(os.environ,env,clear=True),patch.object(pr,'_registered',False),patch.object(pr,'eligible_runner',return_value=(None,32)),patch.object(pr,'options',return_value={'public_startup':True}) as opts,patch('lighthead.integration.bootstrap.plugin.install'),patch('lighthead.integration.vllm.live.install') as hook:
             pr.register();self.assertEqual(Runner().load_model(),'loaded');opts.assert_called_once_with(1,16);hook.assert_called_once_with({'public_startup':True})
             self.assertNotIn('CUBLAS_WORKSPACE_CONFIG',os.environ);self.assertNotIn('VLLM_MARLIN_USE_ATOMIC_ADD',os.environ);self.assertEqual(os.environ['VLLM_USE_FLASHINFER_SAMPLER'],'1');self.assertNotIn('LIGHTHEAD_FORCE_PYTORCH_SAMPLER',os.environ)

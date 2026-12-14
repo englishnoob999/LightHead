@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from lighthead.utils.common import read, write, csvwrite
+from lighthead.integration.bootstrap import rn_assumptions_accepted
 from .same_state import source_workloads, direct_workloads, requests_for
 from .serving_eval import compare, parser as evaluation_parser
 from .divergence import load_trace
@@ -414,7 +415,7 @@ def main(argv=None, demo=False):
         error=visible_gpu_error(a.tp,os.environ.get('CUDA_VISIBLE_DEVICES'))
         if error:p.error(error)
     if min(a.stock_repeats,a.speed_repeats)<1:p.error('positive Stock and LightHead repeat counts required')
-    if not(a.assume_rn or os.getenv('LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS')=='1'):p.error('explicit conditional RN assumptions required')
+    if not(a.assume_rn or rn_assumptions_accepted()):p.error('explicit conditional RN assumptions required')
     if replay:
         if any(x is not None and x<1 for x in (a.waves,a.output_len,a.warmup_output_len)):p.error('positive replay overrides required')
         workloads=shorten_workloads(source_workloads(a.from_run,a.batch_sizes),a.waves,a.output_len,a.warmup_output_len)
