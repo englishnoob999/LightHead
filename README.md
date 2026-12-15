@@ -68,6 +68,8 @@ larger batch shapes, and model compatibility, see the [serving guide](docs/PLUGI
 
 This example enables LightHead on the target and draft heads at TP=1.
 Use greedy requests (`temperature: 0`) for target acceleration.
+The example sets vLLM's context limit to 2048 tokens. Adjust `--max-model-len`
+for your workload.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 USE_LIGHTHEAD=1 \

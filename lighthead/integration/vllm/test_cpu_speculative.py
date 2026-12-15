@@ -7,6 +7,7 @@ from unittest.mock import patch
 from lighthead.integration.vllm.speculative import (
     GreedyProjection,
     draft_enabled,
+    row_fallback_enabled,
     valid_draft_targets,
     verification_allowed,
 )
@@ -21,6 +22,15 @@ class Flags(list):
 
     def any(self):
         return any(self)
+
+    def all(self):
+        return all(self)
+
+    def __eq__(self, scalar):
+        return Flags(value == scalar for value in self)
+
+    def __ne__(self, scalar):
+        return Flags(value != scalar for value in self)
 
 
 class SpeculativeTests(unittest.TestCase):
@@ -48,6 +58,14 @@ class SpeculativeTests(unittest.TestCase):
                 self.assertEqual(options(1, decode_widths=widths)['batch_sizes'], [16, 48, 64])
             with patch.dict(os.environ, {**env, 'LIGHTHEAD_SEED_COUNT': '64'}, clear=True):
                 self.assertEqual(options(1, decode_widths=widths)['batch_sizes'][-1], 64)
+            with patch.dict(os.environ, {**env, 'LIGHTHEAD_MAX_M': '512',
+                                         'LIGHTHEAD_BATCH_SIZES': '128,256,512'}, clear=True):
+                large = options(2, decode_widths={1: 128, 4: 128})
+                self.assertEqual(large['batch_sizes'], [128, 256, 512])
+                self.assertEqual(target_capacities(large, 8192)[512], ([4096], 4096))
+                self.assertNotIn(512, target_capacities(large, 4095))
+                with self.assertRaises(ValueError):
+                    options(1, decode_widths={1: 128, 4: 128})
         self.assertEqual(capacities(128, 32, 1, 1, speculative=True), ([4096], 4096))
         with self.assertRaises(ValueError):
             capacities(128, 32, 1, 1)
@@ -86,12 +104,15 @@ class SpeculativeTests(unittest.TestCase):
                 self.assertFalse(target_supported(runner, spec, RejectionSampler))
 
     def test_target_keeps_full_logits_for_unqualified_requests(self):
-        runner = NS(batch_sharder=None)
+        runner = NS(batch_sharder=None, rejection_sampler=NS(watermark_key=None),
+                    speculator=NS(draft_logits=None))
         sampler = NS(compute_nans=False, return_sampling_mask=False,
                      trace_replay_state=None, needs_logits_processing=Flags([False, False]),
+                     may_mask_logits=Flags([False, False]),
                      get_logprobs_dims=lambda _: None,
-                     sampling_states=NS(temperature=NS(np=[0.0, 0.0]),
-                                        top_p=NS(np=[1.0, 1.0])))
+                     sampling_states=NS(temperature=NS(np=Flags([0.0, 0.0])),
+                                        top_p=NS(np=Flags([1.0, 1.0])),
+                                        top_k=NS(np=Flags([32, 32])), vocab_size=32))
         batch = NS(num_reqs=2, num_draft_tokens=2, has_prefill=True,
                    num_tokens=1027,
                    logits_indices=NS(numel=lambda: 4), idx_mapping_np=[0, 1])
@@ -104,7 +125,7 @@ class SpeculativeTests(unittest.TestCase):
             (sampler, "return_sampling_mask", True),
             (sampler, "needs_logits_processing", Flags([False, True])),
             (sampler, "get_logprobs_dims", lambda _: (1, 0)),
-            (sampler.sampling_states.temperature, "np", [0.0, 0.7]),
+            (sampler.sampling_states.temperature, "np", Flags([0.0, 0.7])),
         ):
             with self.subTest(field=field), patch.object(obj, field, value):
                 self.assertFalse(verification_allowed(runner, sampler, batch, None, 4, {4}))
@@ -116,19 +137,38 @@ class SpeculativeTests(unittest.TestCase):
         sampler.sampling_states.top_p.np[0] = 0.1
         self.assertFalse(verification_allowed(runner, sampler, batch, None, 2, {2}))
 
-    def test_target_projection_scope_restores_stock_on_exception(self):
-        projection = GreedyProjection({}, None, {}, "target")
-        model_state = NS(compute_sample_logits=lambda _: "stock")
-        projection.bind_target(model_state)
-        with patch.object(projection, "project", return_value="sparse"):
-            self.assertEqual(model_state.compute_sample_logits(None), "stock")
-            with self.assertRaisesRegex(RuntimeError, "sample failed"):
-                with projection.for_sample():
-                    self.assertEqual(model_state.compute_sample_logits(None), "sparse")
-                    raise RuntimeError("sample failed")
-            self.assertEqual(model_state.compute_sample_logits(None), "stock")
-        with patch.object(projection, "project", return_value=None), projection.for_sample():
-            self.assertEqual(model_state.compute_sample_logits(None), "stock")
+    def test_draft_projection_scope_restores_state_on_exception(self):
+        projection = GreedyProjection({}, None, {}, "draft")
+        self.assertFalse(projection.in_sample.get())
+        with self.assertRaisesRegex(RuntimeError, "sample failed"):
+            with projection.for_sample():
+                self.assertTrue(projection.in_sample.get())
+                raise RuntimeError("sample failed")
+        self.assertFalse(projection.in_sample.get())
+
+    def test_row_fallback_is_opt_in_and_disabled_in_accuracy_worker(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from lighthead.research.serving_eval import worker
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(row_fallback_enabled())
+            os.environ["LIGHTHEAD_ROW_FALLBACK"] = "1"
+            self.assertTrue(row_fallback_enabled())
+            with TemporaryDirectory() as directory:
+                config = Path(directory) / "config.json"
+                config.write_text(json.dumps({
+                    "root": directory, "mode": "speed", "verification": True,
+                    "batch_invariant": True,
+                    "settings": {"tp": 1, "max_m": 4, "sample_k": 1,
+                                 "seed_count": 32, "top_p": 1.0, "temperature": 0.0},
+                }), encoding="utf-8")
+                # The invalid legacy flag stops the worker before CUDA starts.
+                with self.assertRaisesRegex(ValueError, "removed diagnostic"):
+                    worker(config)
+            self.assertEqual(os.environ["LIGHTHEAD_ROW_FALLBACK"], "0")
+            self.assertFalse(row_fallback_enabled())
 
     def test_draft_mapping_requires_unique_in_range_target_ids(self):
         self.assertTrue(valid_draft_targets([9, 1, 5], 3, 10))

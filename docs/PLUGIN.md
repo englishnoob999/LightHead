@@ -78,13 +78,19 @@ available as `python -m lighthead.sampling.dynamic_gpu_smoke`.
 Use vLLM's regular `--speculative-config` option. With standard rejection
 sampling, LightHead can accelerate the target LM head for an all-greedy
 verification batch (`temperature: 0`) that has no logits processing, grammar
-mask, or requested logprobs. The existing head certificate preserves all
-maximum-logit ties. vLLM still computes accepted prefixes, correction and bonus
-tokens, and the sampled/rejected counts. Other batches use the original target
+mask, or requested logprobs. The head certificate preserves all maximum-logit
+ties. On TP1 the target passes winner IDs directly to greedy verification and
+uses vLLM's sampled/rejected bookkeeping. Other batches use the original target
 projection. `LIGHTHEAD_BATCH_SIZES` counts **logits rows** for target verification,
 including rows from prefill requests in the same step. For example, two requests
 with four drafts each need an M=10 path. Eligible greedy steps before the first
 draft is available can also use the target path.
+
+Set `LIGHTHEAD_ROW_FALLBACK=1` to retain certified token IDs per row on the TP1
+greedy target. If a shared candidate set exceeds capacity, LightHead tries up
+to two smaller sets at the original GEMM shape. If any row still needs the full
+head, LightHead runs the original GEMM and reduces its logits for those rows.
+The accuracy benchmark sets this option to `0`.
 
 Set `LIGHTHEAD_SPEC_DRAFT=1` to qualify the greedy draft LM head from its own
 weights on TP1. The draft path counts one row per proposal request. It supports
@@ -106,10 +112,18 @@ accelerates the greedy target head with standard rejection sampling, fixed
 draft allocation, and vLLM's default unsharded sampler. Each rank sends its
 best certified token per logits row. Physical vocabulary padding is excluded
 from the candidates. If any shard fails the certificate, all ranks use the
-original projection. The draft head uses vLLM. Look for
+original projection. Successful steps verify the exchanged token IDs directly.
+The draft head uses vLLM. Look for
 `[LightHead] TP<N> speculative target accelerated` on the first successful live
 step. `LIGHTHEAD_BATCH_SIZES` still counts target logits rows. The standard
 LightHead sampling path for serving without speculation supports TP1 and TP2.
+
+To try larger TP speculative target shapes, set `LIGHTHEAD_MAX_M=512` and
+optionally `LIGHTHEAD_BATCH_SIZES=128,256,512`. Each seed GEMM retains the original
+`M` with at most 4096 gathered weight rows. The larger shapes require both the
+Native descriptor checks and directed intervals that certify the selected FP16
+logits. Candidate overflow or an inconclusive interval uses stock. The default
+remains capped at 128, and the larger shapes need additional graph workspace.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0
@@ -121,6 +135,9 @@ vllm serve Qwen/Qwen3-8B --dtype half --tensor-parallel-size 1 \
   --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
   --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"draft_sample_method":"greedy","rejection_sample_method":"standard"}'
 ```
+
+The example sets vLLM's context limit to 2048 tokens. Adjust `--max-model-len`
+for your workload.
 
 For GPU validation, compare generated token IDs and vLLM draft acceptance
 metrics for the same prompts with LightHead off, with its target path enabled,
@@ -138,7 +155,8 @@ for the EAGLE-3 draft adapter have yet to be measured.
 | `USE_LIGHTHEAD` | unset | Set `1` to enable LightHead and accept its arithmetic assumptions |
 | `VLLM_PLUGINS` | unset | Include `lighthead` if using a vLLM plugin allowlist |
 | `LIGHTHEAD_SPEC_DRAFT` | unset | Opt in to supported TP1 greedy draft LM heads |
-| `LIGHTHEAD_MAX_M` | 16 for ordinary serving; automatic up to 128 for speculative serving | Maximum exact M. Ordinary serving supports up to 64. Speculative target shapes above 64 are experimental |
+| `LIGHTHEAD_ROW_FALLBACK` | `0` | Opt in to row-level fallback for the TP1 greedy target |
+| `LIGHTHEAD_MAX_M` | 16 for ordinary serving; automatic up to 128 for speculative serving | Maximum exact M. Ordinary serving supports up to 64. TP speculative target supports explicit opt-in up to 512 |
 | `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated exact shapes. Ordinary serving selects 1..16 plus 32, 64 and the configured maximum within the engine limit. Speculative serving also uses vLLM's decode widths |
 | `LIGHTHEAD_EXPERIMENTAL_BF16` | unset | Opt in to experimental BF16 head support (TP1 only) |
 | `LIGHTHEAD_SHARE_WORKSPACE` | automatic (TP1 Lt: 1; TP2: 0) | Set 0 for private scratch or 1 for shared scratch |

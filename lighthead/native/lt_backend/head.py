@@ -91,32 +91,52 @@ class NativeRescoreHead(ProgressiveResidualHead):
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),num_warps=4)
         return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
 
-    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None):
+    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None):
         m,d=x.shape;n=self.n;dev=x.device
         if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
-        if not 1<=self.sample_k<=seed_count<=min(n,256) or seed_capacity<m*seed_count:raise ValueError('seed geometry')
+        rows_per_seed_gemm=m if seed_rows is None else seed_rows
+        if (not 1<=self.sample_k<=seed_count<=min(n,256)
+                or not 1<=rows_per_seed_gemm<=m or seed_capacity<rows_per_seed_gemm*seed_count):
+            raise ValueError('seed geometry')
+        if rowwise and runtime_k is not None:raise ValueError("rowwise screening requires a fixed K")
+        if prune_bounds and (runtime_k is not None or snapshots):raise ValueError("pruned bounds require a fixed cutoff and no snapshots")
         domain_bad=None
         if x.dtype==torch.bfloat16:
             from lighthead.bounds.bf16 import sanitize
-            x,domain_bad=sanitize(x)
+            if rowwise:
+                from lighthead.bounds.bf16 import domain_mask
+                domain_bad=(~domain_mask(x)).any(dim=1)
+                x=torch.where(domain_bad[:,None],0,x)
+            else:
+                x,domain_bad=sanitize(x)
         gb=tr.next_power_of_2(self.ng);db=tr.next_power_of_2(d)
         hp=x.index_select(1,self.perm).contiguous();y=self.layers[0](hp) if approximate_logits is None else approximate_logits
         if y.dtype!=x.dtype or y.ndim!=2 or y.shape[0]!=m or y.shape[1]<n:raise ValueError('Humming output contract')
-        y=y[:,:n].contiguous();hn=norm(x);bad=torch.zeros(1,device=dev,dtype=torch.int32)
+        y=y[:,:n].contiguous();hn=norm(x);bad=torch.zeros(m if rowwise else 1,device=dev,dtype=torch.int32)
         an=torch.empty((m,self.ng),device=dev,dtype=torch.float32)
-        group_norm[(self.ng,m)](x,self.inv_diag,self.group_ids,an,bad,d,self.ng,self.group_width,tr.next_power_of_2(self.group_width),num_warps=4,enable_fp_fusion=False)
+        group_norm[(self.ng,m)](x,self.inv_diag,self.group_ids,an,bad,d,self.ng,self.group_width,tr.next_power_of_2(self.group_width),rowwise,num_warps=4,enable_fp_fusion=False)
         # Restore the hierarchical seed selector for M1 and FP16 top-k seed FP16 topk for M>1.
         seed=(select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:] if m==1 and self.seed_backend=='hierarchical' else y.topk(seed_count,dim=1).indices).contiguous()
         sw=self.seed_weights(seed_capacity,d,x)
-        seed_gather[(seed_capacity,)](self.w,seed,sw,n,d,m*seed_count,db,num_warps=4)
-        values=self.native_linear(x,sw)
         sv=torch.empty((m,seed_count),device=dev,dtype=torch.float32);sl=torch.empty_like(sv);su=torch.empty_like(sv)
         t=torch.empty(m,device=dev,dtype=torch.float32);sm=torch.zeros((m,n),device=dev,dtype=torch.bool)
-        seed_interval[(m,)](values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),runtime_k if runtime_k is not None else seed,runtime_k is not None,num_warps=4,enable_fp_fusion=False)
+        for start in range(0,m,rows_per_seed_gemm):
+            stop=min(start+rows_per_seed_gemm,m)
+            seed_gather[(seed_capacity,)](self.w,seed[start:stop],sw,n,d,(stop-start)*seed_count,db,num_warps=4)
+            # Preserve the original M and its qualified descriptor. Split
+            # only the weight columns used by each subset of seed rows.
+            values=self.native_linear(x,sw)
+            seed_interval[(stop-start,)](
+                values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,
+                self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),
+                runtime_k if runtime_k is not None else seed,runtime_k is not None,
+                rowwise,start,num_warps=4,enable_fp_fusion=False,
+            )
         if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
         zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
         ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=torch.zeros_like(ct)
-        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,num_warps=4,enable_fp_fusion=False)
+        mask=torch.empty_like(sm)
+        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,rowwise,mask,prune_bounds,num_warps=4,enable_fp_fusion=False)
         if runtime_k is not None:
             if if_body is None or not seed_count<=max_k<=n:raise ValueError('dynamic candidate geometry')
             from lighthead.bounds.screening.kernels import reemit_large
@@ -137,7 +157,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         if self.pipeline=='split':
             for p,s,r,_,b,_mul in self.planes:
                 nc.zero_()
-                refine_emit[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,num_warps=self.warps,enable_fp_fusion=False)
+                refine_emit[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,rowwise,num_warps=self.warps,enable_fp_fusion=False)
                 src,dst=dst,src;ct,nc=nc,ct
                 if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
         else:
@@ -146,13 +166,13 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 ml=lo.clone();mu=hi.clone();mi=torch.empty_like(src);mc=torch.zeros_like(ct)
                 ml2=lo.clone();mu2=hi.clone();mi2=torch.empty_like(src);mc2=torch.zeros_like(ct)
             else:ml=mu=mi=mc=ml2=mu2=mi2=mc2=bad
-            refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],self.wn,zl,zh,lo,hi,t,dst,nc,ml,mu,mi,mc,ml2,mu2,mi2,mc2,bad,n,d,self.g,self.ng,self.acc,db,gb,self.ctas,snapshots,np,num_warps=self.warps,enable_fp_fusion=False)
+            refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],self.wn,zl,zh,lo,hi,t,dst,nc,ml,mu,mi,mc,ml2,mu2,mi2,mc2,bad,n,d,self.g,self.ng,self.acc,db,gb,self.ctas,snapshots,np,rowwise,num_warps=self.warps,enable_fp_fusion=False)
             if snapshots:
                 stages.append((ml,mu,mc))
                 if np==3:stages.append((ml2,mu2,mc2))
             src,ct=dst,nc
             if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
-        mask=torch.empty_like(sm);counts=torch.zeros_like(ct)
-        validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,num_warps=4)
-        validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),num_warps=4)
-        return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        counts=torch.zeros_like(ct)
+        validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,num_warps=4)
+        validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),rowwise,num_warps=4)
+        return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)

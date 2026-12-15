@@ -40,7 +40,7 @@ def worker(config):
         if k.startswith(('LIGHTHEAD_','HS')) or k in ('VLLM_BATCH_INVARIANT','VLLM_USE_V2_MODEL_RUNNER','VLLM_HUMMING_INPUT_QUANT_CONFIG'):
             if k not in ('LIGHTHEAD_CACHE_DIR',):os.environ.pop(k,None)
     from lighthead.integration.public_runtime import VERIFICATION_ENV
-    os.environ.update(VERIFICATION_ENV)
+    os.environ.update(VERIFICATION_ENV, LIGHTHEAD_ROW_FALLBACK='0')
     os.environ.update(VLLM_PLUGINS='lighthead',LIGHTHEAD_ENABLED='1',USE_LIGHTHEAD='1',LIGHTHEAD_DEV_DIAGNOSTICS_DIR=str(root),LIGHTHEAD_DEV_REFERENCE='1' if mode=='stock' else '0',LIGHTHEAD_MAX_M=str(a['max_m']),LIGHTHEAD_TOP_K=str(a['sample_k']),LIGHTHEAD_SEED_COUNT=str(a['seed_count']),LIGHTHEAD_TOP_P=str(a['top_p']),LIGHTHEAD_TEMPERATURE=str(a['temperature']),VLLM_WORKER_MULTIPROC_METHOD='spawn',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1')
     if cfg.get('batch_invariant') or a.get('rescore_backend','lt') not in (None,'lt') or a.get('benchmark_mode','speed')!='speed':
         raise ValueError('source uses a removed diagnostic; run a new benchmark')

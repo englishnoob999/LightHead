@@ -1,5 +1,5 @@
-"""Expose the distributed greedy winner to the original vLLM sampler."""
-from lighthead.integration.vllm.speculative import GreedyProjection
+"""Merge certified vocabulary-shard winners for compact greedy verification."""
+from lighthead.integration.shape_policy import MAX_SPEC_M, MAX_SPEC_SEED_UNION
 
 
 def target_supported(runner, spec, rejection_sampler_type):
@@ -25,6 +25,10 @@ def target_capacities(config, min_shard):
     shapes = {}
     seeds = config['seed_count']
     for rows in config['batch_sizes']:
+        if uses_split_seeds(config, rows):
+            if min_shard >= MAX_SPEC_SEED_UNION:
+                shapes[rows] = ([MAX_SPEC_SEED_UNION], MAX_SPEC_SEED_UNION)
+            continue
         if rows * seeds > min_shard:
             continue
         grid = geometry(min_shard, 1, seeds, rows, limit=4096, speculative=True)
@@ -33,6 +37,12 @@ def target_capacities(config, min_shard):
         final = next((cap for cap in grid if cap >= hint), grid[-1])
         shapes[rows] = (sorted({seed, final}), final)
     return shapes
+
+
+def uses_split_seeds(config, rows):
+    return config.get('split_speculative_seeds', False) and (
+        rows > MAX_SPEC_M or rows * config['seed_count'] > MAX_SPEC_SEED_UNION
+    )
 
 
 def merge_winners(packet, vocab, padded_shard, tp):
@@ -51,9 +61,11 @@ def merge_winners(packet, vocab, padded_shard, tp):
     return ids.gather(1, values.argmax(dim=1, keepdim=True)).squeeze(1)
 
 
-class DistributedGreedyProjection(GreedyProjection):
+class DistributedGreedyProjection:
     def __init__(self, paths, scratch, counts, gather, vocab, padded_shard, tp, speculator):
-        super().__init__(paths, scratch, counts, 'target')
+        self.paths = paths
+        self.scratch = scratch
+        self.counts = counts
         self.gather = gather
         self.vocab = vocab
         self.padded_shard = padded_shard
@@ -63,8 +75,8 @@ class DistributedGreedyProjection(GreedyProjection):
     def project(self, hidden_states):
         import torch
 
-        # The unsharded runner selects this scope using the replicated row count
-        # and sampler state. Even a locally ineligible rank sends a packet.
+        # The runner uses replicated batch metadata to enter the same collective
+        # on each rank. A locally ineligible rank still sends a sentinel packet.
         path = self.paths[hidden_states.shape[0]]
         if (getattr(self.speculator, 'draft_logits', None) is None
                 and hidden_states.shape == path.x.shape and hidden_states.dtype == path.x.dtype
@@ -81,7 +93,5 @@ class DistributedGreedyProjection(GreedyProjection):
         self.counts['spec_target_accelerated'] += 1
         if self.counts['spec_target_accelerated'] == 1 and path.rank == 0:
             print(f'[LightHead] TP{self.tp} speculative target accelerated M={path.m}', flush=True)
-        # For this guarded path vLLM only observes argmax. It still handles the
-        # draft comparison, first rejection, bonus token and prefill masking.
-        logits = hidden_states.new_full((path.m, self.vocab), -torch.inf)
-        return logits.scatter_(1, token[:, None], 0.0)
+        # The three greedy consumers share the same finite certified winner.
+        return token[:, None].expand(-1, 3)

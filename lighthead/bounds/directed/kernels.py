@@ -56,7 +56,7 @@ def initial(C,QN,WN,R,A,HN,ZL,ZH,L,U,Bad,N:tl.constexpr,NG:tl.constexpr,G:tl.con
     tl.store(ZL+p,zl,i<N);tl.store(ZH+p,zh,i<N);tl.store(L+p,lo,i<N);tl.store(U+p,hi,i<N)
 
 @tr.jit
-def native_rows(H,W,WN,HN,Ids,Count,Mask,Values,Lower,Upper,Bad,N:tl.constexpr,D:tl.constexpr,R:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,SEED:tl.constexpr,CHECK:tl.constexpr):
+def native_rows(H,W,WN,HN,Ids,Count,Mask,Values,Lower,Upper,Bad,N:tl.constexpr,D:tl.constexpr,R:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,SEED:tl.constexpr,CHECK:tl.constexpr,ROW_BAD:tl.constexpr=False,Rows=None,GROUP:tl.constexpr=-1):
     # Seed: per-token IDs, no partial GEMM assumptions. Final: union IDs;
     # verify only retained logits, not padded or another token's candidates.
     i=tl.program_id(0);t=tl.program_id(1);j=tl.arange(0,B)
@@ -64,8 +64,10 @@ def native_rows(H,W,WN,HN,Ids,Count,Mask,Values,Lower,Upper,Bad,N:tl.constexpr,D
         active=True;r=tl.load(Ids+t*R+i).to(tl.int64)
     else:
         c=tl.load(Count);active=(i<c)&(c>=0)&(c<=R);r=tl.load(Ids+i,active,0).to(tl.int64)
+    if GROUP>=0:
+        active=active&(tl.load(Rows+t)==GROUP)
     good=(r>=0)&(r<N)
-    if active&~good:tl.atomic_or(Bad,1,sem='relaxed')
+    if active&~good:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
     if not SEED:
         active=active&good&tl.load(Mask+t*N+r,active&good,0).to(tl.int1)
     if active&good:
@@ -74,14 +76,14 @@ def native_rows(H,W,WN,HN,Ids,Count,Mask,Values,Lower,Upper,Bad,N:tl.constexpr,D
         e=mu(mu(tl.load(HN+t),tl.load(WN+r)),ACC)
         lo=ad(dl,-e).to(H.dtype.element_ty,fp_downcast_rounding="rtne");hi=au(du,e).to(H.dtype.element_ty,fp_downcast_rounding="rtne")
         l=lo.to(tl.float32);u=hi.to(tl.float32)
-        if ~(finite(l)&finite(u)&(l<=u)):tl.atomic_or(Bad,1,sem='relaxed')
+        if ~(finite(l)&finite(u)&(l<=u)):tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
         if SEED:
             tl.store(Lower+t*R+i,l);tl.store(Upper+t*R+i,u)
         if CHECK:
             v=tl.load(Values+t*R+i).to(H.dtype.element_ty)
             # Signed zero not guaranteed by real interval arithmetic.
             lb=lo.to(tl.int16,bitcast=True);ub=hi.to(tl.int16,bitcast=True);vb=v.to(tl.int16,bitcast=True)
-            if (lb!=ub)|(lb!=vb)|(l==0):tl.atomic_or(Bad,2,sem='relaxed')
+            if (lb!=ub)|(lb!=vb)|(l==0):tl.atomic_or(Bad+(t if ROW_BAD else 0),2,sem='relaxed')
     elif SEED:
         tl.store(Lower+t*R+i,-float('inf'));tl.store(Upper+t*R+i,float('inf'))
 

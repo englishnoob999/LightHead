@@ -56,6 +56,7 @@ def install(runtime_config=None):
     from lighthead.integration.vllm.live import fingerprint
     from lighthead.integration.vllm.contract import model_class_ok,tied_storage_ok,validate_config
     from lighthead.integration.vllm.speculative import verification_allowed
+    from lighthead.integration.vllm.greedy_target import sample_target
     from .path import LocalPath
     from .sampler import DeferredSampler
     from .packet import decode
@@ -210,8 +211,16 @@ def install(runtime_config=None):
             extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
             if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra
             state['meta']['additional_bytes']=extra;save();return result
+        seed_rows_by_shape={}
+        if spec_target:
+            from .speculative import uses_split_seeds
+            seed_rows_by_shape={
+                m:min(m,final//cfg['seed_count'])
+                for m,(_,final) in startup_shapes.items() if uses_split_seeds(cfg,m)
+            }
+        seed_requirements={m:rows*cfg['seed_count'] for m,rows in seed_rows_by_shape.items()}
         if public:
-            prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],cfg['workspace_mib']*1024**2,cfg['full_algos'])
+            prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],cfg['workspace_mib']*1024**2,cfg['full_algos'],seed_requirements=seed_requirements)
         # Screen real rows only. Native descriptors above still qualify against
         # vLLM's original local GEMM width, including physical padding.
         h,padded=build_shard_head(real_w,asset,cfg['variant'],ctas=cfg['ctas'],warps=cfg['warps'],pipeline=cfg['pipeline'],seed_backend=cfg['seed_backend']);h.sample_k=1 if spec_target else opt['k'];del asset
@@ -242,12 +251,13 @@ def install(runtime_config=None):
                 else:
                     valid_capacity=all(c in grid for c in requested)
                 if not valid_capacity:raise RuntimeError('public capacity outside actual shard geometry')
-                b,q,caps,hit,_=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],stock,cfg['workspace_mib']*1024**2,cfg['full_algos'],cap_request,prepared=prepared,scratch=scratch)
+                required=seed_requirements.get(m)
+                b,q,caps,hit,_=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],stock,cfg['workspace_mib']*1024**2,cfg['full_algos'],cap_request,prepared=prepared,scratch=scratch,seed_required=required)
                 # Agree before any rank constructs a graph for this shape.
-                if agree(cap_request in caps and any(c>=m*cfg['seed_count'] for c in caps),w.device)!=tp:
+                if agree(cap_request in caps and any(c>=(m*cfg['seed_count'] if required is None else required) for c in caps),w.device)!=tp:
                     if b is not None:b.close()
                     missing.append(m);continue
-                seed,cap=choose_cap(caps,m,cfg['seed_count'],cap_request)
+                seed,cap=choose_cap(caps,seed_rows_by_shape.get(m,m),cfg['seed_count'],cap_request)
                 if cap!=cap_request:
                     raise RuntimeError('public TP2 rank capacity contract mismatch')
                 (hits if hit else profiled).append(m)
@@ -279,11 +289,18 @@ def install(runtime_config=None):
                 if agree(shard_ok,w.device)!=tp:
                     b.close();missing.append(m);continue
                 h.bind_native(b)
+                seed_rows=seed_rows_by_shape.get(m)
+                # New large shapes require the directed FP16 interval check
+                # for retained logits in addition to the Native descriptor test.
+                policy='interval' if seed_rows is not None else cfg['policy']
                 path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
-                               cfg['policy'],rank=rank,dynamic=True,greedy_vocab_start=start)
-                path.force.fill_(True)
-                forced=merge_winners(tensor_model_parallel_all_gather(path.run(test),dim=-1),n,stride,tp)
-                path.force.zero_()
+                               policy,rank=rank,dynamic=True,greedy_vocab_start=start,
+                               seed_rows=seed_rows)
+                path.force.fill_(rank==0)
+                try:
+                    forced=merge_winners(tensor_model_parallel_all_gather(path.run(test),dim=-1),n,stride,tp)
+                finally:
+                    path.force.zero_()
                 greedy=merge_winners(tensor_model_parallel_all_gather(path.run(test),dim=-1),n,stride,tp)
                 correct=forced is None and (greedy is None or torch.equal(greedy,reference.argmax(dim=1)))
                 if agree(correct,w.device)!=tp:
@@ -317,7 +334,6 @@ def install(runtime_config=None):
             state['disabled']=True;print(f'[LightHead] TP{tp} Stock only: no common Native-qualified shape',flush=True);return result
         if spec_target:
             verification=DistributedGreedyProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,n,stride,tp,self.speculator)
-            verification.bind_target(self.model_state)
             state.update(verification=verification,paths=paths)
             torch.cuda.synchronize(w.device)
             extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
@@ -370,9 +386,12 @@ def install(runtime_config=None):
             m = serving_rows(ib)
         verification=state['verification']
         if verification is not None:
-            if verification_allowed(self,self.sampler,ib,grammar_output,m,verification.paths):
-                with verification.for_sample():
-                    return old_runner(self,hidden_states,ib,grammar_output)
+            if verification_allowed(self,self.sampler,ib,grammar_output,m,verification.paths,
+                                    target_vocab=verification.vocab):
+                tokens = verification.project(hidden_states[ib.logits_indices])
+                if tokens is not None:
+                    result = sample_target(tokens,ib,self.sampler,self.rejection_sampler.num_speculative_steps)
+                    return result,result.num_sampled,result.num_rejected
             return old_runner(self,hidden_states,ib,grammar_output)
         if cfg.get('strategy')=='rank0_refinement':
             from .centralized import run

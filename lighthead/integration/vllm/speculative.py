@@ -1,7 +1,6 @@
 """Limit argmax-preserving projections to vLLM consumers that only need argmax."""
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import wraps
 import os
 from threading import get_ident
 
@@ -16,6 +15,10 @@ def draft_enabled(spec):
     )
 
 
+def row_fallback_enabled():
+    return os.getenv("LIGHTHEAD_ROW_FALLBACK") == "1"
+
+
 def valid_draft_targets(targets, draft_vocab, target_vocab):
     return (
         len(targets) == draft_vocab
@@ -24,9 +27,10 @@ def valid_draft_targets(targets, draft_vocab, target_vocab):
     )
 
 
-def verification_allowed(runner, sampler, batch, grammar_output, rows, paths):
+def verification_allowed(runner, sampler, batch, grammar_output, rows, paths, *, target_vocab=None):
     if (
-        rows not in paths
+        batch.num_reqs == 0
+        or rows not in paths
         or grammar_output is not None
         or runner.batch_sharder is not None
         or batch.logits_indices.numel() != rows
@@ -34,21 +38,32 @@ def verification_allowed(runner, sampler, batch, grammar_output, rows, paths):
         or sampler.compute_nans
         or sampler.return_sampling_mask
         or sampler.trace_replay_state is not None
+        or runner.rejection_sampler.watermark_key is not None
     ):
         return False
+    if batch.num_draft_tokens:
+        draft_logits = runner.speculator.draft_logits
+        # vLLM limits the target vocabulary to the cache width when it is smaller.
+        if draft_logits is not None and draft_logits.values.shape[-1] < (
+            paths[rows].n if target_vocab is None else target_vocab
+        ):
+            return False
     indices = batch.idx_mapping_np
     if len(indices) != batch.num_reqs or any(int(i) < 0 for i in indices):
         return False
     states = sampler.sampling_states
     if batch.num_draft_tokens == 0:
-        # Ordinary sampling can apply top-p independently of
-        # needs_logits_processing and split an argmax tie.
-        if any(states.top_p.np[i] != 1.0 for i in indices):
+        # Ordinary sampling applies top-k/top-p independently of the
+        # logits-processing flag, including when requests are greedy.
+        if (states.top_p.np[indices] != 1.0).any() or (
+            states.top_k.np[indices] != states.vocab_size
+        ).any():
             return False
     return (
         not sampler.needs_logits_processing[indices].any()
+        and not sampler.may_mask_logits[indices].any()
         and sampler.get_logprobs_dims(indices) is None
-        and all(states.temperature.np[index] == 0.0 for index in indices)
+        and (states.temperature.np[indices] == 0.0).all()
     )
 
 
@@ -89,22 +104,11 @@ class GreedyProjection:
             path.graph.replay()
         key = f"lighthead_speculative_{self.role}_m{path.m}_attempted"
         self.counts[key] += 1
+        if self.role == "target":
+            return path.target_tokens
         if self.role == "draft" and self.counts[key] == 1:
             print(f"[LightHead] TP1 speculative draft replay M={path.m}", flush=True)
         return path.draft_tokens if path.draft_targets is not None else path.y
-
-    def bind_target(self, model_state):
-        stock = model_state.compute_sample_logits
-
-        @wraps(stock)
-        def compute_sample_logits(hidden_states):
-            if self.in_sample.get():
-                logits = self.project(hidden_states)
-                if logits is not None:
-                    return logits
-            return stock(hidden_states)
-
-        model_state.compute_sample_logits = compute_sample_logits
 
     @contextmanager
     def for_sample(self):

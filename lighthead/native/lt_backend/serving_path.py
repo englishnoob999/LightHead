@@ -2,26 +2,38 @@
 The fixed reference graph is unchanged. No host predicate on TP1 replay.
 """
 from .path import *
+from .row_fallback import execute_rowwise_target
+from lighthead.integration.vllm.greedy_target import stock_target_tokens
 
 @tr.jit
-def draft_argmax(Keys, Values, Targets, Tokens, Bad, N:tl.constexpr,
-                 CAP:tl.constexpr, BLOCK:tl.constexpr):
+def candidate_argmax(Keys, Values, Targets, Tokens, Bad, N:tl.constexpr,
+                     CAP:tl.constexpr, BLOCK:tl.constexpr, MAPPED_DRAFT:tl.constexpr):
     row = tl.program_id(0)
     column = tl.arange(0, BLOCK)
     source = tl.load(Keys + row * CAP + column, column < CAP, N)
     valid = (source >= 0) & (source < N)
     value = tl.load(Values + row * CAP + column, valid, -float("inf")).to(tl.float32)
-    target = tl.load(Targets + source, valid, 2147483647)
+    if MAPPED_DRAFT:
+        target = tl.load(Targets + source, valid, 2147483647)
+    else:
+        target = source
     maximum = tl.max(value, 0)
     # The stock sampler resolves a tie in target-vocabulary order.
     winner = tl.min(tl.where(valid & (value == maximum), target, 2147483647), 0)
     if winner == 2147483647:
         tl.atomic_or(Bad, 1, sem="relaxed")
-    tl.store(Tokens + row, winner)
+    if MAPPED_DRAFT:
+        tl.store(Tokens + row, winner)
+    else:
+        # A finite certified winner is common to verification, bonus, and
+        # ordinary greedy sampling. Their NaN semantics only differ on fallback.
+        tl.store(Tokens + row * 3, winner)
+        tl.store(Tokens + row * 3 + 1, winner)
+        tl.store(Tokens + row * 3 + 2, winner)
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False):
         if not dynamic:raise ValueError("dynamic serving only")
         self.policy=policy;self.layout=layout;self.dynamic=True
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
@@ -29,13 +41,19 @@ class DynamicServingPath(DynamicCapacityPath):
         if not self.active_caps:raise ValueError('no enabled capacity')
         self.capmax=max(self.active_caps);m=x.shape[0];n=head.n;dev=x.device
         self.legacy=True;self.head_only=False
-        self._keys={c:torch.full((m,c),n,device=dev,dtype=torch.int32) for c in self.active_caps}
-        self._values={c:torch.full((m,c),-torch.inf,device=dev,dtype=x.dtype) for c in self.active_caps}
         self.greedy_logits = greedy_logits
+        self.greedy_target = greedy_target
+        self.rowwise_target = greedy_target and row_fallback and m > 1
+        if not self.rowwise_target:
+            self._keys={c:torch.full((m,c),n,device=dev,dtype=torch.int32) for c in self.active_caps}
+            self._values={c:torch.full((m,c),-torch.inf,device=dev,dtype=x.dtype) for c in self.active_caps}
+        self.fp64 = fp64
         self.draft_targets = draft_targets
         self.stock_draft_tokens = stock_draft_tokens
         if draft_targets is not None:
             self.draft_tokens = torch.empty(m, device=dev, dtype=torch.int64)
+        if greedy_target:
+            self.target_tokens = torch.empty((m, 3), device=dev, dtype=torch.int64)
         if not greedy_logits:
             self.samplers={c:BatchSampler(m,n,c,dev,head.sample_k,p,temp,fp64,dynamic=dynamic,dtype=x.dtype) for c in self.active_caps}
             self.sampler=self.samplers[self.capmax]
@@ -51,11 +69,14 @@ class DynamicServingPath(DynamicCapacityPath):
         self.capacity_counts=torch.zeros(len(caps)+1,device=dev,dtype=torch.int64)
         self.capacity_fast_counts=torch.zeros_like(self.capacity_counts)
         self.candidate_sum=torch.zeros(1,device=dev,dtype=torch.int64);self.candidate_max=torch.zeros_like(self.candidate_sum)
-        BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph)
+        BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph,keep_logits=not greedy_target)
         self.reset_stats()
 
     def execute(self,if_body,warm=False):
         x=self.x;h=self.head;m=self.m;n=self.n;dev=x.device;capmax=self.capmax
+        if self.rowwise_target:
+            self.state = h.candidates_dynamic(x, self.seed_cap, self.seed_count, rowwise=True)
+            return execute_rowwise_target(self, if_body, self.state)
         samp = None if self.greedy_logits else self.sampler
         # Greedy paths use the fixed K=1 on the head and need no large-K branch.
         runtime_k = None if self.greedy_logits else samp.K
@@ -87,9 +108,15 @@ class DynamicServingPath(DynamicCapacityPath):
                     pack_union[(tr.cdiv(c,128),m)](ui,uc,vals,s['mask'],keys,valsout,bad,n,c,c,128,num_warps=4)
                 self.route.fill_(1);self.used_capacity[0].fill_(c)
                 if self.draft_targets is not None:
-                    draft_argmax[(m,)](
+                    candidate_argmax[(m,)](
                         keys, valsout, self.draft_targets, self.draft_tokens, bad,
-                        n, c, tr.next_power_of_2(c), num_warps=4,
+                        n, c, tr.next_power_of_2(c), True, num_warps=4,
+                    )
+                    return
+                if self.greedy_target:
+                    candidate_argmax[(m,)](
+                        keys, valsout, None, self.target_tokens, bad,
+                        n, c, tr.next_power_of_2(c), False, num_warps=4,
                     )
                     return
                 if self.greedy_logits:
@@ -105,12 +132,16 @@ class DynamicServingPath(DynamicCapacityPath):
         def fallback():
             if self.draft_targets is not None:
                 self.draft_tokens.copy_(self.stock_draft_tokens(x))
+            elif self.greedy_target:
+                stock_target_tokens(full_linear(x,h.w), self.target_tokens, self.fp64)
             elif self.greedy_logits:
                 self.y.copy_(full_linear(x,h.w))
             self.route.zero_();self.used_capacity.zero_()
         flag=torch.empty((),device=dev,dtype=torch.bool);fallback_flag[(1,)](self.route,bad,flag,num_warps=1);if_body(flag,fallback)
         if self.draft_targets is not None:
             return self.draft_tokens
+        if self.greedy_target:
+            return self.target_tokens
         if self.greedy_logits:
             return self.y
         head_good=self.route==1

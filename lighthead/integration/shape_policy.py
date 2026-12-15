@@ -2,10 +2,11 @@
 MAX_M=64
 MAX_SEED_UNION=2048
 MAX_SPEC_M=128
+MAX_TP_SPEC_M=512
 MAX_SPEC_SEED_UNION=4096
 
-def shapes(max_m, explicit=None, *, decode_widths=None):
-    limit=MAX_M if decode_widths is None else MAX_SPEC_M
+def shapes(max_m, explicit=None, *, decode_widths=None, split_seeds=False):
+    limit=MAX_M if decode_widths is None else MAX_TP_SPEC_M if split_seeds else MAX_SPEC_M
     if not 1<=max_m<=limit: raise ValueError(f'max M must be 1..{limit}')
     if explicit is None:
         selected=set(range(1,min(max_m,16)+1))
@@ -26,6 +27,8 @@ def shapes(max_m, explicit=None, *, decode_widths=None):
     if not selected: raise ValueError('no configured Head shape within engine maximum')
     return selected
 
-def geometry_ok(max_m, seed_count, *, speculative=False):
+def geometry_ok(max_m, seed_count, *, speculative=False, split_seeds=False):
+    if speculative and split_seeds:
+        return 1<=max_m<=MAX_TP_SPEC_M and 1<=seed_count<=256
     max_rows,max_union=(MAX_SPEC_M,MAX_SPEC_SEED_UNION) if speculative else (MAX_M,MAX_SEED_UNION)
     return 1<=max_m<=max_rows and 1<=seed_count<=256 and max_m*seed_count<=max_union

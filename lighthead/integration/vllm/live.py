@@ -63,7 +63,8 @@ def install(runtime_config=None):
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.distributed import get_tensor_model_parallel_world_size,get_pp_group
     from lighthead.integration.bootstrap import plugin
-    from .speculative import GreedyProjection, draft_enabled, valid_draft_targets, verification_allowed
+    from .speculative import GreedyProjection, draft_enabled, row_fallback_enabled, valid_draft_targets, verification_allowed
+    from .greedy_target import sample_target
     from lighthead.data.checkpoint_tools.capture import digest
     from lighthead.native.lt_backend.native import open_library,qualify,restore
     from lighthead.native.lt_backend.head import NativeRescoreHead
@@ -156,10 +157,9 @@ def install(runtime_config=None):
                 and runner.batch_sharder is None):
             state['verification'] = prepare(
                 runner, dict(cfg), runner.model, runner.model_config,
-                runner.model_state.compute_sample_logits, False, role='target',
+                runner.model_state.compute_sample_logits, runner.sampler.use_fp64_gumbel,
+                role='target',
             )
-            if state['verification'] is not None:
-                state['verification'].bind_target(runner.model_state)
         if not draft_enabled(spec):
             return
         from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
@@ -257,6 +257,7 @@ def install(runtime_config=None):
 
     def prepare(runner, cfg, model, mc, stock_projection, fp64, *, role=None, draft_targets=None, stock_draft_tokens=None):
         greedy_logits = role is not None
+        row_fallback = role == 'target' and row_fallback_enabled()
         opt = dict(k=1, p=1.0, temperature=1.0) if greedy_logits else cfg['sampler']
         if greedy_logits:
             cfg['sampler'] = opt
@@ -385,7 +386,8 @@ def install(runtime_config=None):
             if dynamic:dispatch_mode='dynamic_if'
             path_options = dict(
                 dynamic=True, greedy_logits=greedy_logits, draft_targets=draft_targets,
-                stock_draft_tokens=stock_draft_tokens,
+                stock_draft_tokens=stock_draft_tokens, greedy_target=role == 'target',
+                row_fallback=row_fallback,
             ) if dynamic else {}
             p=make_path(dispatch_mode,h,x,caps,cfg['seed_count'],cfg['policy'],'legacy',opt['p'],opt['temperature'],fp64,enabled=enabled,**path_options)
             enabled_by_m[str(m)]=enabled
@@ -397,6 +399,9 @@ def install(runtime_config=None):
                     p.graph.replay()
                     if mapped_draft:
                         fallback_ok = torch.equal(p.draft_tokens, stock_draft_tokens(z))
+                    elif role == 'target':
+                        expected = stock_projection(z).argmax(dim=1, keepdim=True)
+                        fallback_ok = torch.equal(p.target_tokens, expected.expand_as(p.target_tokens))
                     else:
                         fallback_ok = torch.equal(p.y.view(torch.int16), projection(z, w).view(torch.int16))
                     if int(p.route.item()) != 0 or not fallback_ok:
@@ -407,6 +412,9 @@ def install(runtime_config=None):
                 if mapped_draft:
                     actual = p.draft_tokens
                     expected = stock_draft_tokens(z)
+                elif role == 'target':
+                    actual = p.target_tokens
+                    expected = stock_projection(z).argmax(dim=1, keepdim=True).expand_as(actual)
                 else:
                     actual = p.y.argmax(dim=1)
                     expected = stock_projection(z).argmax(dim=1)
@@ -434,7 +442,10 @@ def install(runtime_config=None):
         torch.cuda.synchronize(w.device);extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
         if isinstance(getattr(runner,'model_memory_usage',None),(int,float)):runner.model_memory_usage+=extra
         if greedy_logits:
-            print(f'[LightHead] TP1 speculative {role} ready M={sorted(paths)}', flush=True)
+            mode_label = ' (greedy token output)' if role == 'target' else ''
+            if any(path.rowwise_target for path in paths.values()):
+                mode_label += ' (row fallback enabled)'
+            print(f'[LightHead] TP1 speculative {role} ready M={sorted(paths)}{mode_label}', flush=True)
             return GreedyProjection(paths, scratch, counts, role)
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         if mode=='speed' and not explicit:state['snapshots']=Snapshots(paths)
@@ -462,8 +473,10 @@ def install(runtime_config=None):
         verification = state['verification']
         if verification is not None:
             if verification_allowed(self, s, ib, grammar_output, m, verification.paths):
-                with verification.for_sample():
-                    return old_runner(self, hidden_states, ib, grammar_output)
+                tokens = verification.project(hidden_states[ib.logits_indices])
+                if tokens is not None:
+                    result = sample_target(tokens, ib, s, self.rejection_sampler.num_speculative_steps)
+                    return result, result.num_sampled, result.num_rejected
             return old_runner(self, hidden_states, ib, grammar_output)
         counts[f'lighthead_runtime_seen_m{m}']+=1
         if p is None or not allowed(s,ib,grammar_output,self,opt,mod.Sampler,m,p.capmax if dynamic else None):

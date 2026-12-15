@@ -54,28 +54,24 @@ class TestCPU(unittest.TestCase):
         gather = Mock(return_value=torch.cat((packet, peer), 1))
         path = NS(x=x, m=2, rank=1, run=Mock(return_value=packet))
         drafter = NS(draft_logits=None)
-        model = NS(compute_sample_logits=Mock(return_value='stock'))
         projection = DistributedGreedyProjection({2: path}, None, Counter(), gather, 16, 8, 2, drafter)
-        projection.bind_target(model)
-        self.assertEqual(model.compute_sample_logits(x), 'stock')
         gather.assert_not_called()
-        with projection.for_sample():
-            actual = model.compute_sample_logits(x)
-            self.assertEqual(actual.argmax(1).tolist(), [1, 2])
-            self.assertEqual(torch.isfinite(actual).sum(1).tolist(), [1, 1])
-            peer[1, 0] = -1
-            gather.return_value = torch.cat((packet, peer), 1)
-            self.assertEqual(model.compute_sample_logits(x), 'stock')
-            drafter.draft_logits = object()
-            gather.return_value = torch.full_like(gather.return_value, -1)
-            self.assertEqual(model.compute_sample_logits(x), 'stock')
-            self.assertTrue((gather.call_args.args[0] == -1).all())
+        actual = projection.project(x)
+        self.assertEqual(actual.tolist(), [[1, 1, 1], [2, 2, 2]])
+        self.assertEqual(actual.stride(1), 0)
+        peer[1, 0] = -1
+        gather.return_value = torch.cat((packet, peer), 1)
+        self.assertIsNone(projection.project(x))
+        drafter.draft_logits = object()
+        gather.return_value = torch.full_like(gather.return_value, -1)
+        self.assertIsNone(projection.project(x))
+        self.assertTrue((gather.call_args.args[0] == -1).all())
         self.assertEqual(path.run.call_count, 2)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'requires CUDA and Triton')
     def test_speculative_local_winner_cuda(self):
         from .speculative import merge_winners
-        from .speculative_wire import encode_winners
+        from .speculative_wire import encode_union_winners, encode_winners
 
         device = 'cuda'
         keys = torch.tensor([[5, 0, 8, 3], [7, 2, 8, 4]], device=device, dtype=torch.int32)
@@ -88,6 +84,22 @@ class TestCPU(unittest.TestCase):
         tail = encode_winners(tail_keys, tail_vals, good, 5, 16)
         self.assertEqual(merge_winners(torch.cat((left, right, tail), 1), 21, 8, 3).tolist(), [17, 10])
         self.assertEqual((left >> 16).flatten().tolist(), [0, 2])
+        union_ids = torch.tensor([5, 0, 2, 7], device=device, dtype=torch.int32)
+        count = torch.tensor([4], device=device, dtype=torch.int32)
+        union_values = torch.tensor([[0, -0., 9, 9], [9, 9, 4, 3]], device=device, dtype=torch.float16)
+        mask = torch.zeros((2, 8), device=device, dtype=torch.bool)
+        mask[0, [5, 0]] = True
+        mask[1, [2, 7]] = True
+        bad = torch.zeros(1, device=device, dtype=torch.int32)
+        fused = torch.full_like(left, -1)
+        encode_union_winners(union_ids, count, union_values, mask, bad, fused, 0)
+        torch.testing.assert_close(fused, left)
+        self.assertEqual(int(bad.item()), 0)
+        union_values[1, 2] = float("nan")
+        fused.fill_(-1)
+        encode_union_winners(union_ids, count, union_values, mask, bad, fused, 0)
+        self.assertEqual(int(fused[1].item()), -1)
+        self.assertEqual(int(bad.item()), 1)
         good.fill_(False)
         invalid = encode_winners(keys, vals, good, 8, 8)
         self.assertIsNone(merge_winners(torch.cat((left, invalid, tail), 1), 21, 8, 3))

@@ -8,16 +8,17 @@ from .spec import token_window
 from lighthead.core.variant.kernels import guarded_gather
 
 class BatchPath:
-    def __init__(self,head,x,mode,native,ind_shapes,seed_count,graph=True):
+    def __init__(self,head,x,mode,native,ind_shapes,seed_count,graph=True,*,keep_logits=True,seed_rows=None):
         self.head=head;self.x=x.clone();self.mode=mode;self.m,self.d=x.shape;self.n=head.n
         self.native=sorted(set(native));self.ind_shapes=dict(ind_shapes);self.seed_count=seed_count
-        self.seed_cap=next((r for r in self.native if r>=self.m*seed_count),None)
+        seed_need=(self.m if seed_rows is None else seed_rows)*seed_count
+        self.seed_cap=next((r for r in self.native if r>=seed_need),None)
         if self.seed_cap is None:raise ValueError('no qualified native seed shape')
         # Shapes are independently qualified against the original M-row reference.
         self.ind_caps=sorted(self.ind_shapes)
         if not self.ind_caps:raise ValueError("no qualified individual shape")
         self.force=torch.zeros((),device=x.device,dtype=torch.bool)
-        self.y=torch.empty((self.m,self.n),device=x.device,dtype=x.dtype)
+        self.y=torch.empty((self.m,self.n),device=x.device,dtype=x.dtype) if keep_logits else None
         self.route=torch.zeros((),device=x.device,dtype=torch.int32)
         self.used_capacity=torch.zeros(self.m,device=x.device,dtype=torch.int32)
         self.graph=None

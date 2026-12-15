@@ -5,20 +5,20 @@ from lighthead.bounds.directed.kernels import au,ad,mu,md,sq_up,finite,inverse_c
 from lighthead.bounds.screening.kernels import residual_step
 
 @tr.jit
-def group_norm(H,Inv,Ids,A,Bad,D:tl.constexpr,NG:tl.constexpr,W:tl.constexpr,B:tl.constexpr):
+def group_norm(H,Inv,Ids,A,Bad,D:tl.constexpr,NG:tl.constexpr,W:tl.constexpr,B:tl.constexpr,ROW_BAD:tl.constexpr=False):
     t=tl.program_id(1);g=tl.program_id(0);j=tl.arange(0,B)
     i=tl.load(Ids+g*W+j,j<W,D).to(tl.int32)
     h=tl.load(H+t*D+i,i<D,0).to(tl.float32)
     v=tl.load(Inv+i,i<D,0);x=h*v # exact finite half times bounded power of two
     a=sq_up(tl.reduce(mu(x,x),0,au))
-    if ~finite(a):tl.atomic_or(Bad,1,sem='relaxed')
+    if ~finite(a):tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
     tl.store(A+t*NG+g,a)
 
 @tr.jit
-def seed_interval(Y,Seed,HN,WN,SV,SL,SU,T,SM,Bad,N:tl.constexpr,S:tl.constexpr,CAP:tl.constexpr,K:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,KPtr=None,DYNAMIC:tl.constexpr=False):
-    t=tl.program_id(0);j=tl.arange(0,B);active=j<S
+def seed_interval(Y,Seed,HN,WN,SV,SL,SU,T,SM,Bad,N:tl.constexpr,S:tl.constexpr,CAP:tl.constexpr,K:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,KPtr=None,DYNAMIC:tl.constexpr=False,ROW_BAD:tl.constexpr=False,ROW_START:tl.constexpr=0):
+    local_row=tl.program_id(0);t=ROW_START+local_row;j=tl.arange(0,B);active=j<S
     r=tl.load(Seed+t*S+j,active,0).to(tl.int64);valid=active&(r>=0)&(r<N)
-    c=tl.load(Y+t*CAP+t*S+j,active,0).to(tl.float32)
+    c=tl.load(Y+t*CAP+local_row*S+j,active,0).to(tl.float32)
     e=mu(mu(tl.load(HN+t),tl.load(WN+r,valid,0)),ACC)
     # native partial pre-round -> exact -> stock pre-round, 2 errors + inverse half cell
     rad=au(au(e,e),inverse_cell(c,Y.dtype.element_ty))
@@ -38,13 +38,13 @@ def seed_interval(Y,Seed,HN,WN,SV,SL,SU,T,SM,Bad,N:tl.constexpr,S:tl.constexpr,C
     if ok:
         tl.store(T+t,kth);tl.store(SM+t*N+r,True,valid)
     else:
-        tl.store(T+t,float('inf'));tl.atomic_or(Bad,1,sem='relaxed')
+        tl.store(T+t,float('inf'));tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
 
 @tr.jit
-def refine_three(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,P2,S2,R2,WN,ZL,ZH,L,U,T,NextIds,NextCount,MidL,MidU,MidIds,MidCount,MidL2,MidU2,MidIds2,MidCount2,Bad,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,CTA:tl.constexpr,SNAP:tl.constexpr,PLANES:tl.constexpr):
+def refine_three(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,P2,S2,R2,WN,ZL,ZH,L,U,T,NextIds,NextCount,MidL,MidU,MidIds,MidCount,MidL2,MidU2,MidIds2,MidCount2,Bad,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,CTA:tl.constexpr,SNAP:tl.constexpr,PLANES:tl.constexpr,ROW_BAD:tl.constexpr=False):
     t=tl.program_id(1);p0=tl.program_id(0);j=tl.arange(0,B);g=tl.arange(0,G)
     raw=tl.load(Count+t)
-    if (raw<0)|(raw>N):tl.atomic_or(Bad,1,sem='relaxed')
+    if (raw<0)|(raw>N):tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
     count=tl.maximum(0,tl.minimum(raw,N))
     h=tl.load(H+t*D+j,j<D,0).to(tl.float32)
     a=tl.load(A+t*NG+g,g<NG,0);hn=tl.load(HN+t);threshold=tl.load(T+t)
@@ -55,7 +55,7 @@ def refine_three(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,P2,S2,R2,WN,ZL,ZH,L,U,T,Next
             idx=t*N+r;stock=mu(mu(hn,tl.load(WN+r)),ACC)
             zl=tl.load(ZL+idx);zh=tl.load(ZH+idx);l=tl.load(L+idx);u=tl.load(U+idx)
             zl,zh,l,u,ok=residual_step(h,a,stock,j,g,r,P0,S0,R0,zl,zh,l,u,D,QG,NG,H.dtype.element_ty)
-            if ~ok:tl.atomic_or(Bad,1,sem='relaxed')
+            if ~ok:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
             survive=(u>=threshold)|~ok
             if SNAP:
                 tl.store(MidL+idx,l);tl.store(MidU+idx,u)
@@ -64,11 +64,11 @@ def refine_three(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,P2,S2,R2,WN,ZL,ZH,L,U,T,Next
                 if survive:
                     dest=tl.atomic_add(MidCount+t,1,sem='relaxed')
                     if (dest>=0)&(dest<N):tl.store(MidIds+t*N+dest,r.to(tl.int32))
-                    else:tl.atomic_or(Bad,1,sem='relaxed')
+                    else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
             if survive:
                 zl,zh,l,u,ok2=residual_step(h,a,stock,j,g,r,P1,S1,R1,zl,zh,l,u,D,QG,NG,H.dtype.element_ty)
                 ok=ok&ok2
-                if ~ok:tl.atomic_or(Bad,1,sem='relaxed')
+                if ~ok:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
                 survive2=(u>=threshold)|~ok
                 if PLANES==3:
                     if SNAP:
@@ -76,17 +76,17 @@ def refine_three(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,P2,S2,R2,WN,ZL,ZH,L,U,T,Next
                         if survive2:
                             d2=tl.atomic_add(MidCount2+t,1,sem='relaxed')
                             if (d2>=0)&(d2<N):tl.store(MidIds2+t*N+d2,r.to(tl.int32))
-                            else:tl.atomic_or(Bad,1,sem='relaxed')
+                            else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
                     if survive2:
                         zl,zh,l,u,ok3=residual_step(h,a,stock,j,g,r,P2,S2,R2,zl,zh,l,u,D,QG,NG,H.dtype.element_ty)
                         ok=ok&ok3
-                        if ~ok:tl.atomic_or(Bad,1,sem='relaxed')
+                        if ~ok:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
                 if (u>=threshold)|~ok:
                     dest=tl.atomic_add(NextCount+t,1,sem='relaxed')
                     if (dest>=0)&(dest<N):tl.store(NextIds+t*N+dest,r.to(tl.int32))
-                    else:tl.atomic_or(Bad,1,sem='relaxed')
+                    else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
             tl.store(ZL+idx,zl);tl.store(ZH+idx,zh);tl.store(L+idx,l);tl.store(U+idx,u)
-        else:tl.atomic_or(Bad,1,sem='relaxed')
+        else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
 
 
 @tr.jit

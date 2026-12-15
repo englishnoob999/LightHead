@@ -10,15 +10,17 @@ import tempfile
 from pathlib import Path
 from lighthead.sampling.policy import f32
 from lighthead.integration.bootstrap import rn_assumptions_accepted
-from lighthead.integration.shape_policy import MAX_M,MAX_SPEC_M,MAX_SPEC_SEED_UNION,shapes,geometry_ok
+from lighthead.integration.shape_policy import MAX_M,MAX_SPEC_M,MAX_TP_SPEC_M,MAX_SPEC_SEED_UNION,shapes,geometry_ok
 
 _registered=False
 
 
 def options(tp, max_m=None, *, decode_widths=None):
     speculative=decode_widths is not None
-    limit=MAX_SPEC_M if speculative else MAX_M
     configured_max=os.getenv('LIGHTHEAD_MAX_M')
+    requested_max=configured_max if max_m is None else max_m
+    split_seeds=speculative and tp>1 and requested_max is not None and int(requested_max)>MAX_SPEC_M
+    limit=(MAX_TP_SPEC_M if split_seeds else MAX_SPEC_M) if speculative else MAX_M
     if max_m is None:
         max_m_default=limit if speculative else 16
         m=int(configured_max) if configured_max is not None else max_m_default
@@ -36,9 +38,9 @@ def options(tp, max_m=None, *, decode_widths=None):
         m=min(m,max(width*count for width,count in decode_widths.items()))
         if configured_max is None and max_m is None:
             m=min(m,MAX_SPEC_SEED_UNION//s)
-    if not geometry_ok(m,s,speculative=speculative):raise ValueError('LightHead seed geometry exceeds the startup capacity limit')
+    if not geometry_ok(m,s,speculative=speculative,split_seeds=split_seeds):raise ValueError('LightHead seed geometry exceeds the startup capacity limit')
     requested=os.getenv('LIGHTHEAD_BATCH_SIZES')
-    selected=shapes(m,[int(v) for v in requested.split(',')] if requested else None,decode_widths=decode_widths)
+    selected=shapes(m,[int(v) for v in requested.split(',')] if requested else None,decode_widths=decode_widths,split_seeds=split_seeds)
     cache=Path(os.getenv('LIGHTHEAD_CACHE_DIR',str(Path(os.getenv('XDG_CACHE_HOME',str(Path.home()/'.cache')))/'lighthead'))).expanduser().resolve()
     cache.mkdir(parents=True,exist_ok=True)
     diag=os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR');root=Path(diag or tempfile.mkdtemp(prefix='runtime-',dir=cache)).resolve();root.mkdir(parents=True,exist_ok=True)
@@ -47,6 +49,7 @@ def options(tp, max_m=None, *, decode_widths=None):
     cfg=dict(public_startup=True,mode=mode,root=str(root),cache_dir=str(cache/'native_startup'),asset_cache=str(cache/'assets'),batch_sizes=selected,variant='progressive_int5',bound_group=256,ctas=512,warps=4,pipeline='optimized',seed_backend='hierarchical',policy='qualified',seed_count=s,sampler=dict(k=k,p=p,temperature=t),probes=8,assume_native_rn=True,assume_humming_rn=True,capacity_policy='all',dynamic_capacity=True,lt_native=True,lt_workspace_mib=4,lt_full_algos=32,humming_tune=False,humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuning_plan=None,tuning_plan_sha='humming_default_heuristics',dispatch_plan=None,dispatch_plan_sha=None,linear_backend='runtime',strategy='full_gather_graph',adaptive_capacity=True,capacity=1024,wire_capacity=32,profile=False,workspace_mib=4,full_algos=32)
 
     cfg['serving_dynamic']=not bool(diag)
+    if split_seeds:cfg['split_speculative_seeds']=True
     workspace=os.getenv('LIGHTHEAD_SHARE_WORKSPACE')
     if workspace not in (None,'0','1'):raise ValueError('LIGHTHEAD_SHARE_WORKSPACE must be 0 or 1')
     from lighthead.native.lt_backend.workspace import resolve_workspace
@@ -131,38 +134,39 @@ def recoverable_native(e):
     return isinstance(e,RuntimeError) and str(e).startswith(('cached Lt','cached full Lt','stock projection mismatch','stock eager/graph mismatch','no full strict Lt descriptor','conditional Lt false branch executed'))
 
 
-def _native_caps(q,m,caps,seed_count,final):
+def _native_caps(q,m,caps,seed_count,final,seed_required=None):
     from lighthead.native.lt_backend.native_record import validate_native_record
     from lighthead.native.lt_backend.gate import validated_caps
     validate_native_record(q,m)
     if not isinstance(q.get('stock_kernels'),list) or not q['stock_kernels']:
         raise RuntimeError('empty Native stock kernel signature')
-    z=validated_caps(q,m,caps,seed_count,'all')
-    return z if final in z and any(c>=m*seed_count for c in z) else []
+    z=validated_caps(q,m,caps,seed_count,'all',seed_required=seed_required)
+    return z if final in z else []
 
 
-def _native_entry(root,key,m,caps,seed_count,final):
+def _native_entry(root,key,m,caps,seed_count,final,seed_required=None):
     path=Path(root)/(native_key(key,m,caps)+'.json')
     try:
         entry=json.loads(path.read_text());q=entry['qualification']
         if entry['key']!=native_key(key,m,caps) or entry.get('schema')!='startup-native-v2':raise ValueError('identity')
-        native=_native_caps(q,m,caps,seed_count,final)
+        native=_native_caps(q,m,caps,seed_count,final,seed_required)
         if not native:raise ValueError('ineligible cached shape')
         return path,q,native
     except (OSError,ValueError,KeyError,TypeError,RuntimeError):
         return path,None,[]
 
 
-def prime_native(root,key,lib,w,shapes,seed_count,probes,budget,algos):
+def prime_native(root,key,lib,w,shapes,seed_count,probes,budget,algos,*,seed_requirements=None):
     """Batch all cache misses before creating any persistent Head graphs."""
     from .native_qualify_worker import qualify_isolated
+    requirements={} if seed_requirements is None else seed_requirements
     missing={m:caps for m,(caps,final) in shapes.items()
-             if _native_entry(root,key,m,caps,seed_count,final)[1] is None}
+             if _native_entry(root,key,m,caps,seed_count,final,requirements.get(m))[1] is None}
     if not missing:return {}
     return qualify_isolated(root,lib,w,missing,seed_count,probes,budget,algos)
 
 
-def native_startup(root,key,lib,w,m,caps,seed_count,probes,stock,budget,algos,final,prepared=None,*,scratch=None):
+def native_startup(root,key,lib,w,m,caps,seed_count,probes,stock,budget,algos,final,prepared=None,*,scratch=None,seed_required=None):
     """Cold and warm paths both restore; profiling is always out of process.
 
     Cache records are committed only after the actual serving projection and
@@ -171,7 +175,7 @@ def native_startup(root,key,lib,w,m,caps,seed_count,probes,stock,budget,algos,fi
     from lighthead.native.lt_backend.native import restore
     from .native_qualify_worker import qualify_isolated
     from lighthead.integration.graph_runtime.dispatch_cache import atomic_json
-    path,q,native=_native_entry(root,key,m,caps,seed_count,final)
+    path,q,native=_native_entry(root,key,m,caps,seed_count,final,seed_required)
     if q is not None:
         try:
             b,checks=restore(lib,w,m,native,q,seed_count,probes,stock,budget,algos,verify_stock=True,**({'scratch':scratch} if scratch is not None else {}))
@@ -184,7 +188,7 @@ def native_startup(root,key,lib,w,m,caps,seed_count,probes,stock,budget,algos,fi
     else:
         q=qualify_isolated(root,lib,w,{m:caps},seed_count,probes,budget,algos)[m]
     if q is None:return None,None,[],False,[]
-    native=_native_caps(q,m,caps,seed_count,final)
+    native=_native_caps(q,m,caps,seed_count,final,seed_required)
     if not native:return None,q,[],False,[]
     try:
         b,checks=restore(lib,w,m,native,q,seed_count,probes,stock,budget,algos,verify_stock=True,**({'scratch':scratch} if scratch is not None else {}))
