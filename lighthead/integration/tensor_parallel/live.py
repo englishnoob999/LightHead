@@ -54,7 +54,7 @@ def install(runtime_config=None):
     from lighthead.native.lt_backend.gate import geometry as capacity_grid,validated_caps
     from lighthead.integration.vllm.shard import build_shard_head
     from lighthead.integration.vllm.live import fingerprint
-    from lighthead.integration.vllm.contract import model_class_ok,tied_storage_ok,validate_config,head_model,model_state_ok
+    from lighthead.integration.vllm.contract import model_class_ok,validate_config,head_model,model_state_ok,model_class_issue,projection_issues,class_name
     from lighthead.integration.vllm.speculative import verification_allowed
     from lighthead.integration.vllm.greedy_target import sample_target
     from .path import LocalPath
@@ -124,8 +124,8 @@ def install(runtime_config=None):
             if (has_spec or tp>2) and not spec_target:
                 raise RuntimeError('sharded speculative target requires standard rejection, fixed draft allocation and unsharded sampling')
             model=self.model;hf=self.model_config.hf_config
-            if not model_class_ok(model,hf,require_vocab_alignment=not spec_target):
-                raise RuntimeError('unsupported sharded model family')
+            issue=model_class_issue(model,hf,require_vocab_alignment=not spec_target)
+            if issue is not None:raise RuntimeError('unsupported sharded model family: '+issue)
             model=head_model(model,hf);lm=model.lm_head;lp=model.logits_processor;w=lm.weight
             if spec_target:
                 n,d=validate_config(hf.to_dict(),require_vocab_alignment=False)
@@ -134,7 +134,14 @@ def install(runtime_config=None):
             else:
                 n,d,stride=geometry(hf.to_dict())
                 start,end=rank*stride,(rank+1)*stride
-            if (not tied_storage_ok(model,hf,lm) or not (type(self.model_state) is DefaultModelState if spec_target else model_state_ok(self.model_state,hf)) or type(self.sampler) is not mod.Sampler or getattr(self,'lora_config',None) is not None or self.model_config.dtype!=torch.float16 or w.dtype!=torch.float16 or not w.is_contiguous() or tuple(w.shape)!=(stride,d) or lm.tp_size!=tp or not isinstance(lm.quant_method,(UnquantizedEmbeddingMethod,UnquantizedLinearMethod)) or getattr(lm,'bias',None) is not None or getattr(lp,'head_dtype',None) not in (None,torch.float16) or getattr(lp,'soft_cap',None) is not None or getattr(lp,'logits_as_input',False) or float(getattr(lp,'scale',1.))!=1. or lp.org_vocab_size!=n):raise RuntimeError('LightHead unsupported sharded model/state/head layout')
+            issues=projection_issues(model,hf,lm,lp,shape=(stride,d),vocab=n,tp=tp,
+                model_dtype=self.model_config.dtype,allowed_dtypes=(torch.float16,),
+                quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod))
+            if not (type(self.model_state) is DefaultModelState if spec_target else model_state_ok(self.model_state,hf)):
+                issues.append(f'unsupported model_state={class_name(self.model_state)}')
+            if type(self.sampler) is not mod.Sampler:issues.append(f'unsupported sampler={class_name(self.sampler)}')
+            if getattr(self,'lora_config',None) is not None:issues.append('LoRA active')
+            if issues:raise RuntimeError('unsupported sharded model/state/head layout: '+'; '.join(issues))
             si=lm.shard_indices
             if si.org_vocab_start_index!=start or si.org_vocab_end_index!=end or si.num_org_vocab_padding!=stride-(end-start):
                 raise RuntimeError('unexpected TP shard order/padding')
@@ -154,7 +161,8 @@ def install(runtime_config=None):
             # if a local model or layout is unsupported. Never unilateral bypass.
             device=self.device
             if agree(local is not None,device)!=tp:
-                state['disabled']=True;print(f'[LightHead] TP{tp} Stock only:',problem or 'peer model unsupported',flush=True);return result
+                state['disabled']=True;state['meta']['startup_rejection']=problem or 'peer model unsupported'
+                print(f'[LightHead] TP{tp} Stock only:',state['meta']['startup_rejection'],flush=True);save();return result
         else:local=model_contract()
         model,hf,lm,lp,w,n,d,stride,start,end=local
         s=end-start

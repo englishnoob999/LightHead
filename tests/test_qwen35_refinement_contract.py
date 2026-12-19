@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 from lighthead.integration.vllm.contract import (
-    validate_config, checkpoint_head_name, checkpoint_tensor, model_class_ok, head_model, tied_storage_ok)
+    validate_config, checkpoint_head_name, checkpoint_tensor, model_class_ok, head_model, tied_storage_ok, projection_issues)
 
 
 def config():
@@ -55,6 +55,23 @@ class Qwen35Contract(unittest.TestCase):
             self.assertTrue(tied_storage_ok(outer.language_model,hf,None))
             outer.language_model=object()
             self.assertFalse(model_class_ok(outer,hf))
+
+    def test_projection_rejection_detail(self):
+        class Unquantized:pass
+        c=config()
+        hf=SimpleNamespace(model_type='qwen3_5',to_dict=lambda:c)
+        w=SimpleNamespace(dtype='half',shape=(248320,4096),is_contiguous=lambda:True)
+        lm=SimpleNamespace(weight=w,tp_size=1,quant_method=Unquantized(),bias=None)
+        lp=SimpleNamespace(head_dtype='half',org_vocab_size=248320,scale=1.,soft_cap=None,logits_as_input=False)
+        kwargs=dict(shape=(248320,4096),vocab=248320,tp=1,model_dtype='half',
+                    allowed_dtypes=('half',),quant_methods=(Unquantized,))
+        self.assertEqual(projection_issues(None,hf,lm,lp,**kwargs),[])
+        lm.tp_size=2;lp.head_dtype='float32';w.shape=(248320,2048)
+        issues=projection_issues(None,hf,lm,lp,**kwargs)
+        self.assertEqual(len(issues),3)
+        self.assertTrue(any('weight shape' in x for x in issues))
+        self.assertTrue(any('head_dtype' in x for x in issues))
+        self.assertTrue(any('tp_size' in x for x in issues))
 
 
 if __name__=='__main__':unittest.main()

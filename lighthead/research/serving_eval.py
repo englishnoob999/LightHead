@@ -104,7 +104,8 @@ def worker(config):
         return [json.loads((root/f'rank{r}.json').read_text()) for r in range(tp)]
     def meta(d):return d['loaded']['lighthead_runtime'] if tp==1 else d[0]['meta']
     d=flush();z=meta(d)
-    if not z.get('ready') or z.get('mode')!=mode:raise RuntimeError('requested plugin path is not ready; inspect worker.log')
+    if not z.get('ready') or z.get('mode')!=mode:
+        raise RuntimeError('requested plugin path is not ready: '+str(z.get('startup_rejection','inspect worker.log')))
     if cfg.get('verification') or cfg.get('timed_benchmark'):
         expected_reference='pytorch_native'
         if any(q.get('reference')!=expected_reference or q.get('mode')!=mode or not q.get('ready') for q in ([z] if tp==1 else [r['meta'] for r in d])):

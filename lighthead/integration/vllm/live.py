@@ -58,7 +58,7 @@ def install(runtime_config=None):
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-    from .contract import model_class_ok,tied_storage_ok,head_model,validate_config,model_state_ok
+    from .contract import model_class_ok,head_model,validate_config,model_state_ok,model_class_issue,projection_issues,class_name
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.distributed import get_tensor_model_parallel_world_size,get_pp_group
@@ -140,7 +140,7 @@ def install(runtime_config=None):
         elif not public:
             raise RuntimeError('LightHead runtime unsupported model/state/layout; use stock')
         else:
-            print('[LightHead] Stock only: unsupported model state or sampler', flush=True)
+            reject_startup(f'unsupported model state or sampler: state={class_name(self.model_state)}, sampler={class_name(self.sampler)}, batch_sharder={class_name(getattr(self,"batch_sharder",None))}')
         return out
 
     def prepare_speculative(runner, spec):
@@ -255,6 +255,11 @@ def install(runtime_config=None):
             drafter.propose = live_propose
             drafter.sample_draft = sample_greedy_draft
 
+    def reject_startup(reason):
+        plugin.LOADED['lighthead_runtime']['startup_rejection']=reason
+        print(f'[LightHead] Stock only: {reason}',flush=True)
+        flush()
+
     def prepare(runner, cfg, model, mc, stock_projection, fp64, *, role=None, draft_targets=None, stock_draft_tokens=None):
         greedy_logits = role is not None
         row_fallback = role == 'target' and row_fallback_enabled()
@@ -263,34 +268,30 @@ def install(runtime_config=None):
             cfg['sampler'] = opt
         hf = mc.hf_config
         mapped_draft = draft_targets is not None
+        issues=[]
         if mapped_draft:
             vocab, hidden = model.config.draft_vocab_size, model.config.hidden_size
-            eligible_model = vocab >= 4096 and vocab % 128 == 0 and hidden >= 256 and hidden % 256 == 0
+            if not (vocab >= 4096 and vocab % 128 == 0 and hidden >= 256 and hidden % 256 == 0):
+                issues.append(f'unsupported draft geometry vocab={vocab} hidden={hidden}')
         else:
-            eligible_model = model_class_ok(model, hf)
-            if eligible_model:
-                vocab,hidden=validate_config(hf.to_dict())
-                model=head_model(model,hf)
+            problem=model_class_issue(model,hf)
+            if problem is not None:
+                issues.append(problem);vocab=hidden=None
             else:
-                vocab=hidden=None
-        lm = getattr(model, 'lm_head', None)
-        lp = getattr(model, 'logits_processor', None)
-        w = getattr(lm, 'weight', None)
-        if (w is None or lp is None or not eligible_model
-                or get_tensor_model_parallel_world_size() != 1 or get_pp_group().world_size != 1
-                or getattr(runner, 'lora_config', None) is not None
-                or w.dtype not in (torch.float16, torch.bfloat16) or not w.is_contiguous()
-                or mc.dtype != w.dtype or (not mapped_draft and not tied_storage_ok(model, hf, lm))
-                or w.shape != (vocab, hidden) or getattr(lm, 'tp_size', None) != 1
-                or not isinstance(lm.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod))
-                or getattr(lm, 'bias', None) is not None
-                or getattr(lp, 'head_dtype', None) not in (None, w.dtype)
-                or getattr(lp, 'soft_cap', None) is not None or getattr(lp, 'logits_as_input', False)
-                or float(getattr(lp, 'scale', 1.0)) != 1.0 or lp.org_vocab_size != w.shape[0]):
+                vocab,hidden=validate_config(hf.to_dict());model=head_model(model,hf)
+        if get_tensor_model_parallel_world_size()!=1 or get_pp_group().world_size!=1:
+            issues.append('expected TP1/PP1')
+        if getattr(runner,'lora_config',None) is not None:issues.append('LoRA active')
+        lm=getattr(model,'lm_head',None);lp=getattr(model,'logits_processor',None);w=getattr(lm,'weight',None)
+        if vocab is not None:
+            issues.extend(projection_issues(model,hf,lm,lp,shape=(vocab,hidden),vocab=vocab,tp=1,
+                model_dtype=mc.dtype,allowed_dtypes=(torch.float16,torch.bfloat16),
+                quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),require_tied=not mapped_draft))
+        if issues:
+            reason=f'unsupported {role or "target"} model/head layout: '+'; '.join(issues)
             if public:
-                print(f'[LightHead] Stock only: unsupported {role or "target"} model/head layout', flush=True)
-                return None
-            raise RuntimeError('LightHead runtime unsupported model/state/layout; use stock')
+                reject_startup(reason);return None
+            raise RuntimeError(reason)
         if w.dtype==torch.bfloat16:
             from lighthead.bounds.bf16 import weight_domain_ok
             if not public or os.getenv('LIGHTHEAD_EXPERIMENTAL_BF16')!='1' or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w):
@@ -441,7 +442,7 @@ def install(runtime_config=None):
             paths[m]=p
         if not paths:
             if public:
-                print('[LightHead] Stock only: no Native-qualified shape',flush=True);return None
+                reject_startup(f'no Native-qualified shape; requested={cfg["batch_sizes"]}, missing={missing}');return None
             raise RuntimeError('LightHead runtime no qualified shape/cache hit; run audit first or refresh qualification')
         torch.cuda.synchronize(w.device);extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
         if isinstance(getattr(runner,'model_memory_usage',None),(int,float)):runner.model_memory_usage+=extra

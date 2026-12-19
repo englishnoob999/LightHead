@@ -24,16 +24,59 @@ def validate_config(c, *, require_vocab_alignment=True):
     return n,d
 
 
-def model_class_ok(model,hf, *, require_vocab_alignment=True):
+def class_name(obj):
+    return f'{type(obj).__module__}.{type(obj).__qualname__}'
+
+
+def model_class_issue(model,hf, *, require_vocab_alignment=True):
+    """Return a specific rejection reason, without loosening the class contract."""
     import importlib
     try:
-        validate_config(hf.to_dict(),require_vocab_alignment=require_vocab_alignment);module,name=CLASSES[hf.model_type]
+        validate_config(hf.to_dict(),require_vocab_alignment=require_vocab_alignment)
+        module,name=CLASSES[hf.model_type]
         mod=importlib.import_module('vllm.model_executor.models.'+module)
-        if type(model) is not getattr(mod,name):return False
-        if hf.model_type=='qwen3_5':
-            return type(model.language_model) is mod.Qwen3_5ForCausalLM
-    except (AttributeError,ImportError,ValueError,KeyError,TypeError):return False
-    return True
+        if type(model) is not getattr(mod,name):
+            return f'model class={class_name(model)} expected={mod.__name__}.{name}'
+        if hf.model_type=='qwen3_5' and type(model.language_model) is not mod.Qwen3_5ForCausalLM:
+            return f'language_model class={class_name(model.language_model)} expected={mod.__name__}.Qwen3_5ForCausalLM'
+    except (AttributeError,ImportError,ValueError,KeyError,TypeError) as e:
+        return f'model class/config check: {type(e).__name__}: {e}; actual={class_name(model)}'
+    return None
+
+
+def model_class_ok(model,hf, *, require_vocab_alignment=True):
+    return model_class_issue(model,hf,require_vocab_alignment=require_vocab_alignment) is None
+
+
+def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes,quant_methods,require_tied=True):
+    """Evaluate precisely the existing neutral FP16/BF16 head contract.
+
+    These checks run only at startup. Return actual and expected values for
+    every failing requirement so a stock-only diagnostic explains the cause.
+    """
+    issues=[]
+    w=getattr(lm,'weight',None)
+    if w is None:issues.append(f'missing LM head weight (lm_head={class_name(lm)})')
+    else:
+        if w.dtype not in allowed_dtypes:issues.append(f'weight dtype={w.dtype} allowed={allowed_dtypes}')
+        if model_dtype!=w.dtype:issues.append(f'model dtype={model_dtype} != weight dtype={w.dtype}')
+        if not w.is_contiguous():issues.append(f'noncontiguous weight stride={tuple(w.stride())}')
+        if tuple(w.shape)!=tuple(shape):issues.append(f'weight shape={tuple(w.shape)} expected={tuple(shape)}')
+        if require_tied and not tied_storage_ok(model,hf,lm):
+            issues.append('tied embedding and LM head do not share identical storage')
+    if getattr(lm,'tp_size',None)!=tp:issues.append(f'lm_head.tp_size={getattr(lm,"tp_size",None)} expected={tp}')
+    method=getattr(lm,'quant_method',None)
+    if not isinstance(method,quant_methods):issues.append(f'LM head quant_method={class_name(method)} not reviewed unquantized method')
+    if getattr(lm,'bias',None) is not None:issues.append('LM head bias present')
+    if lp is None:issues.append('missing logits_processor')
+    else:
+        hd=getattr(lp,'head_dtype',None)
+        if hd is not None and (w is None or hd!=w.dtype):issues.append(f'logits_processor.head_dtype={hd} != weight dtype={getattr(w,"dtype",None)}')
+        if getattr(lp,'soft_cap',None) is not None:issues.append(f'logits_processor.soft_cap={lp.soft_cap}')
+        if getattr(lp,'logits_as_input',False):issues.append('logits_processor.logits_as_input=True')
+        if float(getattr(lp,'scale',1.))!=1.:issues.append(f'logits_processor.scale={lp.scale}')
+        if getattr(lp,'org_vocab_size',None)!=vocab:issues.append(f'logits_processor.org_vocab_size={getattr(lp,"org_vocab_size",None)} expected={vocab}')
+    return issues
 
 
 def model_state_ok(state,hf):
