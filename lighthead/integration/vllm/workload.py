@@ -45,7 +45,8 @@ def tokenize(tok,p):
 
 def bank_tokens(a,c,count):
     if a.random_input:
-        rng=random.Random(a.seed);return [[rng.randrange(100,min(c['vocab_size'],10000)) for _ in range(a.input_len)] for _ in range(count)]
+        from lighthead.integration.vllm.contract import text_config
+        rng=random.Random(a.seed);return [[rng.randrange(100,min(text_config(c)['vocab_size'],10000)) for _ in range(a.input_len)] for _ in range(count)]
     from transformers import AutoTokenizer
     tok=AutoTokenizer.from_pretrained(str(a.model),local_files_only=True)
     ps=prompts(a.prompts,LIVE_PROMPTS);bank=[]

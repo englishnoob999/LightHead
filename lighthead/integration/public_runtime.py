@@ -50,8 +50,8 @@ def options(tp, max_m=None, *, decode_widths=None):
 
     split_bits=os.getenv('LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
     if split_bits is not None:
-        if tp!=1 or split_bits not in ('3','4','5','6','7'):
-            raise ValueError('experimental split INT8 requires TP1 and high bits 3..7')
+        if tp not in (1,2) or split_bits not in ('3','4','5','6','7','8'):
+            raise ValueError('experimental INT8 requires TP1/TP2 and high bits 3..8 (8 = direct)')
         from lighthead.core.metadata.split_variant import variant_name
         cfg['variant']=variant_name(int(split_bits),os.getenv('LIGHTHEAD_SPLIT_INT8_MODE','split'),int(os.getenv('LIGHTHEAD_SPLIT_INT8_TILE','32')))
     elif os.getenv('LIGHTHEAD_SPLIT_INT8_MODE') is not None or os.getenv('LIGHTHEAD_SPLIT_INT8_TILE') is not None:
@@ -211,8 +211,13 @@ def native_startup(root,key,lib,w,m,caps,seed_count,probes,stock,budget,algos,fi
         b.close();raise
 
 
-def final_norm(model):
-    return model.model.norm.weight
+def final_norm(model,hf=None):
+    w=model.model.norm.weight
+    # Qwen3.5 RMSNorm uses a zero-centered learned scale. This is a
+    # ranking/diagonal heuristic only; bounds still use actual weights/input.
+    if hf is not None and hf.model_type in ('qwen3_5','qwen3_5_text'):
+        return 1.+w.float()
+    return w
 
 
 def eligible_runner(runner, verification=True, *, model_config=None, validate_model=True, require_vocab_alignment=True):

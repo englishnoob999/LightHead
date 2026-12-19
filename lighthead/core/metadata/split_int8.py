@@ -32,7 +32,7 @@ def unpack_low(packed,bits):
 
 def quantize_split(w,group,high_bits):
     """Return signed high digit, unsigned low digit, stored FP16 high scale."""
-    if not 3<=high_bits<=7 or w.ndim!=2 or w.shape[1]%group:
+    if not 3<=high_bits<=8 or w.ndim!=2 or w.shape[1]%group:
         raise ValueError('invalid split geometry')
     low_bits=8-high_bits
     factor=1<<low_bits
@@ -56,8 +56,8 @@ def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend):
         raise ValueError('split INT8 requires finite FP16 weights')
     n,d=w.shape
     qg=128
-    if d%qg or n%128 or not 3<=high_bits<=7:
-        raise ValueError('split INT8 requires aligned geometry and high bits 3..7')
+    if d%qg or n%128 or not 3<=high_bits<=8:
+        raise ValueError('split INT8 requires aligned geometry and high bits 3..8')
     dev=w.device;lb=8-high_bits;factor=1<<lb
     head.w=w.contiguous();head.n=n;head.d=d;head.g=qg
     head.perm=torch.arange(d,device=dev,dtype=torch.long)
@@ -93,16 +93,18 @@ def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend):
             raise ValueError('split high dequant mismatch')
         layer.weight[st:st+len(ww)].copy_(raw)
         layer.weight_scale[st:st+len(ww)].copy_(sc)
-        pl=pack_low(lo,lb)
-        if not torch.equal(unpack_low(pl,lb),lo):
-            raise ValueError('split low pack/unpack mismatch')
-        packed_parts.append(pl);scale_parts.append(sc)
+        if lb:
+            pl=pack_low(lo,lb)
+            if not torch.equal(unpack_low(pl,lb),lo):
+                raise ValueError('split low pack/unpack mismatch')
+            packed_parts.append(pl)
+        scale_parts.append(sc)
         weight_norm_parts.append(norm(ww.float()))
         norm_parts.append(norm(upper_f32(torch.maximum(q.abs(),qh.abs()))))
         r0=torch.maximum((ww.double()-q).abs(),(ww.double()-qh).abs())
         residual_sum+=r0.square().sum(0)
     head.wn=torch.cat(weight_norm_parts);head.qn=torch.cat(norm_parts);head.qns=[head.qn]
-    packed=torch.cat(packed_parts);scales=torch.cat(scale_parts)
+    packed=torch.cat(packed_parts) if lb else None;scales=torch.cat(scale_parts)
     # Same weighted channel partition / power-of-two diagonal as progressive metadata.
     ngamma=asset['stats']['original']['norm'].to(dev).double()
     order=ngamma.abs().argsort(descending=True,stable=True)
@@ -121,20 +123,25 @@ def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend):
         sc=scales[st:st+len(ww)]
         q=decoded(layer.weight[st:st+len(ww)].contiguous(),sc)
         qh=q.half().double()
-        low=unpack_low(packed[st:st+len(ww)],lb)
-        correction=(low.double()-factor//2)*sc.double().repeat_interleave(qg,dim=1)/factor
         r=ww-q;rh=ww-qh
         r0_parts.append(group_norm(torch.maximum(r.abs(),rh.abs())))
-        r1_parts.append(group_norm(torch.maximum((r-correction).abs(),(rh-correction).abs())))
-        corr_norm.append(norm(upper_f32(correction.abs())))
-    head.r0=torch.cat(r0_parts);r1=torch.cat(r1_parts);cn=torch.cat(corr_norm)
-    head.planes=[(packed,scales,r1,cn,lb,1.)]
-    if not all(bool(torch.isfinite(z).all()) for z in (head.wn,head.qn,head.r0,r1,head.db32,head.inv_diag,scales)):
+        if lb:
+            low=unpack_low(packed[st:st+len(ww)],lb)
+            correction=(low.double()-factor//2)*sc.double().repeat_interleave(qg,dim=1)/factor
+            r1_parts.append(group_norm(torch.maximum((r-correction).abs(),(rh-correction).abs())))
+            corr_norm.append(norm(upper_f32(correction.abs())))
+    head.r0=torch.cat(r0_parts)
+    head.planes=[];extra_meta=[]
+    if lb:
+        r1=torch.cat(r1_parts);cn=torch.cat(corr_norm)
+        head.planes=[(packed,scales,r1,cn,lb,1.)];extra_meta=[r1,cn]
+    if not all(bool(torch.isfinite(z).all()) for z in (head.wn,head.qn,head.r0,head.db32,head.inv_diag,scales,*extra_meta)):
         raise ValueError('invalid split INT8 metadata')
     layer.transform()
     size=lambda z:z.numel()*z.element_size()
     head.weight_bytes=size(layer.weight)+size(layer.weight_scale)
     head.meta_bytes=sum(map(size,(head.wn,head.qn,head.r0,head.db32,head.inv_diag,head.group_ids)))
-    head.plane_bytes=[sum(map(size,(packed,scales,r1,cn)))]
+    head.plane_bytes=[sum(map(size,(packed,scales,r1,cn)))] if lb else []
     head.additional_mib=(head.weight_bytes+head.meta_bytes+sum(head.plane_bytes))/2**20
-    print(f'[LightHead] Experimental split INT8 {high_bits}+{lb}, one refinement, auxiliary {head.additional_mib:.1f} MiB',flush=True)
+    label=f'split INT8 {high_bits}+{lb}, one refinement' if lb else 'direct INT8, no refinement'
+    print(f'[LightHead] Experimental {label}, auxiliary {head.additional_mib:.1f} MiB',flush=True)

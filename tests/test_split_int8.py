@@ -31,10 +31,19 @@ def test_digits(high_bits):
     assert not bool(zh.any()) and bool((zl==factor//2).all())
     assert bool((zs>0).all())
 
+def test_direct_int8_quantization():
+    w=torch.linspace(-1,1,256).reshape(1,-1).half()
+    hi,lo,sc=quantize_split(w,128,8)
+    step=sc.double().repeat_interleave(128,dim=1)
+    assert not bool(lo.any())
+    assert -128<=int(hi.min())<=int(hi.max())<=127
+    assert bool(((hi.double()*step-w.double()).abs()<=step).all())
+    zh,zl,zs=quantize_split(torch.zeros_like(w),128,8)
+    assert not bool(zh.any()) and not bool(zl.any()) and bool((zs>0).all())
+
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA/Humming test')
-@pytest.mark.parametrize('high_bits',[4,5,6])
+@pytest.mark.parametrize('high_bits,mode',[(b,mode) for b in (4,5,6,7) for mode in ('split','fused','persistent')]+[(8,'split')])
 @pytest.mark.parametrize('m',[1,2])
-@pytest.mark.parametrize('mode',['split','fused','persistent'])
 @torch.inference_mode()
 def test_cuda_graph_containment(high_bits,m,mode):
     import torch.nn.functional as F
@@ -53,7 +62,10 @@ def test_cuda_graph_containment(high_bits,m,mode):
     def check(st,k=20):
         ref=F.linear(x,w)
         assert bool(st['ok'].item())
-        assert len(st['stages'])==2
+        assert len(st['stages'])==(1 if high_bits==8 else 2)
+        if high_bits==8:
+            assert head.planes==[] and not head.plane_bytes
+            assert torch.equal(st['initial'],st['terminal'])
         assert audit_list(st)==0
         assert bool((st['terminal']<=st['initial']).all())
         for name,v in audit_stages(st,ref,k).items():
@@ -92,7 +104,7 @@ def test_cuda_graph_containment(high_bits,m,mode):
     ref=F.linear(x,w)
     assert not bool(((ref>=ref.topk(20,dim=1).values[:,-1:])&~st['mask']).any())
 
-    if mode!='split':
+    if mode!='split' or high_bits==8:
         # Large runtime K must use full initial lower-bound cutoff. Capture
         # both flat paths if conditional CUDA graphs are available.
         from lighthead.integration.graph_runtime.conditional import capture_if

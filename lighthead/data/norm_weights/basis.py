@@ -26,11 +26,9 @@ def load_tensor(model,name,device='cpu'):
     # Callers use the canonical final Norm name. Return the *effective* scale,
     # never the zero-centered checkpoint parameter, for Qwen3.5.
     norm35=is_qwen35 and name=='model.norm.weight'
-    if is_qwen35 and cfg.get('model_type')=='qwen3_5' and name in ('model.norm.weight','model.embed_tokens.weight'):
-        name='model.language_model.'+name.removeprefix('model.')
-    index=model/'model.safetensors.index.json'
-    f=json.loads(index.read_text())['weight_map'][name] if index.exists() else 'model.safetensors'
-    with safe_open(str(model/f),framework='pt',device='cpu') as sf:
+    from lighthead.integration.vllm.contract import checkpoint_tensor
+    f,name=checkpoint_tensor(model,cfg,name)
+    with safe_open(str(f),framework='pt',device='cpu') as sf:
         z=sf.get_tensor(name)
     # The serving experiment explicitly uses FP16 checkpoint conversion.
     return (1.0+z.half().float() if norm35 else z).to(device)

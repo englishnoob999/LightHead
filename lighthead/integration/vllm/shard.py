@@ -15,5 +15,6 @@ def build_shard_head(w,asset,variant,ctas=512,warps=4,pipeline="optimized",seed_
     h=NativeRescoreHead(wp,asset,variant,256,9,3,ctas,'humming',pipeline=pipeline,warps=warps,seed_backend=seed_backend)
     if p!=n:
         if h.n!=p or h.w.shape!=(p,d) or h.wn.shape[0]!=p or h.r0.shape[0]!=p or any(q.shape[0]!=p for q in h.qns) or any(t.shape[0]!=p for plane in h.planes for t in plane[:4]):raise RuntimeError('unexpected approximate pad metadata')
-        h.w=w;h.n=n;h.wn=h.wn[:n].contiguous();h.qns=[z[:n].contiguous() for z in h.qns];h.qn=h.qns[0];h.r0=h.r0[:n].contiguous();h.planes=[tuple(t[:n].contiguous() for t in plane[:4])+tuple(plane[4:]) for plane in h.planes];h.ids=h.ids[:n].contiguous()
+        h.w=w;h.n=n;h.wn=h.wn[:n].contiguous();h.qns=[z[:n].contiguous() for z in h.qns];h.qn=h.qns[0];h.r0=h.r0[:n].contiguous();h.planes=[tuple(t[:n].contiguous() for t in plane[:4])+tuple(plane[4:]) for plane in h.planes]
+        if hasattr(h,'ids'):h.ids=h.ids[:n].contiguous()
     return h,p

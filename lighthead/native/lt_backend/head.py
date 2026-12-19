@@ -144,11 +144,16 @@ class NativeRescoreHead(ProgressiveResidualHead):
         if getattr(self,'split_mode','split')!='split':
             return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots)
         zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
-        ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=torch.zeros_like(ct)
-        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,num_warps=4,enable_fp_fusion=False)
-        initial=ct.clone();stages=[]
+        direct_int8=getattr(self,'split_bits',None)==(8,0)
+        ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=ct if direct_int8 else torch.zeros_like(ct)
+        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,STORE_CENTER=not direct_int8,num_warps=4,enable_fp_fusion=False)
+        initial=ct if direct_int8 else ct.clone();stages=[]
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
-        if getattr(self,'split_bits',None) is not None:
+        if getattr(self,'split_bits',None)==(8,0):
+            # Certified full INT8 screening is already the terminal list.
+            # Retain seed intervals, mask/list validation and qualified FP16 rescore.
+            pass
+        elif getattr(self,'split_bits',None) is not None:
             from lighthead.bounds.screening.split_int8 import refine_split_int8
             p,s,r,_,b,_mul=self.planes[0]
             refine_split_int8[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,num_warps=self.warps,enable_fp_fusion=False)
@@ -222,9 +227,10 @@ class NativeRescoreHead(ProgressiveResidualHead):
         if getattr(self,'split_mode','split')!='split':
             return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,runtime_k=runtime_k,max_k=max_k,if_body=if_body,rowwise=rowwise,prune_bounds=prune_bounds)
         zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
-        ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=torch.zeros_like(ct)
+        direct_int8=getattr(self,'split_bits',None)==(8,0)
+        ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=ct if direct_int8 else torch.zeros_like(ct)
         mask=torch.empty_like(sm)
-        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,rowwise,mask,prune_bounds,num_warps=4,enable_fp_fusion=False)
+        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,rowwise,mask,prune_bounds,STORE_CENTER=not direct_int8,num_warps=4,enable_fp_fusion=False)
         if runtime_k is not None:
             if if_body is None or not seed_count<=max_k<=n:raise ValueError('dynamic candidate geometry')
             from lighthead.bounds.screening.kernels import reemit_large
@@ -240,9 +246,13 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 ct.copy_(torch.where(large,0,ct))
                 reemit_large[(tr.cdiv(n,256),m)](hi,sm,t,runtime_k,src,ct,bad,n,seed_count,256,num_warps=4)
             if_body((runtime_k>seed_count).any(),large_k)
-        initial=ct.clone();stages=[]
+        initial=ct if direct_int8 else ct.clone();stages=[]
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
-        if getattr(self,'split_bits',None) is not None:
+        if getattr(self,'split_bits',None)==(8,0):
+            # Certified full INT8 screening is already the terminal list.
+            # Retain seed intervals, mask/list validation and qualified FP16 rescore.
+            pass
+        elif getattr(self,'split_bits',None) is not None:
             from lighthead.bounds.screening.split_int8 import refine_split_int8
             p,s,r,_,b,_mul=self.planes[0]
             refine_split_int8[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,rowwise,num_warps=self.warps,enable_fp_fusion=False)

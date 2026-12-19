@@ -56,14 +56,24 @@ def collect(root,arm,baseline):
             if ref is not None:
                 x,y=token_agreement(ref['tokens'],read(file(j,'tokens.json')));match+=x;positions+=y
             # Existing union counter is per replay, not the per-row final count.
-            counters=read(file(j,'diagnostics.json'))['counts']
-            for m in z['qualified_ms']:
-                union_sum+=counters.get(f'lighthead_runtime_m{m}_candidate_sum',0)
-                union_steps+=counters.get(f'lighthead_runtime_m{m}_attempted',0)
+            diagnostics=read(file(j,'diagnostics.json'))
+            if isinstance(diagnostics,list):
+                # Local packed union PER RANK; never mistake the packed union
+                # for the number of candidates per token or the wire width.
+                for rank in diagnostics:
+                    for m in z['qualified_ms']:
+                        shape=rank['shapes'][str(m)]
+                        union_sum+=shape.get('union_sum',0)
+                        union_steps+=shape.get('local_steps',0)
+            else:
+                counters=diagnostics['counts']
+                for m in z['qualified_ms']:
+                    union_sum+=counters.get(f'lighthead_runtime_m{m}_candidate_sum',0)
+                    union_steps+=counters.get(f'lighthead_runtime_m{m}_attempted',0)
         mean=statistics.mean(rates)
         if arm=='progressive':
             ref['mean']=mean;baseline[c]=ref
-        rows.append(dict(variant=arm,c=c,speed_repeats=len(rates),stock_mean_tok_s=statistics.mean(stock_rates),
+        rows.append(dict(variant=arm,tp=len(diagnostics) if isinstance(diagnostics,list) else 1,c=c,speed_repeats=len(rates),stock_mean_tok_s=statistics.mean(stock_rates),
             mean_tok_s=mean,median_tok_s=statistics.median(rates),min_tok_s=min(rates),max_tok_s=max(rates),
             gain_vs_progressive_pct=100*(mean/ref['mean']-1) if ref is not None else None,
             gain_vs_own_stock_pct=100*(mean/statistics.mean(stock_rates)-1),
@@ -80,16 +90,19 @@ def collect(root,arm,baseline):
 def main():
     p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
     p.add_argument('--model',required=True);p.add_argument('--out',type=Path,required=True)
+    p.add_argument('--tp',type=int,choices=[1,2],default=1)
     p.add_argument('--batch-sizes',nargs='+',type=int,default=[1,2,4,8,16,32,64])
-    p.add_argument('--high-bits',nargs='+',type=int,choices=range(3,8),default=[5,6])
-    p.add_argument('--modes',nargs='+',choices=['split','fused','persistent'],default=['split','fused','persistent'])
+    p.add_argument('--high-bits',nargs='+',type=int,choices=range(3,9),default=[5,6,7,8],help='8 = direct INT8, no refinement')
+    p.add_argument('--modes',nargs='+',choices=['split','fused','persistent'],default=['split'])
     p.add_argument('--tiles',nargs='+',type=int,choices=[16,32,64,128],default=[32])
     p.add_argument('--input-len',type=int,default=128);p.add_argument('--output-len',type=int,default=512)
     p.add_argument('--max-model-len',type=int,default=1024);p.add_argument('--waves',type=int,default=4)
-    p.add_argument('--stock-repeats',type=int,default=1);p.add_argument('--speed-repeats',type=int,default=3)
+    p.add_argument('--stock-repeats',type=int,default=1);p.add_argument('--speed-repeats',type=int,default=1)
     p.add_argument('--seed',type=int,default=1270000);p.add_argument('--seed-count',type=int,default=32)
     p.add_argument('--sample-k',type=int,default=20);p.add_argument('--top-p',type=float,default=.95)
-    p.add_argument('--temperature',type=float,default=.6);p.add_argument('--workspace',choices=['shared','private'],default='shared')
+    p.add_argument('--temperature',type=float,default=.6);p.add_argument('--workspace',choices=['shared','private'],default=None,help='Default shared on TP1, private on TP2')
+    p.add_argument('--tp2-capacity-policy',choices=['reference','adaptive'],default='reference')
+    p.add_argument('--tp2-capacity',type=int,choices=[0,64,96,128,192,256,384,512,768,1024,1536,2048],default=0)
     p.add_argument('--linear-backend',choices=['marlin','humming'],default='marlin')
     p.add_argument('--gpu-memory-utilization',type=float,default=.6)
     p.add_argument('--kv-cache-memory-bytes',type=int,default=4294967296)
@@ -108,14 +121,18 @@ def main():
     out=a.out.resolve();out.mkdir(parents=True,exist_ok=False)
     bench=Path(__file__).resolve().with_name('benchmark_speed.py')
     audit=bench.with_name('verify_same_state.py')
-    common=[sys.executable,str(bench),'--model',str(model),'--assume-rn','--tp','1','--dtype','half','--batch-sizes',*map(str,bs),
+    common=[sys.executable,str(bench),'--model',str(model),'--assume-rn','--tp',str(a.tp),'--dtype','half','--batch-sizes',*map(str,bs),
             '--max-m',str(maximum),'--require-match']
     if not a.staggered:common+=['--fixed-m','--head-shapes',*map(str,bs)]
     else:common+=['--head-shapes',*map(str,range(1,maximum+1))]
-    for k in ('input_len','output_len','max_model_len','waves','stock_repeats','speed_repeats','seed','seed_count','sample_k','top_p','temperature','workspace','linear_backend','gpu_memory_utilization','kv_cache_memory_bytes'):
+    for k in ('input_len','output_len','max_model_len','waves','stock_repeats','speed_repeats','seed','seed_count','sample_k','top_p','temperature','linear_backend','gpu_memory_utilization','kv_cache_memory_bytes','tp2_capacity_policy','tp2_capacity'):
         common+=['--'+k.replace('_','-'),str(getattr(a,k))]
+    if a.workspace is not None:common+=['--workspace',a.workspace]
     arms=[('progressive',[])]
     for b in sorted(set(a.high_bits)):
+        if b==8:
+            arms.append((variant_name(8),['--split-int8-high-bits','8']))
+            continue
         for mode in dict.fromkeys(a.modes):
             for tile in ([32] if mode=='split' else sorted(set(a.tiles))):
                 arms.append((variant_name(b,mode,tile),['--split-int8-high-bits',str(b),'--split-int8-mode',mode,'--split-int8-tile',str(tile)]))
@@ -139,7 +156,7 @@ def main():
         except (OSError,ValueError,KeyError,TypeError) as exc:
             entry['report_error']=str(exc);failed=True
         if a.audit and (folder/'manifest.json').is_file() and read(folder/'manifest.json').get('complete'):
-            entry['audit_returncode']=subprocess.run([sys.executable,str(audit),'--from-run',str(folder),'--out',str(out/(arm+'_audit')),'--assume-rn','--audit-head']).returncode
+            entry['audit_returncode']=subprocess.run([sys.executable,str(audit),'--from-run',str(folder),'--out',str(out/(arm+'_audit')),'--assume-rn']+(['--audit-head'] if a.tp==1 else [])).returncode
         failed|=bool(rc or entry.get('audit_returncode',0))
         runs.append(entry);persist()
     print(f'Comparison: {out/"comparison.csv"}; run status: {out/"matrix.json"}',flush=True)

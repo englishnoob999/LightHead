@@ -54,7 +54,7 @@ def install(runtime_config=None):
     from lighthead.native.lt_backend.gate import geometry as capacity_grid,validated_caps
     from lighthead.integration.vllm.shard import build_shard_head
     from lighthead.integration.vllm.live import fingerprint
-    from lighthead.integration.vllm.contract import model_class_ok,tied_storage_ok,validate_config
+    from lighthead.integration.vllm.contract import model_class_ok,tied_storage_ok,validate_config,head_model,model_state_ok
     from lighthead.integration.vllm.speculative import verification_allowed
     from lighthead.integration.vllm.greedy_target import sample_target
     from .path import LocalPath
@@ -115,7 +115,7 @@ def install(runtime_config=None):
         result=old_load(self,*a,**kw);state['runner']=self;rank=get_tensor_model_parallel_rank();state['rank']=rank
         tp=get_tensor_model_parallel_world_size()
         if tp<2 or get_pp_group().world_size!=1:raise RuntimeError('LightHead sharded head requires TP>=2 and PP1')
-        state['meta']=dict(ready=False,rank=rank,tp=tp,mode=mode,reference='pytorch_native')
+        state['meta']=dict(ready=False,rank=rank,tp=tp,mode=mode,reference='pytorch_native',variant=cfg['variant'])
         if mode=='stock':state['meta']['ready']=True;save();return result
         spec=getattr(self,'speculative_config',None)
         has_spec=spec is not None or getattr(self,'speculator',None) is not None
@@ -123,7 +123,10 @@ def install(runtime_config=None):
         def model_contract():
             if (has_spec or tp>2) and not spec_target:
                 raise RuntimeError('sharded speculative target requires standard rejection, fixed draft allocation and unsharded sampling')
-            model=self.model;hf=self.model_config.hf_config;lm=model.lm_head;lp=model.logits_processor;w=lm.weight
+            model=self.model;hf=self.model_config.hf_config
+            if not model_class_ok(model,hf,require_vocab_alignment=not spec_target):
+                raise RuntimeError('unsupported sharded model family')
+            model=head_model(model,hf);lm=model.lm_head;lp=model.logits_processor;w=lm.weight
             if spec_target:
                 n,d=validate_config(hf.to_dict(),require_vocab_alignment=False)
                 stride=int(lm.num_embeddings_per_partition)
@@ -131,7 +134,7 @@ def install(runtime_config=None):
             else:
                 n,d,stride=geometry(hf.to_dict())
                 start,end=rank*stride,(rank+1)*stride
-            if (not model_class_ok(model,hf,require_vocab_alignment=not spec_target) or not tied_storage_ok(model,hf,lm) or type(self.model_state) is not DefaultModelState or type(self.sampler) is not mod.Sampler or getattr(self,'lora_config',None) is not None or self.model_config.dtype!=torch.float16 or w.dtype!=torch.float16 or not w.is_contiguous() or tuple(w.shape)!=(stride,d) or lm.tp_size!=tp or not isinstance(lm.quant_method,(UnquantizedEmbeddingMethod,UnquantizedLinearMethod)) or getattr(lm,'bias',None) is not None or getattr(lp,'head_dtype',None) not in (None,torch.float16) or getattr(lp,'soft_cap',None) is not None or getattr(lp,'logits_as_input',False) or float(getattr(lp,'scale',1.))!=1. or lp.org_vocab_size!=n):raise RuntimeError('LightHead unsupported sharded model/state/head layout')
+            if (not tied_storage_ok(model,hf,lm) or not (type(self.model_state) is DefaultModelState if spec_target else model_state_ok(self.model_state,hf)) or type(self.sampler) is not mod.Sampler or getattr(self,'lora_config',None) is not None or self.model_config.dtype!=torch.float16 or w.dtype!=torch.float16 or not w.is_contiguous() or tuple(w.shape)!=(stride,d) or lm.tp_size!=tp or not isinstance(lm.quant_method,(UnquantizedEmbeddingMethod,UnquantizedLinearMethod)) or getattr(lm,'bias',None) is not None or getattr(lp,'head_dtype',None) not in (None,torch.float16) or getattr(lp,'soft_cap',None) is not None or getattr(lp,'logits_as_input',False) or float(getattr(lp,'scale',1.))!=1. or lp.org_vocab_size!=n):raise RuntimeError('LightHead unsupported sharded model/state/head layout')
             si=lm.shard_indices
             if si.org_vocab_start_index!=start or si.org_vocab_end_index!=end or si.num_org_vocab_padding!=stride-(end-start):
                 raise RuntimeError('unexpected TP shard order/padding')
@@ -181,7 +184,7 @@ def install(runtime_config=None):
         shape_ms=list(startup_shapes) if public else ms
         real_w=w[:s] if s!=stride else w
         if public and not cfg.get('tp2_assets_override'):
-            wh=digest(w);file,asset=asset_for(real_w,final_norm(model),digest(real_w) if s!=stride else wh,cfg['asset_cache']);r=dict(weight=wh,sha256=sha(file))
+            wh=digest(w);file,asset=asset_for(real_w,final_norm(model,hf),digest(real_w) if s!=stride else wh,cfg['asset_cache']);r=dict(weight=wh,sha256=sha(file))
         else:
             assets=Path(cfg['tp2_assets_override'] if public else cfg['assets']);man=json.loads((assets/'manifest.json').read_text());r=man['assets'][str(rank)];file=assets/r['file'];wh=digest(w)
             if not man.get('complete') or man['n']!=n or man['d']!=d or r['weight']!=wh or r['sha256']!=sha(file):raise RuntimeError('rank-specific asset mismatch')

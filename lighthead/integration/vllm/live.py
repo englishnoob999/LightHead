@@ -58,7 +58,7 @@ def install(runtime_config=None):
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-    from .contract import model_class_ok,tied_storage_ok
+    from .contract import model_class_ok,tied_storage_ok,head_model,validate_config,model_state_ok
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.distributed import get_tensor_model_parallel_world_size,get_pp_group
@@ -133,7 +133,7 @@ def install(runtime_config=None):
             elif not public:
                 raise RuntimeError('LightHead runtime unsupported speculative configuration; use stock')
             return out
-        if (type(self.model_state) is DefaultModelState and type(self.sampler) is mod.Sampler
+        if (model_state_ok(self.model_state,self.model_config.hf_config) and type(self.sampler) is mod.Sampler
                 and (not public or dynamic or getattr(self, 'batch_sharder', None) is None)):
             prepare(self, cfg, self.model, self.model_config,
                     self.model_state.compute_sample_logits, self.sampler.use_fp64_gumbel)
@@ -268,8 +268,11 @@ def install(runtime_config=None):
             eligible_model = vocab >= 4096 and vocab % 128 == 0 and hidden >= 256 and hidden % 256 == 0
         else:
             eligible_model = model_class_ok(model, hf)
-            vocab = getattr(hf, 'vocab_size', None)
-            hidden = getattr(hf, 'hidden_size', None)
+            if eligible_model:
+                vocab,hidden=validate_config(hf.to_dict())
+                model=head_model(model,hf)
+            else:
+                vocab=hidden=None
         lm = getattr(model, 'lm_head', None)
         lp = getattr(model, 'logits_processor', None)
         w = getattr(lm, 'weight', None)
@@ -295,7 +298,7 @@ def install(runtime_config=None):
         before=torch.cuda.memory_allocated(w.device);reserved=torch.cuda.memory_reserved(w.device);wh=digest(w)
         if public:
             from lighthead.integration.public_runtime import asset_for,final_norm,capacities,native_startup,prime_native
-            file,asset=asset_for(w,final_norm(model),wh,cfg['asset_cache']);cfg['asset']=str(file)
+            file,asset=asset_for(w,final_norm(model,hf),wh,cfg['asset_cache']);cfg['asset']=str(file)
         else:asset=torch.load(cfg['asset'],map_location='cpu',weights_only=True)
         if not asset.get('data_free') or any(asset['meta'].get(k)!=v for k,v in dict(n=w.shape[0],k=w.shape[1],vocab=w.shape[0],sha256_fp16=wh).items()):raise RuntimeError('asset mismatch')
         projection=F.linear

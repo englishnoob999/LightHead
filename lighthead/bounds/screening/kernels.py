@@ -4,7 +4,7 @@ import triton.language as tl
 from lighthead.bounds.directed.kernels import inverse_cell,au, ad, mu, md, finite
 
 @tr.jit
-def initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,SM,T,Ids,Count,Bad,N:tl.constexpr,NG:tl.constexpr,G:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,DIRECT:tl.constexpr,ROW_BAD:tl.constexpr=False,Live=None,PRUNE:tl.constexpr=False):
+def initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,SM,T,Ids,Count,Bad,N:tl.constexpr,NG:tl.constexpr,G:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,DIRECT:tl.constexpr,ROW_BAD:tl.constexpr=False,Live=None,PRUNE:tl.constexpr=False,STORE_CENTER:tl.constexpr=True):
     t=tl.program_id(1); i=tl.program_id(0)*B+tl.arange(0,B); g=tl.arange(0,G); p=t*N+i
     c=tl.load(C+p,i<N,0).to(tl.float32);qn=tl.load(QN+i,i<N,0);wn=tl.load(WN+i,i<N,0)
     hn=tl.load(HN+t);a=tl.load(A+t*NG+g,g<NG,0)
@@ -30,7 +30,9 @@ def initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,SM,T,Ids,Count,Bad,N:tl.constexpr,NG:t
         tl.store(Live+p,live,i<N)
     else:
         live=i<N
-    tl.store(ZL+p,zl,live);tl.store(ZH+p,zh,live);tl.store(L+p,lo,live);tl.store(U+p,hi,live)
+    if STORE_CENTER:
+        tl.store(ZL+p,zl,live);tl.store(ZH+p,zh,live)
+    tl.store(L+p,lo,live);tl.store(U+p,hi,live)
     v=keep.to(tl.int32);nk=tl.sum(v,0);pos=tl.cumsum(v,0)-1
     if nk>0:
         base=tl.atomic_add(Count+t,nk,sem='relaxed');dst=base+pos
