@@ -15,15 +15,25 @@ def group_norm(H,Inv,Ids,A,Bad,D:tl.constexpr,NG:tl.constexpr,W:tl.constexpr,B:t
     tl.store(A+t*NG+g,a)
 
 @tr.jit
-def seed_interval(Y,Seed,HN,WN,SV,SL,SU,T,SM,Bad,N:tl.constexpr,S:tl.constexpr,CAP:tl.constexpr,K:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,KPtr=None,DYNAMIC:tl.constexpr=False,ROW_BAD:tl.constexpr=False,ROW_START:tl.constexpr=0):
+def seed_interval(Y,Seed,HN,WN,SV,SL,SU,T,SM,Bad,N:tl.constexpr,S:tl.constexpr,CAP:tl.constexpr,K:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,KPtr=None,DYNAMIC:tl.constexpr=False,ROW_BAD:tl.constexpr=False,ROW_START:tl.constexpr=0,LAYOUT:tl.constexpr=0,PARTS:tl.constexpr=1):
     local_row=tl.program_id(0);t=ROW_START+local_row;j=tl.arange(0,B);active=j<S
     r=tl.load(Seed+t*S+j,active,0).to(tl.int64);valid=active&(r>=0)&(r<N)
-    c=tl.load(Y+t*CAP+local_row*S+j,active,0).to(tl.float32)
+    # Native is the original padded cross-query GEMM. The opt-in TP2
+    # layouts use only each query's own FP16 seed scores, or FP32 partials.
+    if LAYOUT==2:
+        p=tl.arange(0,PARTS)
+        part=tl.load(Y+(t*S+j[:,None])*PARTS+p[None,:],active[:,None],0.)
+        c=tl.sum(part,1).to(tl.float16,fp_downcast_rounding='rtne').to(tl.float32)
+    elif LAYOUT==1:
+        c=tl.load(Y+t*S+j,active,0).to(tl.float32)
+    else:
+        c=tl.load(Y+t*CAP+local_row*S+j,active,0).to(tl.float32)
+    DT:tl.constexpr=tl.float16 if LAYOUT==2 else Y.dtype.element_ty
     e=mu(mu(tl.load(HN+t),tl.load(WN+r,valid,0)),ACC)
     # native partial pre-round -> exact -> stock pre-round, 2 errors + inverse half cell
-    rad=au(au(e,e),inverse_cell(c,Y.dtype.element_ty))
-    l=ad(c,-rad).to(Y.dtype.element_ty,fp_downcast_rounding='rtne').to(tl.float32)
-    u=au(c,rad).to(Y.dtype.element_ty,fp_downcast_rounding='rtne').to(tl.float32)
+    rad=au(au(e,e),inverse_cell(c,DT))
+    l=ad(c,-rad).to(DT,fp_downcast_rounding='rtne').to(tl.float32)
+    u=au(c,rad).to(DT,fp_downcast_rounding='rtne').to(tl.float32)
     good=valid&finite(c)&finite(l)&finite(u)&(l<=u)
     sid=tl.sort(tl.where(valid,r,N).to(tl.int32));prev=tl.gather(sid,tl.maximum(j-1,0),axis=0)
     dup=(j>0)&(sid<N)&(sid==prev)

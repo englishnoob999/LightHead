@@ -140,10 +140,13 @@ def _finish_query(Packet,Force,Count,Terminal,RowBad,Route,Stats, M:tl.constexpr
 
 
 class OptimizedQueryFallbackPath(QueryFallbackPath):
-    def __init__(self,*args,query_mode,profile=False,**kwargs):
+    def __init__(self,*args,query_mode,profile=False,seed_mode='native',**kwargs):
         if query_mode not in ('hybrid_tiled','direct_tiled','direct_fused'):
             raise ValueError('unknown optimized query path')
         super().__init__(*args,profile=profile,**kwargs)
+        if seed_mode not in ('native','rowwise','rowwise_splitk'):raise ValueError('unknown seed projection')
+        self.seed_mode=seed_mode
+        self.seed_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(3)] if profile else None
         self.query_mode=query_mode
         self.optimized_query=True
         self.direct=query_mode.startswith('direct_')
@@ -164,7 +167,7 @@ class OptimizedQueryFallbackPath(QueryFallbackPath):
         k=self.runtime_k if self.dynamic else self.fixed_k
         s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,rowwise=True,
                                runtime_k=k if self.dynamic else None,
-                               max_k=self.seed_count,if_body=if_body)
+                               max_k=self.seed_count,if_body=if_body,seed_mode=self.seed_mode,seed_events=self.seed_events)
         self.state=s;row_bad=s['bad'];self.bad=row_bad
         packet=torch.zeros((m,w+1),device=dev,dtype=torch.int64)
         mb=tr.next_power_of_2(m);bd=tr.next_power_of_2(self.d)

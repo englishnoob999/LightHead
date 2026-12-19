@@ -76,11 +76,19 @@ def collect(root,arm,baseline):
                     union_sum+=counters.get(f'lighthead_runtime_m{m}_candidate_sum',0)
                     union_steps+=counters.get(f'lighthead_runtime_m{m}_attempted',0)
         mean=statistics.mean(rates)
+        query_mode=z.get('tp2_query_mode')
+        seed_mode=z.get('tp2_seed_mode','native')
         if arm=='progressive':
             ref['mean']=mean;baseline[c]=ref
-        rows.append(dict(variant=arm,tp=len(diagnostics) if isinstance(diagnostics,list) else 1,c=c,speed_repeats=len(rates),stock_mean_tok_s=statistics.mean(stock_rates),
+        seed_reference=None
+        if ref is not None and query_mode in ('hybrid_tiled','direct_tiled','direct_fused'):
+            seed_rates=ref.setdefault('native_seed_rates',{})
+            if seed_mode=='native':seed_rates[query_mode]=mean
+            seed_reference=seed_rates.get(query_mode)
+        rows.append(dict(variant=arm,tp2_query_mode=query_mode,tp2_seed_mode=seed_mode,tp=len(diagnostics) if isinstance(diagnostics,list) else 1,c=c,speed_repeats=len(rates),stock_mean_tok_s=statistics.mean(stock_rates),
             mean_tok_s=mean,median_tok_s=statistics.median(rates),min_tok_s=min(rates),max_tok_s=max(rates),
             gain_vs_progressive_pct=100*(mean/ref['mean']-1) if ref is not None else None,
+            gain_vs_native_seed_pct=100*(mean/seed_reference-1) if seed_reference is not None else None,
             gain_vs_own_stock_pct=100*(mean/statistics.mean(stock_rates)-1),
             fast_coverage_pct=100*fast/total if total else 0,
             fallback_pct_of_attempted=100*(attempts-fast)/attempts if attempts else None,
@@ -104,6 +112,9 @@ def main():
     p.add_argument('--high-bits',nargs='+',type=int,choices=range(3,9),default=[5,6,7,8],help='8 = direct INT8, no refinement')
     p.add_argument('--tp2-query-optimize',action='store_true',help='Compare legacy and optimized TP2 query rescoring with progressive')
     p.add_argument('--tp2-query-modes',nargs='+',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused'],help='Select query variants for --tp2-query-optimize')
+    p.add_argument('--tp2-seed-optimize',action='store_true',help='Compare native gathered seed GEMM with rowwise and split-K seed projections (TP2)')
+    p.add_argument('--tp2-seed-query-mode',choices=['hybrid_tiled','direct_tiled','direct_fused'],default=None)
+    p.add_argument('--tp2-seed-modes',nargs='+',choices=['native','rowwise','rowwise_splitk'])
     p.add_argument('--tp2-query-fallback-only',action='store_true',help='Compare progressive baseline against query-local rescue only (TP2)')
     p.add_argument('--modes',nargs='+',choices=['split','fused','persistent'],default=['split'])
     p.add_argument('--tiles',nargs='+',type=int,choices=[16,32,64,128],default=[32])
@@ -123,8 +134,10 @@ def main():
     p.add_argument('--assume-rn',action='store_true',required=True)
     a=p.parse_args()
     if a.tp2_query_modes and not a.tp2_query_optimize:p.error('--tp2-query-modes requires --tp2-query-optimize')
-    if a.tp2_query_optimize and a.tp2_query_fallback_only:p.error('choose one query matrix option')
-    if (a.tp2_query_fallback_only or a.tp2_query_optimize) and (a.tp!=2 or a.audit):p.error('query fallback matrix requires TP2 and no strict head audit')
+    if (a.tp2_seed_query_mode or a.tp2_seed_modes) and not a.tp2_seed_optimize:p.error('seed settings require --tp2-seed-optimize')
+    matrix_count=sum((a.tp2_query_fallback_only,a.tp2_query_optimize,a.tp2_seed_optimize))
+    if matrix_count>1:p.error('choose one query/seed matrix option')
+    if matrix_count and (a.tp!=2 or a.audit):p.error('query/seed matrix requires TP2 and no strict head audit')
     bs=sorted(set(a.batch_sizes));maximum=max(bs)
     if not 1<=min(bs)<=maximum<=64 or not 1<=a.sample_k<=a.seed_count<=256 or maximum*a.seed_count>2048:
         p.error('invalid batch/seed geometry')
@@ -149,7 +162,13 @@ def main():
         for mode in dict.fromkeys(a.tp2_query_modes or ['legacy','hybrid_tiled','direct_tiled','direct_fused']):
             name='progressive_query_fallback' if mode=='legacy' else 'progressive_query_'+mode
             arms.append((name,['--tp2-query-fallback','--tp2-query-mode',mode]))
-    for b in ([] if a.tp2_query_fallback_only or a.tp2_query_optimize else sorted(set(a.high_bits))):
+    if a.tp2_seed_optimize:
+        mode=a.tp2_seed_query_mode or 'direct_fused'
+        # Always put the like-for-like native seed reference first.
+        for seed_mode in dict.fromkeys(['native']+(a.tp2_seed_modes or ['rowwise','rowwise_splitk'])):
+            name='progressive_query_'+mode+('' if seed_mode=='native' else '_seed_'+seed_mode)
+            arms.append((name,['--tp2-query-fallback','--tp2-query-mode',mode,'--tp2-seed-mode',seed_mode]))
+    for b in ([] if matrix_count else sorted(set(a.high_bits))):
         if b==8:
             arms.append((variant_name(8),['--split-int8-high-bits','8']))
             continue

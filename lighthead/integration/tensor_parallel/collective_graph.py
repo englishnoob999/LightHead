@@ -111,6 +111,8 @@ class CollectiveHeadGraph:
                 if self.optimized_query:
                     a,b=self.path.union_events
                     self.last_profile['query_union_gpu']=a.elapsed_time(b)*1000
+                    sa,sb,sc=self.path.seed_events
+                    self.last_profile.update(seed_projection_gpu=sa.elapsed_time(sb)*1000,seed_interval_gpu=sb.elapsed_time(sc)*1000,seed_total_gpu=sa.elapsed_time(sc)*1000)
             self.last_row_counts=result[4:]
             return result[:4]
         return result

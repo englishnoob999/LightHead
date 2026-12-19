@@ -82,8 +82,10 @@ def install(runtime_config=None):
     profile=bool(cfg.get('profile',False))
     query_fallback=bool(cfg.get('tp2_query_fallback',False))
     query_mode=cfg.get('tp2_query_mode','legacy')
+    seed_mode=cfg.get('tp2_seed_mode','native')
     query_shadow=bool(cfg.get('tp2_query_shadow',False))
     optimized_query=query_fallback and query_mode!='legacy'
+    if seed_mode!='native' and (not optimized_query or seed_mode not in ('rowwise','rowwise_splitk')):raise ValueError('rowwise seed requires optimized query path')
     if query_shadow and (not query_fallback or dynamic or profile):raise ValueError('query shadow requires fixed diagnostic query route')
     if query_fallback and (not public or mode=='audit' or cfg.get('strategy')!='full_gather_graph' or cfg['variant']!='progressive_int5'):
         raise ValueError('query fallback requires public progressive INT5 full_gather_graph speed mode')
@@ -185,7 +187,7 @@ def install(runtime_config=None):
             # the timed decode path; no rank-specific native sampler is used.
             import hashlib,triton
             props=torch.cuda.get_device_properties(w.device)
-            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],query_fallback=query_fallback,query_mode=query_mode,query_shadow=query_shadow)
+            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],query_fallback=query_fallback,query_mode=query_mode,seed_mode=seed_mode,query_shadow=query_shadow)
             signature=hashlib.sha256(json.dumps(contract,sort_keys=True).encode()).digest()
             local=torch.tensor(list(signature),device=w.device,dtype=torch.uint8)
             peers=[torch.empty_like(local) for _ in range(2)]
@@ -337,7 +339,7 @@ def install(runtime_config=None):
                 from .query_fallback import QueryFallbackPath
                 if optimized_query:
                     from .query_optimized import OptimizedQueryFallbackPath
-                    path=OptimizedQueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile,query_mode=query_mode)
+                    path=OptimizedQueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile,query_mode=query_mode,seed_mode=seed_mode)
                 else:
                     path=QueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile)
             else:
@@ -394,7 +396,7 @@ def install(runtime_config=None):
         state['meta'].update(ready=True,local_n=s,padded_n=padded,additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,temperature_cases=temp_cases,profiler_qualification=mode=='audit' and not public,isolated_qualification=public,caps={str(m):p.cap for m,p in paths.items()},tuned_configs=configs,strategy=cfg.get('strategy'),packet_caps={str(m):p.packet_cap for m,p in paths.items()},packet_bytes={str(m):(16*(m if graph_gather else max(ms))*(p.packet_cap+4) if single_gather else 16*m*(p.packet_cap+1)) for m,p in paths.items()},sync_contract=state.get('sync_contract'),normal_collectives=2 if representative else 1 if single_gather else 3,normal_host_decisions=1 if single_gather or representative else 2);
         state['meta']['tp2_query_fallback']=query_fallback
         if query_fallback:
-            state['meta'].update(query_fallback_contract='relaxed_fp16_and_cutoff_ties',tp2_query_mode=query_mode,tp2_query_shadow=query_shadow)
+            state['meta'].update(query_fallback_contract='relaxed_fp16_and_cutoff_ties',tp2_query_mode=query_mode,tp2_seed_mode=seed_mode,tp2_query_shadow=query_shadow)
             if optimized_query:state['meta'].update(query_tile=next(iter(paths.values())).tile,query_short_tile=next(iter(paths.values())).short_tile)
         if graph_gather:state['meta']['collective_graph_shapes']=sorted(state['collective_graphs'])
         if representative:

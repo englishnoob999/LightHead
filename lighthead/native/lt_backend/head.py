@@ -182,13 +182,17 @@ class NativeRescoreHead(ProgressiveResidualHead):
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),num_warps=4)
         return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
 
-    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None):
+    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None,seed_mode='native',seed_events=None):
         m,d=x.shape;n=self.n;dev=x.device
         if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
         rows_per_seed_gemm=m if seed_rows is None else seed_rows
         if (not 1<=self.sample_k<=seed_count<=min(n,256)
                 or not 1<=rows_per_seed_gemm<=m or seed_capacity<rows_per_seed_gemm*seed_count):
             raise ValueError('seed geometry')
+        if seed_mode not in ('native','rowwise','rowwise_splitk') or (seed_mode!='native' and (not rowwise or seed_rows is not None or x.dtype!=torch.float16)):
+            raise ValueError('experimental seed mode requires rowwise FP16 screening without split seed GEMM')
+        if seed_events is not None and (len(seed_events)!=3 or seed_rows is not None):
+            raise ValueError('seed timing requires three events and unsplit seed geometry')
         if rowwise and runtime_k is not None and max_k != seed_count:raise ValueError("rowwise screening requires K within the seed set")
         if prune_bounds and (runtime_k is not None or snapshots):raise ValueError("pruned bounds require a fixed cutoff and no snapshots")
         domain_bad=None
@@ -208,21 +212,37 @@ class NativeRescoreHead(ProgressiveResidualHead):
         group_norm[(self.ng,m)](x,self.inv_diag,self.group_ids,an,bad,d,self.ng,self.group_width,tr.next_power_of_2(self.group_width),rowwise,num_warps=4,enable_fp_fusion=False)
         # Restore the hierarchical seed selector for M1 and FP16 top-k seed FP16 topk for M>1.
         seed=(select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:] if m==1 and self.seed_backend=='hierarchical' else y.topk(seed_count,dim=1).indices).contiguous()
-        sw=self.seed_weights(seed_capacity,d,x)
         sv=torch.empty((m,seed_count),device=dev,dtype=torch.float32);sl=torch.empty_like(sv);su=torch.empty_like(sv)
         t=torch.empty(m,device=dev,dtype=torch.float32);sm=torch.zeros((m,n),device=dev,dtype=torch.bool)
-        for start in range(0,m,rows_per_seed_gemm):
-            stop=min(start+rows_per_seed_gemm,m)
-            seed_gather[(seed_capacity,)](self.w,seed[start:stop],sw,n,d,(stop-start)*seed_count,db,num_warps=4)
-            # Preserve the original M and its qualified descriptor. Split
-            # only the weight columns used by each subset of seed rows.
-            values=self.native_linear(x,sw)
-            seed_interval[(stop-start,)](
-                values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,
+        if seed_events is not None:seed_events[0].record()
+        if seed_mode=='native':
+            sw=self.seed_weights(seed_capacity,d,x)
+            for start in range(0,m,rows_per_seed_gemm):
+                stop=min(start+rows_per_seed_gemm,m)
+                seed_gather[(seed_capacity,)](self.w,seed[start:stop],sw,n,d,(stop-start)*seed_count,db,num_warps=4)
+                # Preserve the original M and its qualified descriptor. Split
+                # only the weight columns used by each subset of seed rows.
+                values=self.native_linear(x,sw)
+                if seed_events is not None:seed_events[1].record()
+                seed_interval[(stop-start,)](
+                    values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,
+                    self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),
+                    runtime_k if runtime_k is not None else seed,runtime_k is not None,
+                    rowwise,start,num_warps=4,enable_fp_fusion=False,
+                )
+        else:
+            from .seed_rescore import seed_rescore
+            values,layout,parts=seed_rescore(x,self.w,seed,seed_mode)
+            if seed_events is not None:seed_events[1].record()
+            # No gathered W buffer or cross-query output. The split-K
+            # reduction and single FP16 rounding happen in seed_interval.
+            seed_interval[(m,)](
+                values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_count,
                 self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),
                 runtime_k if runtime_k is not None else seed,runtime_k is not None,
-                rowwise,start,num_warps=4,enable_fp_fusion=False,
+                True,0,layout,parts,num_warps=4,enable_fp_fusion=False,
             )
+        if seed_events is not None:seed_events[2].record()
         if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
         if getattr(self,'split_mode','split')!='split':
             return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,runtime_k=runtime_k,max_k=max_k,if_body=if_body,rowwise=rowwise,prune_bounds=prune_bounds)

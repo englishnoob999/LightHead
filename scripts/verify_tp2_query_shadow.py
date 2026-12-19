@@ -19,6 +19,7 @@ def main():
     p.add_argument('--waves',type=int,default=1)
     p.add_argument('--output-len',type=int)
     p.add_argument('--warmup-output-len',type=int)
+    p.add_argument('--seed-mode',choices=['native','rowwise','rowwise_splitk'],help='Override source arm seed projection')
     p.add_argument('--query-mode',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused'],help='Override source arm mode')
     p.add_argument('--assume-rn',action='store_true',required=True)
     a=p.parse_args()
@@ -42,6 +43,7 @@ def main():
         work=root/'workload.json';write(work,bank)
         settings=dict(settings,workload=str(work),tp_profile=False,tp2_query_fallback=True,
                       tp2_query_mode=a.query_mode or settings.get('tp2_query_mode','legacy'),
+                      tp2_seed_mode=a.seed_mode or settings.get('tp2_seed_mode','native'),
                       tp2_query_shadow=True,audit_head=False,compare_qrita=False)
         f=folder/'config.json'
         write(f,dict(root=str(folder),settings=settings,mode='speed',verification=True,show_progress=True))
@@ -51,7 +53,7 @@ def main():
         z=json.loads((folder/'result.json').read_text())
         if not (z.get('same_state_native') and z.get('diagnostic_only') and z.get('complete') and 'tok_s' not in z):
             raise RuntimeError('invalid or timed shadow result')
-        row=dict(c=c,query_mode=settings['tp2_query_mode'],total_tokens=z['tokens'],
+        row=dict(c=c,query_mode=settings['tp2_query_mode'],seed_mode=settings['tp2_seed_mode'],total_tokens=z['tokens'],
                  attempted_rows=z['attempted_rows'],full_stock_rows=z['full_stock_rows'],
                  checked_rows=z['shadow_checked_rows'],mismatched_rows=z['shadow_mismatch_rows'],
                  token_match_pct=z['shadow_token_match_pct'],

@@ -14,7 +14,7 @@ def write(path,value):
     path.write_text(json.dumps(value))
 
 
-def arm(root,direct):
+def arm(root,direct,seed_mode='native',speed=140):
     jobs=[dict(c=2,mode=mode,repeat=1,path=f'c2/{mode}1') for mode in ('stock','speed')]
     write(root/'manifest.json',dict(complete=True,jobs=jobs))
     with (root/'summary.csv').open('w',newline='') as f:
@@ -24,9 +24,9 @@ def arm(root,direct):
     for j in jobs:
         d=root/j['path']
         write(d/'tokens.json',[[4,5],[6,7]])
-        write(d/'result.json',dict(tok_s=120 if j['mode']=='stock' else 140,
+        write(d/'result.json',dict(tok_s=120 if j['mode']=='stock' else speed,
                                   qualified_ms=[2],compact_fast_tokens=4,attempted_tokens=4,tokens=4,
-                                  **(dict(tp2_query_mode='direct_fused',primary_rows=0,sparse_rescue_rows=4,
+                                  **(dict(tp2_query_mode='direct_fused',tp2_seed_mode=seed_mode,primary_rows=0,sparse_rescue_rows=4,
                                           dense_fallback_rows=0,full_stock_rows=0) if direct else {})))
         if j['mode']=='speed':
             z=dict(union_sum=0 if direct else 72,local_steps=2)
@@ -50,3 +50,17 @@ def test_direct_no_union_metrics(tmp_path):
     assert b['rank_local_tiled_rows']==2
     assert b['primary_rows']==0 and b['sparse_rescue_rows']==4
     assert b['token_match_vs_progressive_pct']==100
+
+
+def test_seed_gain_uses_like_for_like_query_mode(tmp_path):
+    base=tmp_path/'base';native=tmp_path/'native';split=tmp_path/'split'
+    arm(base,False,speed=125);arm(native,True,speed=150)
+    arm(split,True,seed_mode='rowwise_splitk',speed=165)
+    refs={}
+    matrix.collect(base,'progressive',refs)
+    a=matrix.collect(native,'progressive_query_direct_fused',refs)[0]
+    b=matrix.collect(split,'progressive_query_direct_fused_seed_rowwise_splitk',refs)[0]
+    assert a['gain_vs_native_seed_pct']==0
+    assert abs(b['gain_vs_native_seed_pct']-10)<1e-9
+    assert b['tp2_seed_mode']=='rowwise_splitk'
+    assert abs(b['gain_vs_progressive_pct']-32)<1e-9
