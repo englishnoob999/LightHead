@@ -73,12 +73,14 @@ def options(tp, max_m=None, *, decode_widths=None):
             raise ValueError('query fallback currently requires TP2 non-speculative progressive INT5')
         cfg['tp2_query_fallback']=True
     query_mode=os.getenv('LIGHTHEAD_TP2_QUERY_MODE','legacy')
-    if query_mode not in ('legacy','hybrid_tiled','direct_tiled','direct_fused') or (query_mode!='legacy' and query_fallback!='1'):
+    if query_mode not in ('legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global') or (query_mode!='legacy' and query_fallback!='1'):
         raise ValueError('invalid TP2 query mode; enable query fallback first')
     if query_fallback=='1':cfg['tp2_query_mode']=query_mode
     seed_mode=os.getenv('LIGHTHEAD_TP2_SEED_MODE','native')
     if seed_mode not in ('native','rowwise','rowwise_splitk') or (seed_mode!='native' and (query_fallback!='1' or query_mode=='legacy')):
         raise ValueError('rowwise seed mode requires optimized TP2 query fallback')
+    if query_mode=='direct_fused_global' and (not diag or seed_mode!='native'):
+        raise ValueError('global threshold is a fixed-request diagnostic/benchmark experiment with native seeds')
     if query_fallback=='1':cfg['tp2_seed_mode']=seed_mode
     query_shadow=os.getenv('LIGHTHEAD_DEV_TP2_QUERY_SHADOW','0')
     if query_shadow not in ('0','1'):raise ValueError('invalid TP2 query shadow flag')

@@ -14,7 +14,7 @@ def write(path,value):
     path.write_text(json.dumps(value))
 
 
-def arm(root,direct,seed_mode='native',speed=140):
+def arm(root,direct,seed_mode='native',speed=140,query_mode='direct_fused'):
     jobs=[dict(c=2,mode=mode,repeat=1,path=f'c2/{mode}1') for mode in ('stock','speed')]
     write(root/'manifest.json',dict(complete=True,jobs=jobs))
     with (root/'summary.csv').open('w',newline='') as f:
@@ -26,7 +26,7 @@ def arm(root,direct,seed_mode='native',speed=140):
         write(d/'tokens.json',[[4,5],[6,7]])
         write(d/'result.json',dict(tok_s=120 if j['mode']=='stock' else speed,
                                   qualified_ms=[2],compact_fast_tokens=4,attempted_tokens=4,tokens=4,
-                                  **(dict(tp2_query_mode='direct_fused',tp2_seed_mode=seed_mode,primary_rows=0,sparse_rescue_rows=4,
+                                  **(dict(tp2_query_mode=query_mode,tp2_seed_mode=seed_mode,primary_rows=0,sparse_rescue_rows=4,
                                           dense_fallback_rows=0,full_stock_rows=0) if direct else {})))
         if j['mode']=='speed':
             z=dict(union_sum=0 if direct else 72,local_steps=2)
@@ -64,3 +64,15 @@ def test_seed_gain_uses_like_for_like_query_mode(tmp_path):
     assert abs(b['gain_vs_native_seed_pct']-10)<1e-9
     assert b['tp2_seed_mode']=='rowwise_splitk'
     assert abs(b['gain_vs_progressive_pct']-32)<1e-9
+
+
+def test_global_comparison(tmp_path):
+    base=tmp_path/'base';local=tmp_path/'local';shared=tmp_path/'global'
+    arm(base,False,speed=125);arm(local,True,speed=150)
+    arm(shared,True,speed=180,query_mode='direct_fused_global')
+    refs={}
+    matrix.collect(base,'progressive',refs)
+    matrix.collect(local,'progressive_query_direct_fused',refs)
+    z=matrix.collect(shared,'progressive_query_direct_fused_global',refs)[0]
+    assert z['mean_packed_union'] is None
+    assert abs(z['gain_vs_direct_fused_pct']-20)<1e-9

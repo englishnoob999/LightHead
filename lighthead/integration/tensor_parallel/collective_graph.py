@@ -31,6 +31,8 @@ class CollectiveHeadGraph:
             raise ValueError('fixed M and wire capacity required for collective capture')
         if dist.get_world_size(group)!=2 or str(dist.get_backend(group))!='nccl':
             raise RuntimeError('two-rank NCCL group required')
+        self.global_threshold=getattr(path,'global_threshold',False)
+        if self.global_threshold:path.threshold_group=group
         self.dynamic=sampler.dynamic;self.m=m;self.k=k;self.width=k+4+(3 if self.dynamic else 0);self.enabled=torch.ones((),device=dev,dtype=torch.bool)
         self.seeds=torch.zeros(m,device=dev,dtype=torch.int64);self.pos=torch.zeros_like(self.seeds)
         self.identity=torch.arange(m,device=dev,dtype=torch.int64)
@@ -78,7 +80,12 @@ class CollectiveHeadGraph:
             if self.query_fallback:
                 from .sync_kernels import query_counts
                 query_counts(s.row_kind,s.query_sampler_retry,self.readback)
-        if self.events:self.events[5].record()
+        if self.events:
+            self.events[5].record()
+            if self.optimized_query:
+                # One tiny diagnostic reduction after the timed graph span.
+                from .global_threshold import candidate_summary
+                self.candidate_counts=candidate_summary(self.path.state)
 
     def replay(self,eligible,hidden=None,indices=None,seeds=None,mapping=None,positions=None,*,force_local=False,states=None):
         t0=perf_counter() if self.events else 0
@@ -113,6 +120,14 @@ class CollectiveHeadGraph:
                     self.last_profile['query_union_gpu']=a.elapsed_time(b)*1000
                     sa,sb,sc=self.path.seed_events
                     self.last_profile.update(seed_projection_gpu=sa.elapsed_time(sb)*1000,seed_interval_gpu=sb.elapsed_time(sc)*1000,seed_total_gpu=sa.elapsed_time(sc)*1000)
+                    ha,hb,hc,hd,he,hf=self.path.head_events
+                    self.last_profile.update(coarse_gpu=ha.elapsed_time(hb)*1000,seed_preparation_gpu=hb.elapsed_time(sa)*1000,
+                        threshold_gpu=sc.elapsed_time(hc)*1000,initial_screen_gpu=hc.elapsed_time(hd)*1000,
+                        refinement_gpu=hd.elapsed_time(he)*1000,validate_gpu=he.elapsed_time(hf)*1000)
+                    cs=self.candidate_counts.tolist()
+                    for i,stage in enumerate(('initial','refine1','refine2','refine3')):
+                        self.last_profile['candidate_'+stage+'_mean_count']=cs[2*i]/self.m
+                        self.last_profile['candidate_'+stage+'_max_count']=cs[2*i+1]
             self.last_row_counts=result[4:]
             return result[:4]
         return result

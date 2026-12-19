@@ -86,6 +86,8 @@ def install(runtime_config=None):
     query_shadow=bool(cfg.get('tp2_query_shadow',False))
     optimized_query=query_fallback and query_mode!='legacy'
     if seed_mode!='native' and (not optimized_query or seed_mode not in ('rowwise','rowwise_splitk')):raise ValueError('rowwise seed requires optimized query path')
+    global_threshold=query_mode=='direct_fused_global'
+    if global_threshold and (not optimized_query or dynamic or seed_mode!='native' or not graph_gather):raise ValueError('global threshold requires fixed native-seed collective graph')
     if query_shadow and (not query_fallback or dynamic or profile):raise ValueError('query shadow requires fixed diagnostic query route')
     if query_fallback and (not public or mode=='audit' or cfg.get('strategy')!='full_gather_graph' or cfg['variant']!='progressive_int5'):
         raise ValueError('query fallback requires public progressive INT5 full_gather_graph speed mode')
@@ -393,10 +395,11 @@ def install(runtime_config=None):
         torch.cuda.synchronize(w.device);extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
         if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra
         state.update(paths=paths,samplers=samplers,shapes=shapes,stock=stock,head=h,lib=lib,n=n,s=s)
-        state['meta'].update(ready=True,local_n=s,padded_n=padded,additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,temperature_cases=temp_cases,profiler_qualification=mode=='audit' and not public,isolated_qualification=public,caps={str(m):p.cap for m,p in paths.items()},tuned_configs=configs,strategy=cfg.get('strategy'),packet_caps={str(m):p.packet_cap for m,p in paths.items()},packet_bytes={str(m):(16*(m if graph_gather else max(ms))*(p.packet_cap+4) if single_gather else 16*m*(p.packet_cap+1)) for m,p in paths.items()},sync_contract=state.get('sync_contract'),normal_collectives=2 if representative else 1 if single_gather else 3,normal_host_decisions=1 if single_gather or representative else 2);
+        state['meta'].update(ready=True,local_n=s,padded_n=padded,additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,temperature_cases=temp_cases,profiler_qualification=mode=='audit' and not public,isolated_qualification=public,caps={str(m):p.cap for m,p in paths.items()},tuned_configs=configs,strategy=cfg.get('strategy'),packet_caps={str(m):p.packet_cap for m,p in paths.items()},packet_bytes={str(m):(16*(m if graph_gather else max(ms))*(p.packet_cap+4) if single_gather else 16*m*(p.packet_cap+1)) for m,p in paths.items()},sync_contract=state.get('sync_contract'),normal_collectives=2 if representative or global_threshold else 1 if single_gather else 3,normal_host_decisions=1 if single_gather or representative else 2);
         state['meta']['tp2_query_fallback']=query_fallback
         if query_fallback:
             state['meta'].update(query_fallback_contract='relaxed_fp16_and_cutoff_ties',tp2_query_mode=query_mode,tp2_seed_mode=seed_mode,tp2_query_shadow=query_shadow)
+            state['meta']['global_threshold']=global_threshold
             if optimized_query:state['meta'].update(query_tile=next(iter(paths.values())).tile,query_short_tile=next(iter(paths.values())).short_tile)
         if graph_gather:state['meta']['collective_graph_shapes']=sorted(state['collective_graphs'])
         if representative:
@@ -483,6 +486,7 @@ def install(runtime_config=None):
                     add_sample(state,m,collective.last_profile,profile_route)
                 state['counts']['head_graph_replays']+=1
                 state['counts']['wire_collectives']+=1
+                if global_threshold:state['counts']['threshold_collectives']+=1
                 if ready:
                     if not eligible:raise RuntimeError('disabled rank cannot receive ready graph header')
                     p=collective.path;sampler=collective.sampler;x=p.x

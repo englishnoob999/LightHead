@@ -141,17 +141,22 @@ def _finish_query(Packet,Force,Count,Terminal,RowBad,Route,Stats, M:tl.constexpr
 
 class OptimizedQueryFallbackPath(QueryFallbackPath):
     def __init__(self,*args,query_mode,profile=False,seed_mode='native',**kwargs):
-        if query_mode not in ('hybrid_tiled','direct_tiled','direct_fused'):
+        if query_mode not in ('hybrid_tiled','direct_tiled','direct_fused','direct_fused_global'):
             raise ValueError('unknown optimized query path')
         super().__init__(*args,profile=profile,**kwargs)
         if seed_mode not in ('native','rowwise','rowwise_splitk'):raise ValueError('unknown seed projection')
         self.seed_mode=seed_mode
         self.seed_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(3)] if profile else None
         self.query_mode=query_mode
+        self.global_threshold=query_mode=='direct_fused_global'
+        if self.global_threshold and (self.dynamic or seed_mode!='native'):
+            raise ValueError('global threshold currently requires fixed requests and native seed')
+        self.threshold_group=None
+        self.head_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if profile else None
         self.optimized_query=True
         self.direct=query_mode.startswith('direct_')
         self.no_union_count=torch.full((1,),-1,device=self.x.device,dtype=torch.int32) if self.direct else None
-        self.fused=query_mode=='direct_fused'
+        self.fused=query_mode in ('direct_fused','direct_fused_global')
         # Fixed design parameters, not an autotune. Limit the live tile
         # to <=16K FP32 elements for usual hidden dimensions.
         bd=tr.next_power_of_2(self.d)
@@ -161,13 +166,21 @@ class OptimizedQueryFallbackPath(QueryFallbackPath):
         self.stats=torch.zeros(8,device=self.x.device,dtype=torch.int64)
         self.union_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(2)] if profile else None
 
+    def reduce_threshold(self,t,bad):
+        # Called only in the unconditional portion of the composite graph,
+        # never inside a CUDA IF or a rank-dependent predicate.
+        from .global_threshold import share_cutoff
+        share_cutoff(t,bad,self.force,self.threshold_group)
+
     def execute(self,if_body,warm=False):
         h,x,m,n,c=self.head,self.x,self.m,self.n,self.cap
         w=self.packet_cap;dev=x.device
         k=self.runtime_k if self.dynamic else self.fixed_k
         s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,rowwise=True,
                                runtime_k=k if self.dynamic else None,
-                               max_k=self.seed_count,if_body=if_body,seed_mode=self.seed_mode,seed_events=self.seed_events)
+                               max_k=self.seed_count,if_body=if_body,seed_mode=self.seed_mode,seed_events=self.seed_events,
+                               head_events=self.head_events,profile_counts=self.head_events is not None,
+                               threshold_reduce=self.reduce_threshold if self.global_threshold else None)
         self.state=s;row_bad=s['bad'];self.bad=row_bad
         packet=torch.zeros((m,w+1),device=dev,dtype=torch.int64)
         mb=tr.next_power_of_2(m);bd=tr.next_power_of_2(self.d)

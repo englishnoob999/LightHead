@@ -18,7 +18,8 @@ def summarize(state):
         out[key]={}
         for name,values in columns.items():
             a=sorted(values);n=len(a)
-            out[key][name]=dict(count=n,mean_us=sum(a)/n,p50_us=a[(n-1)//2],p95_us=a[max(0,math.ceil(.95*n)-1)])
+            suffix='count' if name.endswith('_count') else 'us'
+            out[key][name]={'count':n,'mean_'+suffix:sum(a)/n,'p50_'+suffix:a[(n-1)//2],'p95_'+suffix:a[max(0,math.ceil(.95*n)-1)]}
     return out
 
 

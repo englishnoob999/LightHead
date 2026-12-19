@@ -66,7 +66,7 @@ def collect(root,arm,baseline):
                     for m in z['qualified_ms']:
                         shape=rank['shapes'][str(m)]
                         union_sum+=shape.get('union_sum',0)
-                        union_steps+=shape.get('union_measured_steps',shape.get('local_steps',0) if z.get('tp2_query_mode') not in ('direct_tiled','direct_fused') else 0)
+                        union_steps+=shape.get('union_measured_steps',shape.get('local_steps',0) if z.get('tp2_query_mode') not in ('direct_tiled','direct_fused','direct_fused_global') else 0)
                         local_fused+=shape.get('rank_local_fused_rows',0);local_tiled+=shape.get('rank_local_tiled_rows',0)
                         local_terminal+=shape.get('rank_local_terminal_candidates',0);local_terminal_valid+=shape.get('rank_local_terminal_valid_rows',0)
                         local_head_rows+=shape.get('rank_local_head_rows',0)
@@ -85,9 +85,14 @@ def collect(root,arm,baseline):
             seed_rates=ref.setdefault('native_seed_rates',{})
             if seed_mode=='native':seed_rates[query_mode]=mean
             seed_reference=seed_rates.get(query_mode)
+        direct_ref=None
+        if ref is not None and query_mode in ('direct_fused','direct_fused_global') and seed_mode=='native':
+            if query_mode=='direct_fused':ref['direct_fused_rate']=mean
+            direct_ref=ref.get('direct_fused_rate')
         rows.append(dict(variant=arm,tp2_query_mode=query_mode,tp2_seed_mode=seed_mode,tp=len(diagnostics) if isinstance(diagnostics,list) else 1,c=c,speed_repeats=len(rates),stock_mean_tok_s=statistics.mean(stock_rates),
             mean_tok_s=mean,median_tok_s=statistics.median(rates),min_tok_s=min(rates),max_tok_s=max(rates),
             gain_vs_progressive_pct=100*(mean/ref['mean']-1) if ref is not None else None,
+            gain_vs_direct_fused_pct=100*(mean/direct_ref-1) if direct_ref is not None else None,
             gain_vs_native_seed_pct=100*(mean/seed_reference-1) if seed_reference is not None else None,
             gain_vs_own_stock_pct=100*(mean/statistics.mean(stock_rates)-1),
             fast_coverage_pct=100*fast/total if total else 0,
@@ -111,7 +116,7 @@ def main():
     p.add_argument('--batch-sizes',nargs='+',type=int,default=[1,2,4,8,16,32,64])
     p.add_argument('--high-bits',nargs='+',type=int,choices=range(3,9),default=[5,6,7,8],help='8 = direct INT8, no refinement')
     p.add_argument('--tp2-query-optimize',action='store_true',help='Compare legacy and optimized TP2 query rescoring with progressive')
-    p.add_argument('--tp2-query-modes',nargs='+',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused'],help='Select query variants for --tp2-query-optimize')
+    p.add_argument('--tp2-query-modes',nargs='+',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global'],help='Select query variants for --tp2-query-optimize')
     p.add_argument('--tp2-seed-optimize',action='store_true',help='Compare native gathered seed GEMM with rowwise and split-K seed projections (TP2)')
     p.add_argument('--tp2-seed-query-mode',choices=['hybrid_tiled','direct_tiled','direct_fused'],default=None)
     p.add_argument('--tp2-seed-modes',nargs='+',choices=['native','rowwise','rowwise_splitk'])
@@ -159,7 +164,11 @@ def main():
     arms=[('progressive',[])]
     if a.tp2_query_fallback_only:arms.append(('progressive_query_fallback',['--tp2-query-fallback']))
     if a.tp2_query_optimize:
-        for mode in dict.fromkeys(a.tp2_query_modes or ['legacy','hybrid_tiled','direct_tiled','direct_fused']):
+        modes=list(dict.fromkeys(a.tp2_query_modes or ['legacy','hybrid_tiled','direct_tiled','direct_fused']))
+        if 'direct_fused_global' in modes:
+            if 'direct_fused' in modes:modes.remove('direct_fused')
+            modes.insert(modes.index('direct_fused_global'),'direct_fused')
+        for mode in modes:
             name='progressive_query_fallback' if mode=='legacy' else 'progressive_query_'+mode
             arms.append((name,['--tp2-query-fallback','--tp2-query-mode',mode]))
     if a.tp2_seed_optimize:
