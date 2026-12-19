@@ -34,8 +34,9 @@ def test_digits(high_bits):
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA/Humming test')
 @pytest.mark.parametrize('high_bits',[4,5,6])
 @pytest.mark.parametrize('m',[1,2])
+@pytest.mark.parametrize('mode',['split','fused','persistent'])
 @torch.inference_mode()
-def test_cuda_graph_containment(high_bits,m):
+def test_cuda_graph_containment(high_bits,m,mode):
     import torch.nn.functional as F
     from lighthead.native.lt_backend.head import NativeRescoreHead
     from lighthead.bounds.directed.audit import audit_list, audit_stages
@@ -44,20 +45,21 @@ def test_cuda_graph_containment(high_bits,m):
     gen=torch.Generator(device=device).manual_seed(51)
     w=(torch.randn((4096,256),device=device,generator=gen)*.025).half()
     asset={'stats':{'original':{'norm':torch.ones(256)}}}
-    head=NativeRescoreHead(w,asset,f'split_int8_high{high_bits}')
+    from lighthead.core.metadata.split_variant import variant_name
+    head=NativeRescoreHead(w,asset,variant_name(high_bits,mode,32),ctas=8)
     # This smoke tests containment, NOT cuBLASLt descriptor qualification.
     head.bind_native(SimpleNamespace(m=m,linear=F.linear))
     x=torch.randn((m,256),device=device,generator=gen).half()
-    def check(st):
+    def check(st,k=20):
         ref=F.linear(x,w)
         assert bool(st['ok'].item())
         assert len(st['stages'])==2
         assert audit_list(st)==0
         assert bool((st['terminal']<=st['initial']).all())
-        for k,v in audit_stages(st,ref,20).items():
-            if not k.endswith('_count_sum'):
-                assert v==0,(k,v)
-        required=ref>=ref.topk(20,dim=1).values[:,-1:]
+        for name,v in audit_stages(st,ref,k).items():
+            if not name.endswith('_count_sum'):
+                assert v==0,(name,v)
+        required=ref>=ref.topk(k,dim=1).values[:,-1:]
         assert not bool((required&~st['mask']).any())
     # Match both candidate APIs used by diagnostic and dynamic serving.
     for run in (head.candidates,head.candidates_dynamic):
@@ -77,3 +79,37 @@ def test_cuda_graph_containment(high_bits,m):
             x.copy_((torch.randn(x.shape,device=device,generator=gen)*scale).half())
             g.replay()
             check(st)
+
+    # Zero input forces vocabulary-wide ties. No truncation is allowed.
+    x.zero_()
+    st=head.candidates(x,m*32,32,snapshots=True)
+    check(st)
+    assert bool(st['mask'].all()) and bool((st['terminal']==w.shape[0]-32).all())
+    # Exercise the pruned-bounds route used by greedy verification.
+    x.copy_(torch.randn(x.shape,device=device,generator=gen).half())
+    st=head.candidates_dynamic(x,m*32,32,rowwise=True,prune_bounds=True)
+    assert bool(st['ok'].all()) and audit_list(st)==0
+    ref=F.linear(x,w)
+    assert not bool(((ref>=ref.topk(20,dim=1).values[:,-1:])&~st['mask']).any())
+
+    if mode!='split':
+        # Large runtime K must use full initial lower-bound cutoff. Capture
+        # both flat paths if conditional CUDA graphs are available.
+        from lighthead.integration.graph_runtime.conditional import capture_if
+        k=torch.full((m,),20,device=device,dtype=torch.int32)
+        eager=lambda pred,body:body() if bool(pred.item()) else None
+        def dynamic(if_body):
+            return head.candidates_dynamic(x,m*32,32,snapshots=True,
+                runtime_k=k,max_k=64,if_body=if_body)
+        for value in (20,40,20,64):
+            k.fill_(value);check(dynamic(eager),value)
+        g=torch.cuda.CUDAGraph()
+        if hasattr(g,'begin_capture_to_if_node') and hasattr(g,'end_capture_to_conditional_node'):
+            side=torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):dynamic(lambda pred,body:body())
+            torch.cuda.current_stream().wait_stream(side);torch.cuda.synchronize()
+            with torch.cuda.graph(g):
+                st=dynamic(lambda pred,body:capture_if(g,pred,body))
+            for value in (20,40,20,64):
+                k.fill_(value);g.replay();check(st,value)
