@@ -322,6 +322,7 @@ def install(runtime_config=None):
                 print(f'[LightHead] Stock only: BF16 metadata rejected: {e}',flush=True);return None
             raise
         h.sample_k=opt['k'];del asset
+        plugin.LOADED['lighthead_runtime']['variant']=cfg['variant']
         if plan_digest(cfg['tuning_plan'])!=cfg['tuning_plan_sha']:raise RuntimeError('tuning plan changed')
         plans=load_plan(cfg['tuning_plan'],h,sha(cfg['asset']),cfg['variant'],cfg['batch_sizes'])
         if public:
