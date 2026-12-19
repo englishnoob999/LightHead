@@ -116,7 +116,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,terminal,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),rowwise,num_warps=4)
         stages=[(ml,mu,initial),(lo.clone(),hi.clone(),terminal.clone())] if snapshots else []
-        return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=terminal,terminal_lists=list(dst.unbind(0)),ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=terminal,terminal_lists=list(dst.unbind(0)),terminal_ids=dst,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
 
     def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None):
         m,d=x.shape;n=self.n;dev=x.device
@@ -189,7 +189,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         if (not 1<=self.sample_k<=seed_count<=min(n,256)
                 or not 1<=rows_per_seed_gemm<=m or seed_capacity<rows_per_seed_gemm*seed_count):
             raise ValueError('seed geometry')
-        if rowwise and runtime_k is not None:raise ValueError("rowwise screening requires a fixed K")
+        if rowwise and runtime_k is not None and max_k != seed_count:raise ValueError("rowwise screening requires K within the seed set")
         if prune_bounds and (runtime_k is not None or snapshots):raise ValueError("pruned bounds require a fixed cutoff and no snapshots")
         domain_bad=None
         if x.dtype==torch.bfloat16:
@@ -231,7 +231,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=ct if direct_int8 else torch.zeros_like(ct)
         mask=torch.empty_like(sm)
         initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,rowwise,mask,prune_bounds,STORE_CENTER=not direct_int8,num_warps=4,enable_fp_fusion=False)
-        if runtime_k is not None:
+        if runtime_k is not None and not rowwise:
             if if_body is None or not seed_count<=max_k<=n:raise ValueError('dynamic candidate geometry')
             from lighthead.bounds.screening.kernels import reemit_large
             def large_k():
@@ -279,4 +279,4 @@ class NativeRescoreHead(ProgressiveResidualHead):
         counts=torch.zeros_like(ct)
         validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),rowwise,num_warps=4)
-        return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)

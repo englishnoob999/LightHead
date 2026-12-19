@@ -48,10 +48,12 @@ def collect(root,arm,baseline):
         if arm=='progressive':
             ref=dict(workload=work,stock_tokens=stock_tokens,
                      tokens=read(file(speeds[0],'tokens.json')))
-        rates=[];fast=attempts=total=match=positions=0;statuses=[];diagnostic=[];union_sum=0;union_steps=0
+        rates=[];fast=attempts=total=match=positions=0;statuses=[];diagnostic=[];union_sum=0;union_steps=0;primary=rescue=dense=full=sampler_retry=0
         for j in speeds:
             detail=by[c,j['repeat']];z=read(file(j,'result.json'))
             rates.append(z['tok_s']);fast+=z['compact_fast_tokens'];attempts+=z['attempted_tokens'];total+=z['tokens']
+            primary+=z.get('primary_rows',z['compact_fast_tokens']);rescue+=z.get('sparse_rescue_rows',0)
+            dense+=z.get('dense_fallback_rows',0);full+=z.get('full_stock_rows',z['attempted_tokens']-z['compact_fast_tokens']);sampler_retry+=z.get('compact_sampler_rescue_rows',0)
             statuses.append(detail['status']);diagnostic.append(detail['diagnostic_status'])
             if ref is not None:
                 x,y=token_agreement(ref['tokens'],read(file(j,'tokens.json')));match+=x;positions+=y
@@ -80,6 +82,7 @@ def collect(root,arm,baseline):
             fast_coverage_pct=100*fast/total if total else 0,
             fallback_pct_of_attempted=100*(attempts-fast)/attempts if attempts else None,
             attempted_tokens=attempts,compact_fast_tokens=fast,total_tokens=total,
+            primary_rows=primary,sparse_rescue_rows=rescue,dense_fallback_rows=dense,full_stock_rows=full,compact_sampler_rescue_rows=sampler_retry,
             mean_packed_union=union_sum/union_steps if union_steps else None,
             token_match_vs_progressive_pct=100*match/positions if positions else None,
             stock_matches_progressive=(stock_tokens==ref['stock_tokens']) if ref is not None else None,
@@ -93,6 +96,7 @@ def main():
     p.add_argument('--tp',type=int,choices=[1,2],default=1)
     p.add_argument('--batch-sizes',nargs='+',type=int,default=[1,2,4,8,16,32,64])
     p.add_argument('--high-bits',nargs='+',type=int,choices=range(3,9),default=[5,6,7,8],help='8 = direct INT8, no refinement')
+    p.add_argument('--tp2-query-fallback-only',action='store_true',help='Compare progressive baseline against query-local rescue only (TP2)')
     p.add_argument('--modes',nargs='+',choices=['split','fused','persistent'],default=['split'])
     p.add_argument('--tiles',nargs='+',type=int,choices=[16,32,64,128],default=[32])
     p.add_argument('--input-len',type=int,default=128);p.add_argument('--output-len',type=int,default=512)
@@ -110,6 +114,7 @@ def main():
     p.add_argument('--audit',action='store_true',help='After each E2E arm run separate same-state full Head audit')
     p.add_argument('--assume-rn',action='store_true',required=True)
     a=p.parse_args()
+    if a.tp2_query_fallback_only and (a.tp!=2 or a.audit):p.error('query fallback matrix requires TP2 and no strict head audit')
     bs=sorted(set(a.batch_sizes));maximum=max(bs)
     if not 1<=min(bs)<=maximum<=64 or not 1<=a.sample_k<=a.seed_count<=256 or maximum*a.seed_count>2048:
         p.error('invalid batch/seed geometry')
@@ -129,7 +134,8 @@ def main():
         common+=['--'+k.replace('_','-'),str(getattr(a,k))]
     if a.workspace is not None:common+=['--workspace',a.workspace]
     arms=[('progressive',[])]
-    for b in sorted(set(a.high_bits)):
+    if a.tp2_query_fallback_only:arms.append(('progressive_query_fallback',['--tp2-query-fallback']))
+    for b in ([] if a.tp2_query_fallback_only else sorted(set(a.high_bits))):
         if b==8:
             arms.append((variant_name(8),['--split-int8-high-bits','8']))
             continue

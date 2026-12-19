@@ -24,7 +24,7 @@ def reset_counters(state):
     state['counts'].clear();state.pop('profile_samples',None)
     for shape in state['shapes'].values():
         for key in list(shape):
-            if key in ('audited','sparse','global_fast','global_fallback','sparse_global_fast','both_sparse_global_fast','compact_certified','candidate_native','union_sum','union_max','local_steps') or key.startswith(('sampler_route','sampler_reason','local_wire_','local_cutoff_','local_support_')):
+            if key in ('audited','sparse','global_fast','global_fallback','sparse_global_fast','both_sparse_global_fast','compact_certified','candidate_native','union_sum','union_max','local_steps','fast_rows','attempted_rows','primary_rows','sparse_rescue_rows','dense_fallback_rows','full_stock_rows','compact_sampler_rescue_rows') or key.startswith(('sampler_route','sampler_reason','local_wire_','local_cutoff_','local_support_')):
                 shape[key]=0
 
 
@@ -80,6 +80,9 @@ def install(runtime_config=None):
     single_gather=cfg.get('strategy') in SYNC
     if cfg.get('strategy')=='single_gather_graph' and ms!=[cfg['bench']['concurrency']]:raise RuntimeError('legacy collective graph requires exactly one configured M')
     profile=bool(cfg.get('profile',False))
+    query_fallback=bool(cfg.get('tp2_query_fallback',False))
+    if query_fallback and (not public or mode=='audit' or cfg.get('strategy')!='full_gather_graph' or cfg['variant']!='progressive_int5'):
+        raise ValueError('query fallback requires public progressive INT5 full_gather_graph speed mode')
     state=dict(runner=None,paths={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic),counts=Counter(),shapes={},bad=0,rank=None,meta={})
     def save():
         if state['rank'] is None or (public and not os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR')):return
@@ -172,7 +175,7 @@ def install(runtime_config=None):
             # the timed decode path; no rank-specific native sampler is used.
             import hashlib,triton
             props=torch.cuda.get_device_properties(w.device)
-            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'])
+            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],query_fallback=query_fallback)
             signature=hashlib.sha256(json.dumps(contract,sort_keys=True).encode()).digest()
             local=torch.tensor(list(signature),device=w.device,dtype=torch.uint8)
             peers=[torch.empty_like(local) for _ in range(2)]
@@ -319,8 +322,13 @@ def install(runtime_config=None):
                 path.stats.zero_();paths[m]=path
                 continue
             width,support=packet_geometry(cfg['strategy'],cap,opt['k'],cfg.get('wire_capacity',32))
-            h.bind_native(b);path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,cfg['policy'],rank=rank,packet_topk=opt['k'] if cfg['strategy'] in ('single_gather','single_gather_graph','representative','local_topk') else None,packet_support=width if support else None,graph=not graph_gather,dynamic=dynamic)
-            sampler=DeferredSampler(m,n,path.packet_cap,w.device,opt['k'],opt['p'],opt['temperature'],self.sampler.use_fp64_gumbel,sync_rows=(m if graph_gather else max(ms)) if single_gather else None,graph=not graph_gather,sync_allow_pad=single_gather and (support or cfg['strategy'].startswith('full_gather')),dynamic=dynamic) if not representative or rank==0 else None
+            h.bind_native(b)
+            if query_fallback:
+                from .query_fallback import QueryFallbackPath
+                path=QueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile)
+            else:
+                path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,cfg['policy'],rank=rank,packet_topk=opt['k'] if cfg['strategy'] in ('single_gather','single_gather_graph','representative','local_topk') else None,packet_support=width if support else None,graph=not graph_gather,dynamic=dynamic)
+            sampler=DeferredSampler(m,n,path.packet_cap,w.device,opt['k'],opt['p'],opt['temperature'],self.sampler.use_fp64_gumbel,sync_rows=(m if graph_gather else max(ms)) if single_gather else None,graph=not graph_gather,sync_allow_pad=single_gather and (support or cfg['strategy'].startswith('full_gather')),dynamic=dynamic,query_fallback=query_fallback) if not representative or rank==0 else None
             samplers[m]=sampler
             if graph_gather:
                 collective=CollectiveHeadGraph(path,sampler,state['graph_group'],profile=profile)
@@ -370,6 +378,8 @@ def install(runtime_config=None):
         if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra
         state.update(paths=paths,samplers=samplers,shapes=shapes,stock=stock,head=h,lib=lib,n=n,s=s)
         state['meta'].update(ready=True,local_n=s,padded_n=padded,additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,temperature_cases=temp_cases,profiler_qualification=mode=='audit' and not public,isolated_qualification=public,caps={str(m):p.cap for m,p in paths.items()},tuned_configs=configs,strategy=cfg.get('strategy'),packet_caps={str(m):p.packet_cap for m,p in paths.items()},packet_bytes={str(m):(16*(m if graph_gather else max(ms))*(p.packet_cap+4) if single_gather else 16*m*(p.packet_cap+1)) for m,p in paths.items()},sync_contract=state.get('sync_contract'),normal_collectives=2 if representative else 1 if single_gather else 3,normal_host_decisions=1 if single_gather or representative else 2);
+        state['meta']['tp2_query_fallback']=query_fallback
+        if query_fallback:state['meta']['query_fallback_contract']='relaxed_fp16_and_cutoff_ties'
         if graph_gather:state['meta']['collective_graph_shapes']=sorted(state['collective_graphs'])
         if representative:
             state['meta'].update(representative_rank=0,sampler_graphs=sorted(m for m,sm in samplers.items() if sm is not None),local_graphs=sorted(paths),packet_bytes={str(m):16*(1+max(ms)*(opt['k']+1)) for m in ms},remote_gather_bytes=8*(1+max(ms)*(opt['k']+1)),broadcast_bytes=8*(max(ms)+2))
@@ -413,7 +423,7 @@ def install(runtime_config=None):
         if dynamic and p is None:
             return old_runner(self,h,ib,grammar_output)
         inds=ib.logits_indices;mapping=ib.expanded_idx_mapping;seeds=s.sampling_states.seeds.gpu;positions=ib.positions
-        eligible=(p is not None and (not public or bool(s.use_fp64_gumbel)==state['samplers'][m].fp64) and allowed(s,ib,grammar_output,self,opt,mod.Sampler,m,p.cap if dynamic else None) and h.ndim==2 and h.shape[-1]==p.d and h.dtype==p.x.dtype and h.device==p.x.device and inds.numel()==m and mapping.numel()==m and h.is_contiguous() and all(z.ndim==1 and z.is_contiguous() and z.device==h.device and z.dtype in (torch.int32,torch.int64) for z in (inds,mapping,seeds,positions)))
+        eligible=(p is not None and (not public or bool(s.use_fp64_gumbel)==state['samplers'][m].fp64) and allowed(s,ib,grammar_output,self,opt,mod.Sampler,m,(p.seed_count if query_fallback else p.cap) if dynamic else None) and h.ndim==2 and h.shape[-1]==p.d and h.dtype==p.x.dtype and h.device==p.x.device and inds.numel()==m and mapping.numel()==m and h.is_contiguous() and all(z.ndim==1 and z.is_contiguous() and z.device==h.device and z.dtype in (torch.int32,torch.int64) for z in (inds,mapping,seeds,positions)))
         if representative:
             transport=state['representative'];sampler=state['samplers'].get(m)
             if eligible:
@@ -448,7 +458,11 @@ def install(runtime_config=None):
                 ready,route,local_sparse,union=collective.replay(eligible,h,inds,seeds,mapping,positions,states=s.sampling_states if dynamic else None)
                 if profile and mode=='speed' and ready:
                     from .profiling import add_sample
-                    add_sample(state,m,collective.last_profile,route)
+                    profile_route=route
+                    if query_fallback and route==0:
+                        _,rescued,dense,_=collective.last_row_counts
+                        profile_route='query_dense' if dense else 'query_sparse_rescue' if rescued else 0
+                    add_sample(state,m,collective.last_profile,profile_route)
                 state['counts']['head_graph_replays']+=1
                 state['counts']['wire_collectives']+=1
                 if ready:
@@ -512,6 +526,20 @@ def install(runtime_config=None):
             stats['global_fallback']+=1
         else:
             stats['global_fast']+=1;stats['both_sparse_global_fast']+=int(sparse_ranks==2);stats['compact_certified']=stats.get('compact_certified',0)+int(cert_votes==2);stats['candidate_native']=stats.get('candidate_native',0)+int(native_votes==2)
+        if query_fallback:
+            # Both ranks decoded identical row statuses from the one gather.
+            # A late malformed packet still uses Stock for the whole batch.
+            primary,rescue,dense,sampler_retry=collective.last_row_counts
+            if not fallback and primary+rescue+dense!=m:
+                raise RuntimeError('query fallback row accounting mismatch')
+            for key,value in (
+                ('attempted_rows',m),('primary_rows',0 if fallback else primary),
+                ('sparse_rescue_rows',0 if fallback else rescue),
+                ('dense_fallback_rows',0 if fallback else dense),
+                ('fast_rows',0 if fallback else primary+rescue),
+                ('full_stock_rows',m if fallback else 0),
+                ('compact_sampler_rescue_rows',0 if fallback else sampler_retry)):
+                stats[key]=stats.get(key,0)+value
         if dynamic and fallback:
             return old_runner(self,hidden_states,ib,grammar_output)
         if profile and mode=='speed' and graph_gather and fallback:

@@ -66,6 +66,12 @@ def options(tp, max_m=None, *, decode_widths=None):
         if not diag or tp!=1 or mode!='speed':
             raise ValueError('full head audit requires TP1 diagnostic speed path')
         cfg['dev_full_audit']=True
+    query_fallback=os.getenv('LIGHTHEAD_TP2_QUERY_FALLBACK','0')
+    if query_fallback not in ('0','1'):raise ValueError('LIGHTHEAD_TP2_QUERY_FALLBACK must be 0 or 1')
+    if query_fallback=='1':
+        if tp!=2 or speculative or split_bits is not None:
+            raise ValueError('query fallback currently requires TP2 non-speculative progressive INT5')
+        cfg['tp2_query_fallback']=True
     if tp==2:
         # Match the measured reference full-gather geometry by default. Keep
         # adaptive capacity available as an explicit performance experiment.

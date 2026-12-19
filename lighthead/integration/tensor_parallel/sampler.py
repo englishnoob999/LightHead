@@ -13,8 +13,10 @@ from .packet import encode
 from .wire import decode_into
 
 class DeferredSampler(BatchSampler):
-    def __init__(self,m,n,local_cap,device,topk,p,temp,fp64=False,sync_rows=None,graph=True,sync_allow_pad=False,dynamic=False):
+    def __init__(self,m,n,local_cap,device,topk,p,temp,fp64=False,sync_rows=None,graph=True,sync_allow_pad=False,dynamic=False,query_fallback=False):
         super().__init__(m,n,2*local_cap,device,topk,p,temp,fp64,dynamic=dynamic)
+        self.query_fallback=query_fallback
+        self.row_kind=torch.zeros(m,device=device,dtype=torch.int32) if query_fallback else None
         self.local_cap=local_cap;self.sync_rows=sync_rows;self.sync_rank_major=False;self.sync_allow_pad=sync_allow_pad
         if sync_rows is not None and (local_cap<topk or (not sync_allow_pad and local_cap!=topk) or sync_rows<m):raise ValueError("sync mode requires valid fixed-width wire")
         # Valid warm-up packet to compile candidate fallback safely (no duplicate IDs).
@@ -39,8 +41,11 @@ class DeferredSampler(BatchSampler):
             self.head_good=decode_into(self.packet,self.keys,self.scaled,self.n,self.local_cap)
         else:
             from .sync_kernels import decode_sync
-            self.head_good,self.sync_ready=decode_sync(self.packet,self.keys,self.scaled,self.seeds,self.pos,self.n,self.local_cap,rank_major=self.sync_rank_major,topk=self.k,allow_pad=self.sync_allow_pad,params=(self.K,self.P,self.temperature) if self.dynamic else None)
+            self.head_good,self.sync_ready=decode_sync(self.packet,self.keys,self.scaled,self.seeds,self.pos,self.n,self.local_cap,rank_major=self.sync_rank_major,topk=self.k,allow_pad=self.sync_allow_pad,params=(self.K,self.P,self.temperature) if self.dynamic else None,row_kind=self.row_kind)
         self.certify_and_draw(self.keys,self.head_good)
+        if self.query_fallback:
+            self.finish_query_sampler(if_body)
+            return
         if self.sync_rows is not None:
             # Shared deterministic certificate only: an inconclusive top-p
             # cutoff goes to full Stock, never rank-local native route voting.
@@ -57,6 +62,25 @@ class DeferredSampler(BatchSampler):
             split=((vs[:,1:]==vs[:,:-1])&torch.isfinite(vs[:,1:])&(kept[:,1:]!=kept[:,:-1])).any()
             self.route.copy_(torch.where(split,2,1))
         if_body(self.head_good&(self.reason==1).any()&(self.reason!=4).all(),candidate)
+    def finish_query_sampler(self,if_body):
+        # The packet already has a complete value-top-k up to tie breaking.
+        # For inconclusive top-p only, filter the compact values (FP32).
+        # Retain upstream Gumbel with original global vocabulary IDs.
+        from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+        from .sync_kernels import select_route
+        retry=self.reason==1
+        self.query_sampler_retry=retry
+        def compact_retry():
+            vals=apply_top_k_top_p_pytorch(self.scaled.clone(),self.K,self.P,allow_cpu_sync=False).contiguous()
+            threshold=torch.full_like(self.threshold,-torch.inf)
+            b=tr.next_power_of_2(self.cap)
+            if self.dynamic:
+                sample_rows[(self.m,)](vals,self.keys,threshold,retry,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,self.temperature,True,num_warps=4)
+            else:
+                sample_rows[(self.m,)](vals,self.keys,threshold,retry,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,num_warps=4)
+        if_body(self.head_good&retry.any()&(self.reason!=4).all(),compact_retry)
+        select_route[(1,)](self.head_good,self.good|retry,self.reason,self.route,self.m,tr.next_power_of_2(self.m),num_warps=1)
+
     def run(self,packet,seeds=None,pos=None):
         self.packet.copy_(packet)
         if self.sync_rows is None:

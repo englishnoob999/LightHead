@@ -25,7 +25,7 @@ def attach(Packet, Seeds, Mapping, Positions, Indices, Out, Enabled,
 
 @tr.jit
 def unpack(Packet,Keys,Values,Seeds,Pos,Bad,NotReady,
-           N:tl.constexpr,K:tl.constexpr,M:tl.constexpr,B:tl.constexpr,RANK_MAJOR:tl.constexpr,TOPK:tl.constexpr,ALLOW_PAD:tl.constexpr,DYNAMIC:tl.constexpr=False):
+           N:tl.constexpr,K:tl.constexpr,M:tl.constexpr,B:tl.constexpr,RANK_MAJOR:tl.constexpr,TOPK:tl.constexpr,ALLOW_PAD:tl.constexpr,DYNAMIC:tl.constexpr=False, RowKind=None, QUERY:tl.constexpr=False):
     r=tl.program_id(0);j=tl.arange(0,B);w=K+4+(3 if DYNAMIC else 0)
     if RANK_MAJOR:
         base=Packet+r*w;rank_stride=M*w
@@ -50,11 +50,16 @@ def unpack(Packet,Keys,Values,Seeds,Pos,Bad,NotReady,
     # Full/support wires may contain sentinel padding, but each shard must
     # still contain at least TOPK valid candidates.
     valid=(key>=rnk*(N//2))&(key<(rnk+1)*(N//2))&(tl.abs(v)<float('inf'))
+    if QUERY:
+        status_ok=(status>=1)&(status<=3)
+        kind=tl.max(tl.where(active,status,0),0)
+        tl.store(RowKind+r,kind.to(tl.int32))
+    else:status_ok=status==1
     if ALLOW_PAD:
         pad=(key==N)&(v==-float('inf'))
-        wellformed=(tl.sum((active&(rnk==0)&valid).to(tl.int32),0)>=required)&(tl.sum((active&(rnk==1)&valid).to(tl.int32),0)>=required)&(tl.sum((active&((status!=1)|~(valid|pad))).to(tl.int32),0)==0)
+        wellformed=(tl.sum((active&(rnk==0)&valid).to(tl.int32),0)>=required)&(tl.sum((active&(rnk==1)&valid).to(tl.int32),0)>=required)&(tl.sum((active&((~status_ok)|~(valid|pad))).to(tl.int32),0)==0)
     else:
-        wellformed=tl.sum((active&((status!=1)|~valid)).to(tl.int32),0)==0
+        wellformed=tl.sum((active&((~status_ok)|~valid)).to(tl.int32),0)==0
     if (~ready)|~wellformed:
         tl.atomic_or(Bad,1,sem='relaxed')
     tl.store(Keys+r*2*K+j,tl.where(valid,key,N).to(tl.int32),active)
@@ -69,12 +74,12 @@ def attach_metadata(packet,seeds,mapping,positions,indices,out,enabled=None,para
     return out
 
 
-def decode_sync(packet,keys,values,seeds,pos,n,k,rank_major=False,topk=None,allow_pad=False,params=None):
+def decode_sync(packet,keys,values,seeds,pos,n,k,rank_major=False,topk=None,allow_pad=False,params=None,row_kind=None):
     m=keys.shape[0];w=k+4+(3 if params is not None else 0)
     if rank_major and tuple(packet.shape)!=(2*m,w):raise ValueError('rank-major packet geometry')
     bad=torch.zeros((),device=packet.device,dtype=torch.int32)
     not_ready=torch.zeros_like(bad)
-    unpack[(m,)](packet,keys,values,seeds,pos,bad,not_ready,n,k,m,tr.next_power_of_2(2*k),rank_major,k if topk is None else topk,allow_pad,params is not None,num_warps=4)
+    unpack[(m,)](packet,keys,values,seeds,pos,bad,not_ready,n,k,m,tr.next_power_of_2(2*k),rank_major,k if topk is None else topk,allow_pad,params is not None,row_kind if row_kind is not None else bad,row_kind is not None,num_warps=4)
     return bad==0,not_ready==0
 
 
@@ -99,3 +104,14 @@ def pack_decision(Ready,Route,LocalRoute,Union,Out):
 def decision(ready,route,local_route,union,out):
     pack_decision[(1,)](ready,route,local_route,union,out,num_warps=1)
     return out
+
+@tr.jit
+def _query_counts(Kind, Retry, Out, M:tl.constexpr,B:tl.constexpr):
+    r=tl.arange(0,B);kind=tl.load(Kind+r,r<M,0)
+    retry=tl.load(Retry+r,r<M,False)
+    for i in tl.static_range(1,4):
+        tl.store(Out+3+i,tl.sum(((r<M)&(kind==i)).to(tl.int32),0))
+    tl.store(Out+7,tl.sum(retry.to(tl.int32),0))
+
+def query_counts(kind,retry,out):
+    _query_counts[(1,)](kind,retry,out,kind.numel(),tr.next_power_of_2(kind.numel()),num_warps=1)

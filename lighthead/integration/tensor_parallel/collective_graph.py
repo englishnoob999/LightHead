@@ -38,7 +38,8 @@ class CollectiveHeadGraph:
         self.rank_major=torch.empty((2*m,self.width),device=dev,dtype=torch.int64)
         sampler.packet=self.rank_major;sampler.sync_rank_major=True
         if self.dynamic:path.runtime_k=sampler.K
-        self.readback=torch.empty(4,device=dev,dtype=torch.int32)
+        self.query_fallback=getattr(path,'row_fallback',False)
+        self.readback=torch.empty(8 if self.query_fallback else 4,device=dev,dtype=torch.int32)
         self.graph=torch.cuda.CUDAGraph()
         self.events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if profile else None
         self.profile_start=torch.cuda.Event(enable_timing=True) if profile else None
@@ -69,6 +70,9 @@ class CollectiveHeadGraph:
         s.execute_deferred(if_body)
         if self.events:self.events[4].record()
         decision(s.sync_ready,s.route,p.route,p.packed_count,self.readback)
+        if self.query_fallback:
+            from .sync_kernels import query_counts
+            query_counts(s.row_kind,s.query_sampler_retry,self.readback)
         if self.events:self.events[5].record()
 
     def replay(self,eligible,hidden=None,indices=None,seeds=None,mapping=None,positions=None,*,force_local=False,states=None):
@@ -95,6 +99,12 @@ class CollectiveHeadGraph:
             t3=perf_counter();e=self.events
             self.last_profile=dict(zip(('local_head_gpu','metadata_gpu','nccl_gpu','sampler_gpu','decision_gpu'),(a.elapsed_time(b)*1000 for a,b in zip(e,e[1:]))))
             self.last_profile.update(graph_gpu=e[0].elapsed_time(e[-1])*1000,pre_graph_gpu=self.profile_start.elapsed_time(e[0])*1000,head_span_gpu=self.profile_start.elapsed_time(e[-1])*1000,stage_host=(t1-t0)*1e6,replay_host=(t2-t1)*1e6,readback_wait_host=(t3-t2)*1e6,total_host=(t3-t0)*1e6)
+        if self.query_fallback:
+            if self.events:
+                qe=self.path.query_events
+                self.last_profile.update({name:a.elapsed_time(b)*1000 for name,a,b in zip(('query_primary_gpu','query_sparse_rescue_gpu','query_dense_fallback_gpu'),qe,qe[1:])})
+            self.last_row_counts=result[4:]
+            return result[:4]
         return result
 
     def packet_for_audit(self):
