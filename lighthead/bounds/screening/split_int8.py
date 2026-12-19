@@ -1,7 +1,7 @@
 """One packed low-digit correction with directed bounds."""
 import triton as tr
 import triton.language as tl
-from lighthead.bounds.directed.kernels import au, ad, mu, md, finite
+from lighthead.bounds.directed.kernels import au, ad, mu, md, finite, inverse_cell
 
 @tr.jit
 def refine_split_int8(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,NextIds,NextCount,Bad,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,CTA:tl.constexpr,ROW_BAD:tl.constexpr=False):
@@ -44,3 +44,65 @@ def refine_split_int8(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,NextIds,NextCount,Ba
                 else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
         else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
 
+
+@tr.jit
+def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,TILE:tl.constexpr,ROW_BAD:tl.constexpr,PRUNE:tl.constexpr):
+    t=tl.program_id(1)
+    i=tl.program_id(0)*TILE+tl.arange(0,TILE)
+    g=tl.arange(0,G);j=tl.arange(0,B);idx=t*N+i
+    c=tl.load(C+idx,i<N,0).to(tl.float32)
+    qn=tl.load(QN+i,i<N,0);wn=tl.load(WN+i,i<N,0)
+    hn=tl.load(HN+t);a=tl.load(A+t*NG+g,g<NG,0)
+    stock=mu(mu(hn,wn),ACC)
+    e=au(mu(mu(hn,qn),ACC),inverse_cell(c,C.dtype.element_ty))
+    zl=ad(c,-e);zh=au(c,e)
+    rr=tl.load(R0+i[:,None]*NG+g[None,:],(i[:,None]<N)&(g[None,:]<NG),0)
+    total=au(tl.reduce(mu(rr,a[None,:]),1,au),stock)
+    l=ad(zl,-total).to(tl.float16,fp_downcast_rounding="rtne").to(tl.float32)
+    u=au(zh,total).to(tl.float16,fp_downcast_rounding="rtne").to(tl.float32)
+    ok=finite(zl)&finite(zh)&finite(l)&finite(u)&(l<=u)
+    if tl.sum(((i<N)&~ok).to(tl.int32),0)>0:
+        tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
+    seed=tl.load(SM+idx,i<N,1).to(tl.int1)
+    threshold=tl.load(T+t)
+    keep=(i<N)&~seed&((u>=threshold)|~ok)
+    nk=tl.sum(keep.to(tl.int32),0)
+    if nk>0:
+        tl.atomic_add(Initial+t,nk,sem='relaxed')
+    live=(i<N)&(keep|seed) if PRUNE else i<N
+    if PRUNE:
+        tl.store(Live+idx,live,i<N)
+    # Non-survivors need no refinement; write their final bounds once.
+    done=live&~keep
+    tl.store(ZL+idx,zl,done);tl.store(ZH+idx,zh,done)
+    tl.store(L+idx,l,done);tl.store(U+idx,u,done)
+    if nk>0:
+        h=tl.load(H+t*D+j,j<D,0).to(tl.float32)
+        for step in range(nk):
+            r=tl.min(tl.where(keep,i,2147483647),0).to(tl.int64)
+            selected=i==r
+            z0=tl.sum(tl.where(selected,zl,0.),0)
+            z1=tl.sum(tl.where(selected,zh,0.),0)
+            l0=tl.sum(tl.where(selected,l,0.),0)
+            u0=tl.sum(tl.where(selected,u,0.),0)
+            bit=j*BITS;off=bit//8;stride=D*BITS//8
+            b0=tl.load(P+r*stride+off,j<D,0).to(tl.int32)
+            b1=tl.load(P+r*stride+off+1,(j<D)&(off+1<stride),0).to(tl.int32)
+            code=((b0|(b1<<8))>>(bit%8))&((1<<BITS)-1)
+            sc=tl.load(S+r*(D//QG)+j//QG,j<D,0).to(tl.float32)
+            v=(code-(1<<(BITS-1))).to(tl.float32)*sc*(1.0/(1<<BITS))
+            z0=ad(z0,tl.reduce(md(h,v),0,ad));z1=au(z1,tl.reduce(mu(h,v),0,au))
+            rad=tl.reduce(mu(a,tl.load(R+r*NG+g,g<NG,0)),0,au)
+            bound=au(rad,mu(mu(hn,tl.load(WN+r)),ACC))
+            ll=ad(z0,-bound).to(tl.float16,fp_downcast_rounding="rtne").to(tl.float32)
+            uu=au(z1,bound).to(tl.float16,fp_downcast_rounding="rtne").to(tl.float32)
+            l0=tl.maximum(l0,ll);u0=tl.minimum(u0,uu)
+            good=finite(z0)&finite(z1)&finite(ll)&finite(uu)&(l0<=u0)
+            if ~good:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
+            p=t*N+r
+            tl.store(ZL+p,z0);tl.store(ZH+p,z1);tl.store(L+p,l0);tl.store(U+p,u0)
+            if (u0>=threshold)|~good:
+                dst=tl.atomic_add(Count+t,1,sem='relaxed')
+                if (dst>=0)&(dst<N):tl.store(Ids+t*N+dst,r.to(tl.int32))
+                else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
+            keep=keep&~selected
