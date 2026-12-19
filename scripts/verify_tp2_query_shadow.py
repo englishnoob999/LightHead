@@ -34,7 +34,7 @@ def main():
     out=a.out.resolve();out.mkdir(parents=True,exist_ok=False)
     rows=[];jobs=[]
     def save(complete=False):
-        write(out/'manifest.json',dict(complete=complete,diagnostic_only=True,same_state_native=True,jobs=jobs))
+        write(out/'manifest.json',dict(complete=complete,diagnostic_only=True,same_state_native=True,same_state_topk_audit=True,jobs=jobs))
         if rows:csvwrite(out/'shadow_accuracy.csv',rows)
     save()
     for settings,bank in workloads:
@@ -53,7 +53,7 @@ def main():
         jobs.append(dict(c=c,path=str(folder.relative_to(out)),returncode=rc));save()
         if rc:raise RuntimeError(f'query shadow worker failed: {folder}/worker.log')
         z=json.loads((folder/'result.json').read_text())
-        if not (z.get('same_state_native') and z.get('diagnostic_only') and z.get('complete') and 'tok_s' not in z):
+        if not (z.get('same_state_native') and z.get('same_state_topk_audit') and z.get('diagnostic_only') and z.get('complete') and 'tok_s' not in z):
             raise RuntimeError('invalid or timed shadow result')
         row=dict(c=c,query_mode=settings['tp2_query_mode'],seed_mode=settings['tp2_seed_mode'],total_tokens=z['tokens'],
                  attempted_rows=z['attempted_rows'],full_stock_rows=z['full_stock_rows'],
@@ -63,11 +63,22 @@ def main():
                  native_not_in_packet=z['shadow_native_not_in_packet'],
                  reference_rank_disagreements=z['shadow_ref_rank_bad'],
                  actual_rank_disagreements=z['shadow_actual_rank_bad'])
+        row.update(topk_audit_pass=z['shadow_topk_audit_pass'])
+        row.update({name.removeprefix('shadow_'):z[name] for name in (
+            'shadow_topk_checked_rows','shadow_topk_id_missing','shadow_topk_id_missing_rows',
+            'shadow_topk_strict_missing','shadow_topk_strict_missing_rows',
+            'shadow_topk_tie_shortfall','shadow_topk_tie_shortfall_rows',
+            'shadow_topk_cutoff_ties_missing','shadow_topk_cutoff_ties_missing_rows',
+            'shadow_packet_topk_wrong_rows','shadow_packet_invalid_rows',
+            'shadow_reference_invalid_rows','shadow_mask_checked_rank_rows',
+            'shadow_mask_missing','shadow_mask_missing_rows','shadow_threshold_violation_rows',
+            'shadow_retained_logits','shadow_retained_logit_bit_mismatch',
+            'shadow_retained_logit_value_mismatch','shadow_logit_max_abs_error')})
         rows.append(row);save()
         print(row,flush=True)
     save(True)
     print('Same-state shadow results:',out/'shadow_accuracy.csv',flush=True)
-    return 2 if any(r['mismatched_rows'] for r in rows) else 0
+    return 2 if any(r['mismatched_rows'] or not r['topk_audit_pass'] for r in rows) else 0
 
 
 if __name__=='__main__':raise SystemExit(main())

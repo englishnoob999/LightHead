@@ -24,7 +24,7 @@ def reset_counters(state):
     state['counts'].clear();state.pop('profile_samples',None)
     for shape in state['shapes'].values():
         for key in list(shape):
-            if key in ('audited','sparse','global_fast','global_fallback','sparse_global_fast','both_sparse_global_fast','compact_certified','candidate_native','union_sum','union_max','local_steps','union_measured_steps','shadow_checked_rows','shadow_mismatch_rows','shadow_native_not_in_packet','shadow_ref_rank_bad','shadow_actual_rank_bad','fast_rows','attempted_rows','primary_rows','sparse_rescue_rows','dense_fallback_rows','full_stock_rows','compact_sampler_rescue_rows') or key.startswith(('sampler_route','sampler_reason','local_wire_','local_cutoff_','local_support_','rank_local_')):
+            if key in ('audited','sparse','global_fast','global_fallback','sparse_global_fast','both_sparse_global_fast','compact_certified','candidate_native','union_sum','union_max','local_steps','union_measured_steps','shadow_checked_rows','shadow_mismatch_rows','shadow_native_not_in_packet','shadow_ref_rank_bad','shadow_actual_rank_bad','fast_rows','attempted_rows','primary_rows','sparse_rescue_rows','dense_fallback_rows','full_stock_rows','compact_sampler_rescue_rows') or key.startswith(('sampler_route','sampler_reason','local_wire_','local_cutoff_','local_support_','rank_local_','shadow_')):
                 shape[key]=0
 
 
@@ -490,7 +490,7 @@ def install(runtime_config=None):
                 if ready:
                     if not eligible:raise RuntimeError('disabled rank cannot receive ready graph header')
                     p=collective.path;sampler=collective.sampler;x=p.x
-                    gathered_sync=collective.packet_for_audit() if mode=='audit' else None;token=sampler.token.clone()
+                    gathered_sync=collective.packet_for_audit() if mode=='audit' or query_shadow else None;token=sampler.token.clone()
             else:
                 # No eligibility collective: every runner invocation uses exactly
                 # the same shape, including prefill, unsupported requests and M.
@@ -599,6 +599,12 @@ def install(runtime_config=None):
             counts=torch.stack((different.sum(),(a[2].bool()|b[2].bool()).sum(),ref_bad.sum(),actual_bad.sum())).tolist()
             for name,value in zip(('shadow_checked_rows','shadow_mismatch_rows','shadow_native_not_in_packet','shadow_ref_rank_bad','shadow_actual_rank_bad'),(m,*counts)):
                 stats[name]=stats.get(name,0)+value
+            # Full global top-k and raw packet audit, separate from the
+            # sampled token comparison. The production route is unchanged.
+            from .query_shadow_audit import audit_packet,merge_stats
+            raw_packet=payload(gathered_sync,m,p.packet_cap)
+            audit=audit_packet(ref,raw_packet,sampler.keys,opt['k'],p.packet_cap,state['rank'],p.state,get_tp_group().device_group)
+            merge_stats(stats,audit)
         if mode=='audit':
             st=p.state;rank=state['rank'];local_ref=state['stock'](x);actual_shard=ref[:,rank*state['s']:(rank+1)*state['s']].contiguous();sparse=int(p.route.item())==1
             kth=local_ref.topk(opt['k'],dim=1).values[:,-1:];seed=local_ref.gather(1,st['seed']);rf=local_ref.float();glob_k=ref.topk(opt['k'],dim=1).values[:,-1:];keep=ref>=glob_k

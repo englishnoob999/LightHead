@@ -214,10 +214,16 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
         result.update({key:sum(v[key] for v in coverage.values()) for key in fields})
     if tp==2 and a.get('tp2_query_shadow'):
         shadow_fields=('shadow_checked_rows','shadow_mismatch_rows','shadow_native_not_in_packet','shadow_ref_rank_bad','shadow_actual_rank_bad')
-        shadow=[{key:sum(rank['shapes'][str(m)].get(key,0) for m in shapes) for key in shadow_fields} for rank in d]
+        from lighthead.integration.tensor_parallel.query_shadow_audit import FIELDS,MAX_FIELDS,FAIL_FIELDS
+        shadow_fields+=FIELDS
+        shadow=[{key:(max if key in MAX_FIELDS else sum)(rank['shapes'][str(m)].get(key,0) for m in shapes) for key in shadow_fields} for rank in d]
         if shadow[0]!=shadow[1] or shadow[0]['shadow_checked_rows']!=attempts-result['full_stock_rows'] or not shadow[0]['shadow_checked_rows']:
             raise RuntimeError('TP2 query shadow coverage incomplete')
+        if shadow[0]['shadow_topk_checked_rows']!=shadow[0]['shadow_checked_rows']:
+            raise RuntimeError('TP2 full top-k shadow coverage incomplete')
         result.update(shadow[0]);result['same_state_native']=True
+        result['same_state_topk_audit']=True
+        result['shadow_topk_audit_pass']=not any(shadow[0][key] for key in FAIL_FIELDS)
         result['shadow_token_match_pct']=100*(1-result['shadow_mismatch_rows']/result['shadow_checked_rows'])
     if a.get('audit_head'):result.update(head_audited_tokens=audited,head_audit_bad=counts.get('lighthead_runtime_bad',0))
     if not (cfg.get('trace') or verify):
