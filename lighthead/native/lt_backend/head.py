@@ -17,6 +17,17 @@ from lighthead.core.metadata.kernels import group_norm,seed_interval,refine_thre
 from lighthead.core.metadata.head import ProgressiveResidualHead
 
 class NativeRescoreHead(ProgressiveResidualHead):
+    def __init__(self,w,asset,variant,group=256,grid=9,iters=3,ctas=512,base_mode='humming',pipeline='optimized',warps=4,seed_tile=1024,initial_capacity=None,seed_backend='hierarchical'):
+        import re
+        match=re.fullmatch(r'split_int8_high([3-7])',variant)
+        if match:
+            if base_mode!='humming' or initial_capacity is not None:
+                raise ValueError('split INT8 requires Native Humming and unbounded initial list')
+            from lighthead.core.metadata.split_int8 import initialize_split
+            initialize_split(self,w,asset,int(match[1]),group,ctas,warps,seed_backend)
+        else:
+            super().__init__(w,asset,variant,group,grid,iters,ctas,base_mode,pipeline,warps,seed_tile,initial_capacity,seed_backend)
+
     def bind_native(self,backend):
         if not hasattr(self,'_native_by_m'):self._native_by_m={}
         if backend.m in self._native_by_m:raise RuntimeError('duplicate native plan')
@@ -68,7 +79,13 @@ class NativeRescoreHead(ProgressiveResidualHead):
         initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,num_warps=4,enable_fp_fusion=False)
         initial=ct.clone();stages=[]
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
-        if self.pipeline=='split':
+        if getattr(self,'split_bits',None) is not None:
+            from lighthead.bounds.screening.split_int8 import refine_split_int8
+            p,s,r,_,b,_mul=self.planes[0]
+            refine_split_int8[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,num_warps=self.warps,enable_fp_fusion=False)
+            src,ct=dst,nc
+            if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+        elif self.pipeline=='split':
             for p,s,r,_,b,_mul in self.planes:
                 nc.zero_()
                 refine_emit[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,num_warps=self.warps,enable_fp_fusion=False)
@@ -154,7 +171,13 @@ class NativeRescoreHead(ProgressiveResidualHead):
             if_body((runtime_k>seed_count).any(),large_k)
         initial=ct.clone();stages=[]
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
-        if self.pipeline=='split':
+        if getattr(self,'split_bits',None) is not None:
+            from lighthead.bounds.screening.split_int8 import refine_split_int8
+            p,s,r,_,b,_mul=self.planes[0]
+            refine_split_int8[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,rowwise,num_warps=self.warps,enable_fp_fusion=False)
+            src,ct=dst,nc
+            if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+        elif self.pipeline=='split':
             for p,s,r,_,b,_mul in self.planes:
                 nc.zero_()
                 refine_emit[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,rowwise,num_warps=self.warps,enable_fp_fusion=False)
