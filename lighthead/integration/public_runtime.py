@@ -52,7 +52,10 @@ def options(tp, max_m=None, *, decode_widths=None):
     if split_bits is not None:
         if tp!=1 or split_bits not in ('3','4','5','6','7'):
             raise ValueError('experimental split INT8 requires TP1 and high bits 3..7')
-        cfg['variant']='split_int8_high'+split_bits
+        from lighthead.core.metadata.split_variant import variant_name
+        cfg['variant']=variant_name(int(split_bits),os.getenv('LIGHTHEAD_SPLIT_INT8_MODE','split'),int(os.getenv('LIGHTHEAD_SPLIT_INT8_TILE','32')))
+    elif os.getenv('LIGHTHEAD_SPLIT_INT8_MODE') is not None or os.getenv('LIGHTHEAD_SPLIT_INT8_TILE') is not None:
+        raise ValueError('split INT8 mode/tile requires LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
     cfg['serving_dynamic']=not bool(diag)
     if split_seeds:cfg['split_speculative_seeds']=True
     workspace=os.getenv('LIGHTHEAD_SHARE_WORKSPACE')
