@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Compare progressive vs split/fused/persistent with actual vLLM E2E runs.
+
+Each arm runs the existing verified benchmark on one pinned checkpoint, same
+requests/lengths/seeds, and obtains its own Stock reference. The aggregate
+compares absolute LightHead throughput against progressive, never speedup ratios
+with different denominators. Failed/mismatched arms remain visible.
+"""
+import argparse
+import csv
+import json
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+def read(path):
+    return json.loads(path.read_text())
+
+def save_csv(path,rows):
+    if not rows:return
+    with path.open('w',newline='') as f:
+        w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+
+def token_agreement(ref,actual):
+    if len(ref)!=len(actual) or any(len(x)!=len(y) for x,y in zip(ref,actual)):
+        raise ValueError('cross-arm token alignment/length mismatch')
+    return sum(a==b for x,y in zip(ref,actual) for a,b in zip(x,y)),sum(map(len,ref))
+
+def collect(root,arm,baseline):
+    man=read(root/'manifest.json')
+    if not man.get('complete') or not (root/'summary.csv').is_file():
+        raise ValueError('incomplete benchmark manifest or missing summary')
+    by={(int(r['c']),int(r['repeat'])):r for r in csv.DictReader((root/'summary.csv').open())}
+    rows=[]
+    for c in sorted({j['c'] for j in man['jobs']}):
+        jobs=[j for j in man['jobs'] if j['c']==c]
+        stock=[j for j in jobs if j['mode']=='stock']
+        speeds=[j for j in jobs if j['mode']=='speed']
+        if not stock or not speeds:raise ValueError(f'missing arm data C={c}')
+        def file(job,name):return root/job['path']/name
+        work=read(root/f'c{c}'/'workload.json')
+        stock_rates=[read(file(j,'result.json'))['tok_s'] for j in stock]
+        stock_tokens=read(file(stock[0],'tokens.json'))
+        ref=baseline.get(c)
+        if ref is not None and work!=ref['workload']:
+            raise ValueError(f'workload differs from progressive C={c}')
+        if arm=='progressive':
+            ref=dict(workload=work,stock_tokens=stock_tokens,
+                     tokens=read(file(speeds[0],'tokens.json')))
+        rates=[];fast=attempts=total=match=positions=0;statuses=[];diagnostic=[];union_sum=0;union_steps=0
+        for j in speeds:
+            detail=by[c,j['repeat']];z=read(file(j,'result.json'))
+            rates.append(z['tok_s']);fast+=z['compact_fast_tokens'];attempts+=z['attempted_tokens'];total+=z['tokens']
+            statuses.append(detail['status']);diagnostic.append(detail['diagnostic_status'])
+            if ref is not None:
+                x,y=token_agreement(ref['tokens'],read(file(j,'tokens.json')));match+=x;positions+=y
+            # Existing union counter is per replay, not the per-row final count.
+            counters=read(file(j,'diagnostics.json'))['counts']
+            for m in z['qualified_ms']:
+                union_sum+=counters.get(f'lighthead_runtime_m{m}_candidate_sum',0)
+                union_steps+=counters.get(f'lighthead_runtime_m{m}_attempted',0)
+        mean=statistics.mean(rates)
+        if arm=='progressive':
+            ref['mean']=mean;baseline[c]=ref
+        rows.append(dict(variant=arm,c=c,speed_repeats=len(rates),stock_mean_tok_s=statistics.mean(stock_rates),
+            mean_tok_s=mean,median_tok_s=statistics.median(rates),min_tok_s=min(rates),max_tok_s=max(rates),
+            gain_vs_progressive_pct=100*(mean/ref['mean']-1) if ref is not None else None,
+            gain_vs_own_stock_pct=100*(mean/statistics.mean(stock_rates)-1),
+            fast_coverage_pct=100*fast/total if total else 0,
+            fallback_pct_of_attempted=100*(attempts-fast)/attempts if attempts else None,
+            attempted_tokens=attempts,compact_fast_tokens=fast,total_tokens=total,
+            mean_packed_union=union_sum/union_steps if union_steps else None,
+            token_match_vs_progressive_pct=100*match/positions if positions else None,
+            stock_matches_progressive=(stock_tokens==ref['stock_tokens']) if ref is not None else None,
+            stock_reference_match=all(x=='MATCH' for x in statuses),
+            diagnostic_status=';'.join(sorted(set(diagnostic)))))
+    return rows
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    p.add_argument('--model',required=True);p.add_argument('--out',type=Path,required=True)
+    p.add_argument('--batch-sizes',nargs='+',type=int,default=[1,2,4,8,16,32,64])
+    p.add_argument('--high-bits',nargs='+',type=int,choices=range(3,8),default=[5,6])
+    p.add_argument('--modes',nargs='+',choices=['split','fused','persistent'],default=['split','fused','persistent'])
+    p.add_argument('--tiles',nargs='+',type=int,choices=[16,32,64,128],default=[32])
+    p.add_argument('--input-len',type=int,default=128);p.add_argument('--output-len',type=int,default=512)
+    p.add_argument('--max-model-len',type=int,default=1024);p.add_argument('--waves',type=int,default=4)
+    p.add_argument('--stock-repeats',type=int,default=1);p.add_argument('--speed-repeats',type=int,default=3)
+    p.add_argument('--seed',type=int,default=1270000);p.add_argument('--seed-count',type=int,default=32)
+    p.add_argument('--sample-k',type=int,default=20);p.add_argument('--top-p',type=float,default=.95)
+    p.add_argument('--temperature',type=float,default=.6);p.add_argument('--workspace',choices=['shared','private'],default='shared')
+    p.add_argument('--linear-backend',choices=['marlin','humming'],default='marlin')
+    p.add_argument('--gpu-memory-utilization',type=float,default=.6)
+    p.add_argument('--kv-cache-memory-bytes',type=int,default=4294967296)
+    p.add_argument('--staggered',action='store_true',help='Default fixed lengths isolate exact M; staggered needs all intermediate shapes')
+    p.add_argument('--audit',action='store_true',help='After each E2E arm run separate same-state full Head audit')
+    p.add_argument('--assume-rn',action='store_true',required=True)
+    a=p.parse_args()
+    bs=sorted(set(a.batch_sizes));maximum=max(bs)
+    if not 1<=min(bs)<=maximum<=64 or not 1<=a.sample_k<=a.seed_count<=256 or maximum*a.seed_count>2048:
+        p.error('invalid batch/seed geometry')
+    if min(a.stock_repeats,a.speed_repeats,a.waves,a.input_len,a.output_len)<=0:
+        p.error('positive repeat/length counts required')
+    from lighthead.integration.vllm.contract import resolve_evaluation_model
+    from lighthead.core.metadata.split_variant import variant_name
+    model,_=resolve_evaluation_model(a.model)
+    out=a.out.resolve();out.mkdir(parents=True,exist_ok=False)
+    bench=Path(__file__).resolve().with_name('benchmark_speed.py')
+    audit=bench.with_name('verify_same_state.py')
+    common=[sys.executable,str(bench),'--model',str(model),'--assume-rn','--tp','1','--dtype','half','--batch-sizes',*map(str,bs),
+            '--max-m',str(maximum),'--require-match']
+    if not a.staggered:common+=['--fixed-m','--head-shapes',*map(str,bs)]
+    else:common+=['--head-shapes',*map(str,range(1,maximum+1))]
+    for k in ('input_len','output_len','max_model_len','waves','stock_repeats','speed_repeats','seed','seed_count','sample_k','top_p','temperature','workspace','linear_backend','gpu_memory_utilization','kv_cache_memory_bytes'):
+        common+=['--'+k.replace('_','-'),str(getattr(a,k))]
+    arms=[('progressive',[])]
+    for b in sorted(set(a.high_bits)):
+        for mode in dict.fromkeys(a.modes):
+            for tile in ([32] if mode=='split' else sorted(set(a.tiles))):
+                arms.append((variant_name(b,mode,tile),['--split-int8-high-bits',str(b),'--split-int8-mode',mode,'--split-int8-tile',str(tile)]))
+    rows=[];runs=[];baseline={};failed=False
+    def persist():
+        save_csv(out/'comparison.csv',rows)
+        (out/'matrix.json').write_text(json.dumps(dict(model=str(model),batch_sizes=bs,settings=vars(a)|{'out':str(out)},runs=runs),indent=2))
+    for arm,flags in arms:
+        folder=out/arm
+        print(f'\n[refinement matrix] {arm}',flush=True)
+        rc=subprocess.run(common+flags+['--out',str(folder)]).returncode
+        entry=dict(variant=arm,returncode=rc,path=str(folder))
+        try:
+            result=collect(folder,arm,baseline);rows.extend(result)
+            if len(result)!=len(bs) or any(r['speed_repeats']!=a.speed_repeats for r in result):
+                raise ValueError('incomplete matrix coverage')
+            if any(r['token_match_vs_progressive_pct']!=100 or not r['stock_matches_progressive'] for r in result):
+                entry['cross_arm_mismatch']=True;failed=True
+            for r in result:
+                print(f"{arm:30s} C={r['c']:2d} {r['mean_tok_s']:8.2f} tok/s | vs progressive {r['gain_vs_progressive_pct']}% | fast {r['fast_coverage_pct']:.2f}%",flush=True)
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            entry['report_error']=str(exc);failed=True
+        if a.audit and (folder/'manifest.json').is_file() and read(folder/'manifest.json').get('complete'):
+            entry['audit_returncode']=subprocess.run([sys.executable,str(audit),'--from-run',str(folder),'--out',str(out/(arm+'_audit')),'--assume-rn','--audit-head']).returncode
+        failed|=bool(rc or entry.get('audit_returncode',0))
+        runs.append(entry);persist()
+    print(f'Comparison: {out/"comparison.csv"}; run status: {out/"matrix.json"}',flush=True)
+    return 2 if failed else 0
+
+if __name__=='__main__':raise SystemExit(main())
