@@ -48,6 +48,11 @@ def options(tp, max_m=None, *, decode_widths=None):
     mode='stock' if diag and os.getenv('LIGHTHEAD_DEV_REFERENCE')=='1' else 'speed'
     cfg=dict(public_startup=True,mode=mode,root=str(root),cache_dir=str(cache/'native_startup'),asset_cache=str(cache/'assets'),batch_sizes=selected,variant='progressive_int5',bound_group=256,ctas=512,warps=4,pipeline='optimized',seed_backend='hierarchical',policy='qualified',seed_count=s,sampler=dict(k=k,p=p,temperature=t),probes=8,assume_native_rn=True,assume_humming_rn=True,capacity_policy='all',dynamic_capacity=True,lt_native=True,lt_workspace_mib=4,lt_full_algos=32,humming_tune=False,humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuning_plan=None,tuning_plan_sha='humming_default_heuristics',dispatch_plan=None,dispatch_plan_sha=None,linear_backend='runtime',strategy='full_gather_graph',adaptive_capacity=True,capacity=1024,wire_capacity=32,profile=False,workspace_mib=4,full_algos=32)
 
+    split_bits=os.getenv('LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
+    if split_bits is not None:
+        if tp!=1 or split_bits not in ('3','4','5','6','7'):
+            raise ValueError('experimental split INT8 requires TP1 and high bits 3..7')
+        cfg['variant']='split_int8_high'+split_bits
     cfg['serving_dynamic']=not bool(diag)
     if split_seeds:cfg['split_speculative_seeds']=True
     workspace=os.getenv('LIGHTHEAD_SHARE_WORKSPACE')
