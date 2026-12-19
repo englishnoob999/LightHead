@@ -20,7 +20,7 @@ def refine_split_int8(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,NextIds,NextCount,Ba
             off=bit//8
             stride=D*BITS//8
             b0=tl.load(P+r*stride+off,j<D,0).to(tl.int32)
-            b1=tl.load(P+r*stride+off+1,(j<D)&(off+1<stride),0).to(tl.int32)
+            b1=tl.load(P+r*stride+off+1,(j<D)&((bit%8)+BITS>8)&(off+1<stride),0).to(tl.int32)
             code=((b0|(b1<<8))>>(bit%8))&((1<<BITS)-1)
             # S stores the original FP16 high scale. Divide by the power
             # of two in FP32, then multiply by the centered low digit.
@@ -46,9 +46,8 @@ def refine_split_int8(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,NextIds,NextCount,Ba
 
 
 @tr.jit
-def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,TILE:tl.constexpr,ROW_BAD:tl.constexpr,PRUNE:tl.constexpr):
-    t=tl.program_id(1)
-    i=tl.program_id(0)*TILE+tl.arange(0,TILE)
+def _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,TILE:tl.constexpr,ROW_BAD:tl.constexpr,PRUNE:tl.constexpr,SNAP:tl.constexpr):
+    i=tile*TILE+tl.arange(0,TILE)
     g=tl.arange(0,G);j=tl.arange(0,B);idx=t*N+i
     c=tl.load(C+idx,i<N,0).to(tl.float32)
     qn=tl.load(QN+i,i<N,0);wn=tl.load(WN+i,i<N,0)
@@ -60,6 +59,8 @@ def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Ba
     total=au(tl.reduce(mu(rr,a[None,:]),1,au),stock)
     l=ad(zl,-total).to(tl.float16,fp_downcast_rounding="rtne").to(tl.float32)
     u=au(zh,total).to(tl.float16,fp_downcast_rounding="rtne").to(tl.float32)
+    if SNAP:
+        tl.store(MidL+idx,l,i<N);tl.store(MidU+idx,u,i<N)
     ok=finite(zl)&finite(zh)&finite(l)&finite(u)&(l<=u)
     if tl.sum(((i<N)&~ok).to(tl.int32),0)>0:
         tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
@@ -68,10 +69,13 @@ def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Ba
     keep=(i<N)&~seed&((u>=threshold)|~ok)
     nk=tl.sum(keep.to(tl.int32),0)
     if nk>0:
-        tl.atomic_add(Initial+t,nk,sem='relaxed')
-    live=(i<N)&(keep|seed) if PRUNE else i<N
+        base=tl.atomic_add(Initial+t,nk,sem='relaxed')
+        if (base<0)|(base+nk>N):tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
     if PRUNE:
+        live=(i<N)&(keep|seed)
         tl.store(Live+idx,live,i<N)
+    else:
+        live=i<N
     # Non-survivors need no refinement; write their final bounds once.
     done=live&~keep
     tl.store(ZL+idx,zl,done);tl.store(ZH+idx,zh,done)
@@ -87,7 +91,7 @@ def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Ba
             u0=tl.sum(tl.where(selected,u,0.),0)
             bit=j*BITS;off=bit//8;stride=D*BITS//8
             b0=tl.load(P+r*stride+off,j<D,0).to(tl.int32)
-            b1=tl.load(P+r*stride+off+1,(j<D)&(off+1<stride),0).to(tl.int32)
+            b1=tl.load(P+r*stride+off+1,(j<D)&((bit%8)+BITS>8)&(off+1<stride),0).to(tl.int32)
             code=((b0|(b1<<8))>>(bit%8))&((1<<BITS)-1)
             sc=tl.load(S+r*(D//QG)+j//QG,j<D,0).to(tl.float32)
             v=(code-(1<<(BITS-1))).to(tl.float32)*sc*(1.0/(1<<BITS))
@@ -106,3 +110,17 @@ def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Ba
                 if (dst>=0)&(dst<N):tl.store(Ids+t*N+dst,r.to(tl.int32))
                 else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
             keep=keep&~selected
+
+
+@tr.jit
+def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,TILE:tl.constexpr,ROW_BAD:tl.constexpr,PRUNE:tl.constexpr,SNAP:tl.constexpr,Work,PERSISTENT:tl.constexpr):
+    # Each tile belongs to exactly one CTA. Persistent mode uses a per-row
+    # ticket counter; no block waits for any other block or uses a grid barrier.
+    t=tl.program_id(1)
+    if PERSISTENT:
+        tile=tl.atomic_add(Work+t,1,sem='relaxed')
+        while tile<tl.cdiv(N,TILE):
+            _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N,D,QG,NG,BITS,ACC,B,G,TILE,ROW_BAD,PRUNE,SNAP)
+            tile=tl.atomic_add(Work+t,1,sem='relaxed')
+    else:
+        _fused_tile(tl.program_id(0),t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N,D,QG,NG,BITS,ACC,B,G,TILE,ROW_BAD,PRUNE,SNAP)
