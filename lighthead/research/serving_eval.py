@@ -45,10 +45,16 @@ def worker(config):
     if cfg.get('batch_invariant') or a.get('rescore_backend','lt') not in (None,'lt') or a.get('benchmark_mode','speed')!='speed':
         raise ValueError('source uses a removed diagnostic; run a new benchmark')
     split_bits=a.get('split_int8_high_bits')
+    split_mode=a.get('split_int8_mode','split')
+    split_tile=a.get('split_int8_tile',32)
+    from lighthead.core.metadata.split_variant import variant_name
+    expected_variant='progressive_int5' if split_bits is None else variant_name(split_bits,split_mode,split_tile)
+    if split_bits is None and (split_mode!='split' or split_tile!=32):
+        raise ValueError('split mode/tile requires --split-int8-high-bits')
     if split_bits is not None:
         if tp!=1 or a.get('dtype','half')!='half' or split_bits not in range(3,8):
             raise ValueError('experimental split INT8 requires TP1 FP16 and high bits 3..7')
-        os.environ['LIGHTHEAD_SPLIT_INT8_HIGH_BITS']=str(split_bits)
+        os.environ.update(LIGHTHEAD_SPLIT_INT8_HIGH_BITS=str(split_bits),LIGHTHEAD_SPLIT_INT8_MODE=split_mode,LIGHTHEAD_SPLIT_INT8_TILE=str(split_tile))
     workspace=a.get('workspace','private')
     if workspace not in ('private','shared'):raise ValueError('invalid workspace mode')
     os.environ['LIGHTHEAD_SHARE_WORKSPACE']='1' if workspace=='shared' else '0'
@@ -107,7 +113,7 @@ def worker(config):
     if mode=='speed' and any(bool(q.get('shared_workspace'))!=(workspace=='shared') for q in ([z] if tp==1 else [r['meta'] for r in d])):
         raise RuntimeError('requested workspace mode not confirmed on every rank')
     shapes=z.get('paths',[]) if tp==1 else z.get('collective_graph_shapes',[])
-    if mode=='speed' and split_bits is not None and z.get('variant')!=f'split_int8_high{split_bits}':raise RuntimeError('requested split INT8 variant not confirmed')
+    if mode=='speed' and split_bits is not None and z.get('variant')!=expected_variant:raise RuntimeError('requested split INT8 variant not confirmed')
     if mode=='speed' and not shapes:raise RuntimeError('no qualified LightHead M')
     write(root/'startup.json',d)
     native_hits=z.get('cache_hit_ms',[]);native_fresh=z.get('profiled_ms',[])
@@ -124,7 +130,7 @@ def worker(config):
             if (case['mode']!=mode or case.get('batch_invariant') or case.get('trace')
                     or bool(case.get('verification'))!=bool(cfg.get('verification'))
                     or bool(case.get('timed_benchmark'))!=bool(cfg.get('timed_benchmark'))
-                    or ca.get('rescore_backend','lt')!=backend or ca.get('workspace','private')!=workspace or ca.get('split_int8_high_bits')!=split_bits or ca['tp']!=tp or ca['concurrency']>a['concurrency']):
+                    or ca.get('rescore_backend','lt')!=backend or ca.get('workspace','private')!=workspace or ca.get('split_int8_high_bits')!=split_bits or ca.get('split_int8_mode','split')!=split_mode or ca.get('split_int8_tile',32)!=split_tile or ca['tp']!=tp or ca['concurrency']>a['concurrency']):
                 raise ValueError('incompatible reusable case')
             progress(f"Reusing engine for C={ca['concurrency']}")
             write(cr/'engine_args.json',kw);write(cr/'startup.json',d)
@@ -202,6 +208,8 @@ def parser(verify, same_state=False):
     p.add_argument('--model',help='Hugging Face model ID or local checkpoint directory');p.add_argument('--out',type=Path);p.add_argument('--tp',type=int,choices=[1,2],default=1);p.add_argument('--batch-sizes',type=int,nargs='+',default=[1,2,4,8,16]);p.add_argument('--max-m',type=int,choices=range(1,65),default=16);p.add_argument('--head-shapes',type=int,nargs='+',help='exact M shapes to qualify/capture; unspecified shapes use Vanilla');p.add_argument('--dtype',choices=['half','bfloat16'],default='half');p.add_argument('--waves',type=int,default=4);p.add_argument('--input-len',type=int,default=128);p.add_argument('--output-len',type=int,default=512);p.add_argument('--warmup-output-len',type=int,default=64);p.add_argument('--max-model-len',type=int,default=None,help='default: TP1 8192; TP2 smallest legacy-comparable limit >=1024');p.add_argument('--seed',type=int,default=1270000);p.add_argument('--sample-k',type=int,default=20);p.add_argument('--seed-count',type=int,default=32);p.add_argument('--top-p',type=float,default=.95);p.add_argument('--temperature',type=float,default=.6);p.add_argument('--gpu-memory-utilization',type=float,default=.6);p.add_argument('--kv-cache-memory-bytes',type=int,default=4294967296);p.add_argument('--linear-backend',choices=['marlin','humming'],default='marlin');p.add_argument('--stock-repeats','--vanilla-repeats',dest='stock_repeats',type=int,default=2 if verify else 1) if not same_state else p.set_defaults(stock_repeats=1);p.add_argument('--speed-repeats',type=int,default=1);p.add_argument('--prompts',type=Path);p.add_argument('--random-input',action='store_true');p.add_argument('--fixed-m',action='store_true');p.add_argument('--assume-rn',action='store_true')
     p.add_argument('--tp2-capacity-policy',choices=['reference','adaptive'],default='reference');p.add_argument('--tp2-capacity',type=int,choices=[0,64,96,128,192,256,384,512,768,1024,1536,2048],default=0);p.add_argument('--tp2-assets',type=Path,help='developer-only: reuse exact prior rank assets');p.add_argument('--tp-profile',action='store_true',help='TP2 diagnostic CUDA event timing; not a normal throughput benchmark') if not same_state else p.set_defaults(tp_profile=False)
     p.add_argument('--split-int8-high-bits',type=int,choices=range(3,8),help='Experimental TP1 FP16: split one 8-bit code into high and remaining low bits; one refinement')
+    p.add_argument('--split-int8-mode',choices=['split','fused','persistent'],default='split',help='Experimental screening/refinement launch strategy')
+    p.add_argument('--split-int8-tile',type=int,choices=[16,32,64,128],default=32,help='Vocabulary tile size for fused/persistent modes')
     p.add_argument('--workspace',choices=['private','shared'],default=None,help='Fixed-address scratch sharing: default shared for TP1, private for TP2')
     if same_state:p.add_argument('--audit-head',action='store_true',help='TP1 untimed: additionally audit bounds, seed bits, candidates, FP16 logits and filtered logits')
     if not verify and not same_state:
@@ -240,7 +248,7 @@ def run(a):
     reuse=not (getattr(a,'per_c_engine',False) or a.tp_profile)
     jobs=[];rows=[];prepared=[]
     def save(complete=False):
-        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),combined_e2e=True,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),compare_qrita=compare_qrita,jobs=jobs))
+        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),combined_e2e=True,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),compare_qrita=compare_qrita,jobs=jobs))
         csvwrite(out/'speed.csv',sorted(rows,key=lambda r:(r['c'],r['mode']!='stock',r['repeat'])))
     save()
     for c in sorted(set(a.batch_sizes)):
