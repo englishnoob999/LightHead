@@ -79,6 +79,19 @@ LIGHTHEAD_SPEC_DRAFT=1 vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --ten
   --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"draft_sample_method":"greedy","rejection_sample_method":"standard"}'
 ```
 
+## Experimental split INT8 (branch only)
+
+Opt in to a single low-bit refinement instead of the default three sign planes:
+
+```bash
+USE_LIGHTHEAD=1 LIGHTHEAD_SPLIT_INT8_HIGH_BITS=5 \
+  vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --tensor-parallel-size 1 --max-num-seqs 16
+```
+
+High bits can be 3–7; the remainder of the 8-bit code is refined in one
+packed CUDA kernel. This is an unmeasured TP1 FP16 experiment, not the
+backend used for the results above. See [experiment details](docs/SPLIT_INT8.md).
+
 ## Demo
 
 Run the terminal demo to see stock vLLM and LightHead generate from the same
