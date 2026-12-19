@@ -5,6 +5,12 @@ CLASSES={'qwen3':('qwen3','Qwen3ForCausalLM'),
          'qwen3_5':('qwen3_5','Qwen3_5ForConditionalGeneration'),
          'qwen3_5_text':('qwen3_5','Qwen3_5ForCausalLM')}
 
+# vLLM 0.34.0 ships a separate NVIDIA implementation of the dense Qwen3.5
+# family. Its CausalLM uses the same ParallelLMHead, LogitsProcessor and
+# neutral compute_logits; the wrapper delegates to its language_model.
+# Select only this exact reviewed module, and still verify class identity.
+QWEN35_NVIDIA_MODULE='vllm.models.qwen3_5.nvidia.model'
+
 
 def text_config(c):
     if c.get('model_type')=='qwen3_5':
@@ -34,7 +40,12 @@ def model_class_issue(model,hf, *, require_vocab_alignment=True):
     try:
         validate_config(hf.to_dict(),require_vocab_alignment=require_vocab_alignment)
         module,name=CLASSES[hf.model_type]
-        mod=importlib.import_module('vllm.model_executor.models.'+module)
+        module_path='vllm.model_executor.models.'+module
+        if hf.model_type in ('qwen3_5','qwen3_5_text') and type(model).__module__==QWEN35_NVIDIA_MODULE:
+            module_path=QWEN35_NVIDIA_MODULE
+        # Import only the actually selected implementation, avoiding optional
+        # NVIDIA dependencies / duplicate registry imports on other backends.
+        mod=importlib.import_module(module_path)
         if type(model) is not getattr(mod,name):
             return f'model class={class_name(model)} expected={mod.__name__}.{name}'
         if hf.model_type=='qwen3_5' and type(model.language_model) is not mod.Qwen3_5ForCausalLM:

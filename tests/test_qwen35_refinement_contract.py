@@ -56,6 +56,36 @@ class Qwen35Contract(unittest.TestCase):
             outer.language_model=object()
             self.assertFalse(model_class_ok(outer,hf))
 
+    def test_nvidia_dense_exact_identity(self):
+        nvidia='vllm.models.qwen3_5.nvidia.model'
+        standard='vllm.model_executor.models.qwen3_5'
+        def classes(module):
+            return SimpleNamespace(__name__=module,
+                Qwen3_5ForCausalLM=type('Qwen3_5ForCausalLM',(),{'__module__':module}),
+                Qwen3_5ForConditionalGeneration=type('Qwen3_5ForConditionalGeneration',(),{'__module__':module}))
+        nv=classes(nvidia);base=classes(standard)
+        hf=SimpleNamespace(model_type='qwen3_5',to_dict=config)
+        outer=nv.Qwen3_5ForConditionalGeneration();outer.language_model=nv.Qwen3_5ForCausalLM()
+        with patch('importlib.import_module',side_effect={nvidia:nv,standard:base}.__getitem__) as imports:
+            self.assertTrue(model_class_ok(outer,hf))
+            imports.assert_called_once_with(nvidia)
+            self.assertIs(head_model(outer,hf),outer.language_model)
+            # Never accept an inner class from a different implementation.
+            outer.language_model=base.Qwen3_5ForCausalLM()
+            self.assertFalse(model_class_ok(outer,hf))
+            # A matching class name and module string alone are insufficient.
+            impostor=type('Qwen3_5ForConditionalGeneration',(),{'__module__':nvidia})()
+            impostor.language_model=nv.Qwen3_5ForCausalLM()
+            self.assertFalse(model_class_ok(impostor,hf))
+            unknown=type('Qwen3_5ForConditionalGeneration',(),{'__module__':'unreviewed.vendor'})()
+            self.assertFalse(model_class_ok(unknown,hf))
+            text=config()['text_config']|{'architectures':['Qwen3_5ForCausalLM']}
+            ht=SimpleNamespace(model_type='qwen3_5_text',to_dict=lambda:text)
+            self.assertTrue(model_class_ok(nv.Qwen3_5ForCausalLM(),ht))
+            ordinary=base.Qwen3_5ForConditionalGeneration()
+            ordinary.language_model=base.Qwen3_5ForCausalLM()
+            self.assertTrue(model_class_ok(ordinary,hf))
+
     def test_projection_rejection_detail(self):
         class Unquantized:pass
         c=config()

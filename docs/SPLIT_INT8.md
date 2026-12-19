@@ -118,7 +118,10 @@ The full sweep can be expensive since each arm initializes independent engines.
 
 The experiment supports the reviewed Qwen3.5 dense text projection
 (`Qwen3_5ForConditionalGeneration` wrapping the exact text CausalLM, or
-the standalone text CausalLM when registered). Its hybrid model state must
+the standalone text CausalLM when registered), including the NVIDIA-specific
+implementation in `vllm.models.qwen3_5.nvidia.model` shipped in vLLM 0.34.0.
+Only the exact reviewed outer and inner classes are accepted, and the loaded
+head layout and native projection comparisons remain required. Its hybrid model state must
 inherit the standard projection method. The hybrid cache/postprocess and
 attention kernels are unchanged. Checkpoint preflight resolves the nested text
 config and floating head/final norm; quantized LM head checkpoints are rejected.
