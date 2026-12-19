@@ -18,13 +18,14 @@ from lighthead.core.metadata.head import ProgressiveResidualHead
 
 class NativeRescoreHead(ProgressiveResidualHead):
     def __init__(self,w,asset,variant,group=256,grid=9,iters=3,ctas=512,base_mode='humming',pipeline='optimized',warps=4,seed_tile=1024,initial_capacity=None,seed_backend='hierarchical'):
-        import re
-        match=re.fullmatch(r'split_int8_high([3-7])',variant)
-        if match:
+        from lighthead.core.metadata.split_variant import parse_split_variant
+        split=parse_split_variant(variant)
+        if split is not None:
+            high_bits,self.split_mode,self.split_tile=split
             if base_mode!='humming' or initial_capacity is not None:
                 raise ValueError('split INT8 requires Native Humming and unbounded initial list')
             from lighthead.core.metadata.split_int8 import initialize_split
-            initialize_split(self,w,asset,int(match[1]),group,ctas,warps,seed_backend)
+            initialize_split(self,w,asset,high_bits,group,ctas,warps,seed_backend)
         else:
             super().__init__(w,asset,variant,group,grid,iters,ctas,base_mode,pipeline,warps,seed_tile,initial_capacity,seed_backend)
 
@@ -51,6 +52,72 @@ class NativeRescoreHead(ProgressiveResidualHead):
         """Native INT5 projection in the shard-specific channel order."""
         return self.layers[0](x.index_select(1,self.perm).contiguous())[:,:self.n].contiguous()
 
+    def _fused_candidates(self,x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False):
+        """Shared fixed/dynamic single-launch screening and low-digit refinement.
+
+        The large-k branch retains the existing full initial-order-statistic
+        algorithm, since the seed threshold cannot certify k>seed_count.
+        A single optional large-k node overwrites the fused output in place.
+        """
+        from lighthead.bounds.screening.split_int8 import fused_split_int8,refine_split_int8
+        m,d=x.shape;n=self.n;dev=x.device
+        db=tr.next_power_of_2(d);gb=tr.next_power_of_2(self.ng)
+        zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
+        initial=torch.zeros(m,device=dev,dtype=torch.int32)
+        terminal=torch.zeros_like(initial)
+        mask=torch.empty_like(sm)
+        ml=torch.empty_like(lo) if snapshots else bad
+        mu=torch.empty_like(hi) if snapshots else bad
+        p,s,r,_,b,_mul=self.planes[0]
+        tile=self.split_tile;persistent=self.split_mode=='persistent'
+        tiles=tr.cdiv(n,tile)
+        work=torch.zeros_like(initial) if persistent else initial
+        def fused():
+            fused_split_int8[(min(self.ctas,tiles) if persistent else tiles,m)](
+                y,self.qn,self.wn,self.r0,an,hn,hp,p,s,r,zl,zh,lo,hi,sm,t,
+                initial,dst,terminal,bad,mask,ml,mu,n,d,self.g,self.ng,b,self.acc,
+                db,gb,tile,rowwise,prune_bounds,snapshots,work,persistent,
+                num_warps=self.warps,enable_fp_fusion=False)
+        if runtime_k is None:
+            fused()
+        else:
+            if if_body is None or not seed_count<=max_k<=n:
+                raise ValueError('dynamic candidate geometry')
+            from lighthead.bounds.screening.kernels import reemit_large
+            from lighthead.sampling.policy import lower_cutoff
+            large=(runtime_k>seed_count).any()
+            def large_k():
+                # Initial seed interval uses +inf for k>S. Compute every initial
+                # bound, then safely derive the kth lower endpoint over N.
+                initial.zero_();terminal.zero_()
+                initial_emit[(tr.cdiv(n,64),m)](
+                    y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,initial,bad,
+                    n,self.ng,gb,self.acc,64,False,rowwise,mask,False,
+                    num_warps=4,enable_fp_fusion=False)
+                is_large=runtime_k>seed_count
+                kth=lower_cutoff(lo,runtime_k,max_k)
+                t.copy_(torch.where(is_large,kth,t))
+                bad.bitwise_or_(((runtime_k<1)|(runtime_k>max_k)).any().to(bad.dtype))
+                initial.copy_(torch.where(is_large,0,initial))
+                reemit_large[(tr.cdiv(n,256),m)](hi,sm,t,runtime_k,src,initial,bad,n,seed_count,256,num_warps=4)
+                if snapshots:
+                    ml.copy_(lo);mu.copy_(hi)
+                refine_split_int8[(self.ctas,m)](
+                    hp,an,hn,src,initial,p,s,r,self.wn,zl,zh,lo,hi,t,dst,terminal,bad,
+                    n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,rowwise,
+                    num_warps=self.warps,enable_fp_fusion=False)
+            # Ordinary small-k replay pays only for the fused kernel and
+            # the existing conditional predicate. For k>S the seed threshold
+            # is +inf, so fused skips valid nonseeds in those rows. The large
+            # branch then overwrites *all* bounds, counts and final lists.
+            fused()
+            if_body(large,large_k)
+        counts=torch.zeros_like(terminal)
+        validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,num_warps=4)
+        validate_meta[(m,)](x,sl,su,t,initial,terminal,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),rowwise,num_warps=4)
+        stages=[(ml,mu,initial),(lo.clone(),hi.clone(),terminal.clone())] if snapshots else []
+        return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=terminal,terminal_lists=list(dst.unbind(0)),ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+
     def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None):
         m,d=x.shape;n=self.n;dev=x.device
         if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
@@ -74,6 +141,8 @@ class NativeRescoreHead(ProgressiveResidualHead):
         t=torch.empty(m,device=dev,dtype=torch.float32);sm=torch.zeros((m,n),device=dev,dtype=torch.bool)
         seed_interval[(m,)](values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),num_warps=4,enable_fp_fusion=False)
         if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
+        if getattr(self,'split_mode','split')!='split':
+            return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots)
         zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
         ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=torch.zeros_like(ct)
         initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,num_warps=4,enable_fp_fusion=False)
@@ -150,6 +219,8 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 rowwise,start,num_warps=4,enable_fp_fusion=False,
             )
         if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
+        if getattr(self,'split_mode','split')!='split':
+            return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,runtime_k=runtime_k,max_k=max_k,if_body=if_body,rowwise=rowwise,prune_bounds=prune_bounds)
         zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
         ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=torch.zeros_like(ct)
         mask=torch.empty_like(sm)
