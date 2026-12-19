@@ -39,6 +39,7 @@ class CollectiveHeadGraph:
         sampler.packet=self.rank_major;sampler.sync_rank_major=True
         if self.dynamic:path.runtime_k=sampler.K
         self.query_fallback=getattr(path,'row_fallback',False)
+        self.optimized_query=getattr(path,'optimized_query',False)
         self.readback=torch.empty(8 if self.query_fallback else 4,device=dev,dtype=torch.int32)
         self.graph=torch.cuda.CUDAGraph()
         self.events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if profile else None
@@ -69,10 +70,14 @@ class CollectiveHeadGraph:
         # Decode directly in rank-major layout: no transpose or packet copy.
         s.execute_deferred(if_body)
         if self.events:self.events[4].record()
-        decision(s.sync_ready,s.route,p.route,p.packed_count,self.readback)
-        if self.query_fallback:
-            from .sync_kernels import query_counts
-            query_counts(s.row_kind,s.query_sampler_retry,self.readback)
+        if self.optimized_query:
+            from .sync_kernels import query_decision
+            query_decision(s.sync_ready,s.route,p.route,p.packed_count,s.row_kind,s.query_sampler_retry,self.readback)
+        else:
+            decision(s.sync_ready,s.route,p.route,p.packed_count,self.readback)
+            if self.query_fallback:
+                from .sync_kernels import query_counts
+                query_counts(s.row_kind,s.query_sampler_retry,self.readback)
         if self.events:self.events[5].record()
 
     def replay(self,eligible,hidden=None,indices=None,seeds=None,mapping=None,positions=None,*,force_local=False,states=None):
@@ -103,6 +108,9 @@ class CollectiveHeadGraph:
             if self.events:
                 qe=self.path.query_events
                 self.last_profile.update({name:a.elapsed_time(b)*1000 for name,a,b in zip(('query_primary_gpu','query_sparse_rescue_gpu','query_dense_fallback_gpu'),qe,qe[1:])})
+                if self.optimized_query:
+                    a,b=self.path.union_events
+                    self.last_profile['query_union_gpu']=a.elapsed_time(b)*1000
             self.last_row_counts=result[4:]
             return result[:4]
         return result

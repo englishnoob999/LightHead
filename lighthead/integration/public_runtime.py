@@ -72,6 +72,16 @@ def options(tp, max_m=None, *, decode_widths=None):
         if tp!=2 or speculative or split_bits is not None:
             raise ValueError('query fallback currently requires TP2 non-speculative progressive INT5')
         cfg['tp2_query_fallback']=True
+    query_mode=os.getenv('LIGHTHEAD_TP2_QUERY_MODE','legacy')
+    if query_mode not in ('legacy','hybrid_tiled','direct_tiled','direct_fused') or (query_mode!='legacy' and query_fallback!='1'):
+        raise ValueError('invalid TP2 query mode; enable query fallback first')
+    if query_fallback=='1':cfg['tp2_query_mode']=query_mode
+    query_shadow=os.getenv('LIGHTHEAD_DEV_TP2_QUERY_SHADOW','0')
+    if query_shadow not in ('0','1'):raise ValueError('invalid TP2 query shadow flag')
+    if query_shadow=='1':
+        if query_fallback!='1' or not diag or mode!='speed' or os.getenv('LIGHTHEAD_DEV_TP_PROFILE')=='1':
+            raise ValueError('TP2 query shadow requires untimed diagnostic query speed path')
+        cfg['tp2_query_shadow']=True
     if tp==2:
         # Match the measured reference full-gather geometry by default. Keep
         # adaptive capacity available as an explicit performance experiment.

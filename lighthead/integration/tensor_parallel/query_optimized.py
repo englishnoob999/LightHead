@@ -1,0 +1,236 @@
+"""TP2 query-local experiments: tiled terminal rescore and union-free paths.
+
+The original QueryFallbackPath remains an independent benchmark control.
+All variants retain complete validated candidate lists, the same seed scores,
+the same compact packet width, and bucketed dense fallback when required.
+"""
+import torch
+import torch.nn.functional as F
+import triton as tr
+import triton.language as tl
+
+from lighthead.bounds.screening.kernels import union_compact
+from .query_fallback import (
+    QueryFallbackPath, _emit, _union_packet, _dense_packet, _plan_primary,
+    _plan_sparse, buckets,
+)
+
+
+@tr.jit
+def _tiled_terminal(X,Weight,Terminal,Count,RowBad,Packet,Vals,
+                    N:tl.constexpr,D:tl.constexpr,S:tl.constexpr,C:tl.constexpr,
+                    W:tl.constexpr,BD:tl.constexpr,T:tl.constexpr,CTA:tl.constexpr):
+    row=tl.program_id(1);pid=tl.program_id(0)
+    count=tl.load(Count+row)
+    # Only NONSEED rows need a dot product. Empty CTAs do not read X.
+    if (tl.load(Packet+row*(W+1))==0)&(tl.load(RowBad+row)==0)&(count>=0)&(count+S<=C)&(pid*T<count):
+        d=tl.arange(0,BD);u=tl.arange(0,T)
+        x=tl.load(X+row*D+d,d<D,0).to(tl.float32)
+        for start in range(pid*T,count,CTA*T):
+            slot=start+u
+            key=tl.load(Terminal+row*N+slot,slot<count,-1).to(tl.int64)
+            good=(slot<count)&(key>=0)&(key<N)
+            w=tl.load(Weight+key[:,None]*D+d[None,:],good[:,None]&(d[None,:]<D),0).to(tl.float32)
+            z=tl.sum(w*x[None,:],axis=1)
+            tl.store(Vals+row*C+slot,z,slot<count)
+
+
+@tr.jit
+def _list_keys(Seed,Terminal,Mask,row,j,count,N:tl.constexpr,S:tl.constexpr):
+    a=j<S;b=(j>=S)&(j<S+count)
+    seed=tl.load(Seed+row*S+j,a,-1).to(tl.int32)
+    terminal=tl.load(Terminal+row*N+j-S,b,-1).to(tl.int32)
+    ids=tl.where(a,seed,terminal)
+    active=a|b
+    valid=active&(ids>=0)&(ids<N)
+    keep=valid&tl.load(Mask+row*N+ids,valid,False)
+    return tl.where(keep,ids,tl.where(active,-1,N)),active
+
+
+@tr.jit
+def _pack_tiled_list(Seed,SeedValues,Terminal,Mask,V,K,Packet,row,count,
+                     N:tl.constexpr,S:tl.constexpr,C:tl.constexpr,W:tl.constexpr,
+                     RANK:tl.constexpr,B:tl.constexpr):
+    j=tl.arange(0,B)
+    keys,active=_list_keys(Seed,Terminal,Mask,row,j,count,N,S)
+    sv=tl.load(SeedValues+row*S+j,j<S,0.)
+    z=tl.load(V+row*C+j-S,(j>=S)&(j<S+count),0.)
+    _emit(Packet,row,keys,tl.where(j<S,sv,z),active,tl.load(K+row),2,N,W,RANK,B)
+
+
+@tr.jit
+def _tiled_packet(Seed,SeedValues,Terminal,Mask,V,Count,RowBad,K,Packet,
+                  N:tl.constexpr,S:tl.constexpr,C:tl.constexpr,W:tl.constexpr,
+                  RANK:tl.constexpr,B:tl.constexpr,SMALL_B:tl.constexpr):
+    row=tl.program_id(0);count=tl.load(Count+row)
+    if (tl.load(Packet+row*(W+1))==0)&(tl.load(RowBad+row)==0)&(count>=0)&(count+S<=C):
+        # Qwen-style lists are usually around 32..64 including seeds. Avoid
+        # sorting 512 slots in the common case; large lists remain complete.
+        if count+S<=SMALL_B:
+            _pack_tiled_list(Seed,SeedValues,Terminal,Mask,V,K,Packet,row,count,N,S,C,W,RANK,SMALL_B)
+        else:
+            _pack_tiled_list(Seed,SeedValues,Terminal,Mask,V,K,Packet,row,count,N,S,C,W,RANK,B)
+
+
+@tr.jit
+def _fused_short(X,Weight,Seed,SeedValues,Terminal,Mask,Count,RowBad,K,Force,Packet,
+                 N:tl.constexpr,D:tl.constexpr,S:tl.constexpr,C:tl.constexpr,
+                 W:tl.constexpr,RANK:tl.constexpr,BD:tl.constexpr,T:tl.constexpr,B:tl.constexpr):
+    row=tl.program_id(0);count=tl.load(Count+row)
+    if (tl.load(Packet+row*(W+1))==0)&(tl.load(RowBad+row)==0)&(count>=0)&(count<=T)&(count+S<=C)&~tl.load(Force):
+        u=tl.arange(0,T);d=tl.arange(0,BD);j=tl.arange(0,B)
+        dots=tl.full((T,),0.,tl.float32)
+        if count>0:
+            key=tl.load(Terminal+row*N+u,u<count,-1).to(tl.int64)
+            good=(u<count)&(key>=0)&(key<N)
+            x=tl.load(X+row*D+d,d<D,0).to(tl.float32)
+            w=tl.load(Weight+key[:,None]*D+d[None,:],good[:,None]&(d[None,:]<D),0).to(tl.float32)
+            dots=tl.sum(w*x[None,:],axis=1)
+        keys,active=_list_keys(Seed,Terminal,Mask,row,j,count,N,S)
+        sv=tl.load(SeedValues+row*S+j,j<S,0.)
+        # Merge into the seed slots without a global intermediate or a
+        # second kernel. Use a selection reduction, not an approximate sum
+        # of candidate scores.
+        z=tl.sum(tl.where(j[:,None]==(S+u[None,:]),dots[None,:],0.),axis=1)
+        _emit(Packet,row,keys,tl.where(j<S,sv,z),active,tl.load(K+row),4,N,W,RANK,B)
+
+
+@tr.jit
+def _plan_dense_scan(Packet,Force,Rows,Count,Flags,
+                     M:tl.constexpr,W:tl.constexpr,B:tl.constexpr,BUCKETS:tl.constexpr):
+    r=tl.arange(0,B)
+    missing=(r<M)&(tl.load(Packet+r*(W+1),r<M,1)==0)
+    count=tl.sum(missing.to(tl.int32),0)
+    # Exclusive row partition by prefix sum instead of a sort. The first
+    # count IDs are precisely the missing rows; padding uses real other IDs.
+    prefix=tl.cumsum(missing.to(tl.int32),0)
+    dest=tl.where(missing,prefix-1,count+r-prefix)
+    tl.store(Rows+dest,r,r<M)
+    tl.store(Count,count)
+    previous=0
+    for i in tl.static_range(len(BUCKETS)):
+        b=BUCKETS[i]
+        tl.store(Flags+i,(count>previous)&(count<=b)&~tl.load(Force))
+        previous=b
+
+
+@tr.jit
+def _finish_query(Packet,Force,Count,Terminal,RowBad,Route,Stats, M:tl.constexpr,W:tl.constexpr,B:tl.constexpr):
+    r=tl.arange(0,B)
+    status=tl.load(Packet+r*(W+1),r<M,1)
+    force=tl.load(Force)
+    good=(tl.sum(((r<M)&((status<=0)|(status==3)|(status>4))).to(tl.int32),0)==0)&~force
+    # Internal status 4 records the fused route, then normalize to the
+    # existing status 2 before the NCCL wire. No extra packet words.
+    tl.store(Packet+r*(W+1),tl.where(force,0,tl.where(status==4,2,status)),r<M)
+    tl.store(Route,good.to(tl.int32))
+    tl.store(Stats,tl.load(Stats)+1)
+    tl.store(Stats+1,tl.load(Stats+1)+good.to(tl.int64))
+    # Direct path deliberately does not measure a packed union.
+    count=tl.load(Count).to(tl.int64)
+    tl.store(Stats+2,tl.load(Stats+2)+tl.maximum(count,0))
+    active=(r<M)&~force
+    terminal=tl.load(Terminal+r,r<M,0)
+    valid=active&(tl.load(RowBad+r,r<M,1)==0)&(terminal>=0)
+    tl.store(Stats+3,tl.load(Stats+3)+tl.sum((active&(status==4)).to(tl.int64),0))
+    tl.store(Stats+4,tl.load(Stats+4)+tl.sum((active&(status==2)).to(tl.int64),0))
+    tl.store(Stats+5,tl.load(Stats+5)+tl.sum(tl.where(valid,terminal,0).to(tl.int64),0))
+    tl.store(Stats+6,tl.load(Stats+6)+tl.sum(valid.to(tl.int64),0))
+    tl.store(Stats+7,tl.load(Stats+7)+tl.sum(active.to(tl.int64),0))
+
+
+class OptimizedQueryFallbackPath(QueryFallbackPath):
+    def __init__(self,*args,query_mode,profile=False,**kwargs):
+        if query_mode not in ('hybrid_tiled','direct_tiled','direct_fused'):
+            raise ValueError('unknown optimized query path')
+        super().__init__(*args,profile=profile,**kwargs)
+        self.query_mode=query_mode
+        self.optimized_query=True
+        self.direct=query_mode.startswith('direct_')
+        self.no_union_count=torch.full((1,),-1,device=self.x.device,dtype=torch.int32) if self.direct else None
+        self.fused=query_mode=='direct_fused'
+        # Fixed design parameters, not an autotune. Limit the live tile
+        # to <=16K FP32 elements for usual hidden dimensions.
+        bd=tr.next_power_of_2(self.d)
+        self.tile=min(4,max(1,16384//bd))
+        self.short_tile=min(8,max(1,16384//bd))
+        self.tile_ctas=8
+        self.stats=torch.zeros(8,device=self.x.device,dtype=torch.int64)
+        self.union_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(2)] if profile else None
+
+    def execute(self,if_body,warm=False):
+        h,x,m,n,c=self.head,self.x,self.m,self.n,self.cap
+        w=self.packet_cap;dev=x.device
+        k=self.runtime_k if self.dynamic else self.fixed_k
+        s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,rowwise=True,
+                               runtime_k=k if self.dynamic else None,
+                               max_k=self.seed_count,if_body=if_body)
+        self.state=s;row_bad=s['bad'];self.bad=row_bad
+        packet=torch.zeros((m,w+1),device=dev,dtype=torch.int64)
+        mb=tr.next_power_of_2(m);bd=tr.next_power_of_2(self.d)
+        rc=self.rescue_cap
+        # For direct variants no full-vocabulary mask walk to create a
+        # union, no union buffer, and no second native union GEMM.
+        if self.union_events:self.union_events[0].record()
+        if self.direct:
+            ct=self.no_union_count
+        else:
+            ids=torch.empty(c,device=dev,dtype=torch.int32)
+            ct=torch.zeros(1,device=dev,dtype=torch.int32)
+            ub=torch.zeros_like(ct)
+            vb=min(64,4096//mb) if m>16 else 256
+            union_compact[(tr.cdiv(n,vb),)](s['mask'],ids,ct,ub,n,m,mb,c,vb,row_bad,0,num_warps=4)
+        self.packed_count=ct
+        if self.union_events:self.union_events[1].record()
+        if self.query_events:self.query_events[0].record()
+        if not self.direct:
+            def primary():
+                z=h.native_linear(x,self.gather(ids,ct,c,ub))
+                _union_packet[(m,)](ids,ct,z,s['mask'],row_bad,ub,k,packet,n,c,w,self.rank,tr.next_power_of_2(c),num_warps=4)
+            flag=torch.empty((),device=dev,dtype=torch.bool)
+            _plan_primary[(1,)](ct,ub,self.force,flag,c,num_warps=1)
+            if_body(flag,primary)
+        if self.query_events:self.query_events[1].record()
+
+        # Fused short-list direct path. Its main workload is zero to a few
+        # nonseed candidates; long or invalid rows remain unresolved.
+        if self.fused:
+            t=self.short_tile
+            _fused_short[(m,)](x,h.w,s['seed'],s['seed_values'],s['terminal_ids'],
+                s['mask'],s['terminal'],row_bad,k,self.force,packet,n,self.d,
+                self.seed_count,rc,w,self.rank,bd,t,tr.next_power_of_2(self.seed_count+t),
+                num_warps=8 if bd*t>=8192 else 4,enable_fp_fusion=False)
+
+        def tiled():
+            # Seed scores already exist. Store ONLY nonseed results and
+            # load original token IDs from the terminal list during packing.
+            vals=torch.empty((m,rc),device=dev,dtype=torch.float32)
+            t=self.tile;cta=min(self.tile_ctas,tr.cdiv(rc,t))
+            _tiled_terminal[(cta,m)](x,h.w,s['terminal_ids'],s['terminal'],row_bad,
+                packet,vals,n,self.d,self.seed_count,rc,w,bd,t,cta,
+                num_warps=8 if bd*t>=8192 else 4,enable_fp_fusion=False)
+            _tiled_packet[(m,)](s['seed'],s['seed_values'],s['terminal_ids'],s['mask'],
+                vals,s['terminal'],row_bad,k,packet,n,self.seed_count,rc,w,self.rank,
+                tr.next_power_of_2(rc),min(tr.next_power_of_2(rc),max(64,tr.next_power_of_2(self.seed_count+8))),num_warps=4)
+        flag=torch.empty((),device=dev,dtype=torch.bool)
+        _plan_sparse[(1,)](packet,row_bad,s['counts'],self.force,flag,m,w,rc,mb,num_warps=1)
+        if_body(flag,tiled)
+        if self.query_events:self.query_events[2].record()
+
+        bs=buckets(m)
+        count=torch.empty(1,device=dev,dtype=torch.int32)
+        rows=torch.empty(m,device=dev,dtype=torch.int64)
+        flags=torch.empty(len(bs),device=dev,dtype=torch.bool)
+        _plan_dense_scan[(1,)](packet,self.force,rows,count,flags,m,w,mb,tuple(bs),num_warps=1)
+        for i,b in enumerate(bs):
+            def dense(b=b):
+                rr=rows[:b]
+                z=F.linear(x.index_select(0,rr),h.w)
+                valid=torch.isfinite(z).all(dim=1)
+                vals,idx=z.topk(w,dim=1)
+                _dense_packet[(b,)](idx,vals,valid,rr,count,k,packet,n,w,self.rank,tr.next_power_of_2(w),num_warps=4)
+            if_body(flags[i],dense)
+        if self.query_events:self.query_events[3].record()
+        _finish_query[(1,)](packet,self.force,ct,s['terminal'],row_bad,self.route,self.stats,m,w,mb,num_warps=1)
+        self.y=packet
+        return packet

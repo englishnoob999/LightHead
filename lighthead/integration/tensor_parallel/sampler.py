@@ -13,9 +13,10 @@ from .packet import encode
 from .wire import decode_into
 
 class DeferredSampler(BatchSampler):
-    def __init__(self,m,n,local_cap,device,topk,p,temp,fp64=False,sync_rows=None,graph=True,sync_allow_pad=False,dynamic=False,query_fallback=False):
+    def __init__(self,m,n,local_cap,device,topk,p,temp,fp64=False,sync_rows=None,graph=True,sync_allow_pad=False,dynamic=False,query_fallback=False,optimized_query=False):
         super().__init__(m,n,2*local_cap,device,topk,p,temp,fp64,dynamic=dynamic)
         self.query_fallback=query_fallback
+        self.optimized_query=optimized_query
         self.row_kind=torch.zeros(m,device=device,dtype=torch.int32) if query_fallback else None
         self.local_cap=local_cap;self.sync_rows=sync_rows;self.sync_rank_major=False;self.sync_allow_pad=sync_allow_pad
         if sync_rows is not None and (local_cap<topk or (not sync_allow_pad and local_cap!=topk) or sync_rows<m):raise ValueError("sync mode requires valid fixed-width wire")
@@ -68,7 +69,14 @@ class DeferredSampler(BatchSampler):
         # Retain upstream Gumbel with original global vocabulary IDs.
         from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
         from .sync_kernels import select_route
-        retry=self.reason==1
+        if self.optimized_query:
+            from .sync_kernels import query_sampler_plan
+            retry=torch.empty_like(self.good)
+            retry_flag=torch.empty((),device=self.good.device,dtype=torch.bool)
+            query_sampler_plan(self.head_good,self.good,self.reason,retry,retry_flag,self.route)
+        else:
+            retry=self.reason==1
+            retry_flag=self.head_good&retry.any()&(self.reason!=4).all()
         self.query_sampler_retry=retry
         def compact_retry():
             vals=apply_top_k_top_p_pytorch(self.scaled.clone(),self.K,self.P,allow_cpu_sync=False).contiguous()
@@ -78,8 +86,9 @@ class DeferredSampler(BatchSampler):
                 sample_rows[(self.m,)](vals,self.keys,threshold,retry,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,self.temperature,True,num_warps=4)
             else:
                 sample_rows[(self.m,)](vals,self.keys,threshold,retry,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,num_warps=4)
-        if_body(self.head_good&retry.any()&(self.reason!=4).all(),compact_retry)
-        select_route[(1,)](self.head_good,self.good|retry,self.reason,self.route,self.m,tr.next_power_of_2(self.m),num_warps=1)
+        if_body(retry_flag,compact_retry)
+        if not self.optimized_query:
+            select_route[(1,)](self.head_good,self.good|retry,self.reason,self.route,self.m,tr.next_power_of_2(self.m),num_warps=1)
 
     def run(self,packet,seeds=None,pos=None):
         self.packet.copy_(packet)

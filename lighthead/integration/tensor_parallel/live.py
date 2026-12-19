@@ -24,7 +24,7 @@ def reset_counters(state):
     state['counts'].clear();state.pop('profile_samples',None)
     for shape in state['shapes'].values():
         for key in list(shape):
-            if key in ('audited','sparse','global_fast','global_fallback','sparse_global_fast','both_sparse_global_fast','compact_certified','candidate_native','union_sum','union_max','local_steps','fast_rows','attempted_rows','primary_rows','sparse_rescue_rows','dense_fallback_rows','full_stock_rows','compact_sampler_rescue_rows') or key.startswith(('sampler_route','sampler_reason','local_wire_','local_cutoff_','local_support_')):
+            if key in ('audited','sparse','global_fast','global_fallback','sparse_global_fast','both_sparse_global_fast','compact_certified','candidate_native','union_sum','union_max','local_steps','union_measured_steps','shadow_checked_rows','shadow_mismatch_rows','shadow_native_not_in_packet','shadow_ref_rank_bad','shadow_actual_rank_bad','fast_rows','attempted_rows','primary_rows','sparse_rescue_rows','dense_fallback_rows','full_stock_rows','compact_sampler_rescue_rows') or key.startswith(('sampler_route','sampler_reason','local_wire_','local_cutoff_','local_support_','rank_local_')):
                 shape[key]=0
 
 
@@ -81,6 +81,10 @@ def install(runtime_config=None):
     if cfg.get('strategy')=='single_gather_graph' and ms!=[cfg['bench']['concurrency']]:raise RuntimeError('legacy collective graph requires exactly one configured M')
     profile=bool(cfg.get('profile',False))
     query_fallback=bool(cfg.get('tp2_query_fallback',False))
+    query_mode=cfg.get('tp2_query_mode','legacy')
+    query_shadow=bool(cfg.get('tp2_query_shadow',False))
+    optimized_query=query_fallback and query_mode!='legacy'
+    if query_shadow and (not query_fallback or dynamic or profile):raise ValueError('query shadow requires fixed diagnostic query route')
     if query_fallback and (not public or mode=='audit' or cfg.get('strategy')!='full_gather_graph' or cfg['variant']!='progressive_int5'):
         raise ValueError('query fallback requires public progressive INT5 full_gather_graph speed mode')
     state=dict(runner=None,paths={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic),counts=Counter(),shapes={},bad=0,rank=None,meta={})
@@ -104,6 +108,12 @@ def install(runtime_config=None):
         elif mode=='speed' and not single_gather and cfg.get('strategy')!='rank0_refinement':
             for sm,path in state['paths'].items():
                 steps,sparse,union=path.stats.tolist();state['shapes'][str(sm)].update(local_steps=steps,sparse=sparse,union_sum=union)
+        if not reset and optimized_query and mode=='speed':
+            for sm,path in state['paths'].items():
+                metrics=path.stats.tolist()[3:]
+                state['shapes'][str(sm)].update(zip(
+                    ('rank_local_fused_rows','rank_local_tiled_rows','rank_local_terminal_candidates',
+                     'rank_local_terminal_valid_rows','rank_local_head_rows'),metrics))
         save()
         return dict(rank=state['rank'],mode=mode,scope=state['meta'].get('diagnostic_scope','startup'))
     _flush=flush
@@ -175,7 +185,7 @@ def install(runtime_config=None):
             # the timed decode path; no rank-specific native sampler is used.
             import hashlib,triton
             props=torch.cuda.get_device_properties(w.device)
-            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],query_fallback=query_fallback)
+            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],query_fallback=query_fallback,query_mode=query_mode,query_shadow=query_shadow)
             signature=hashlib.sha256(json.dumps(contract,sort_keys=True).encode()).digest()
             local=torch.tensor(list(signature),device=w.device,dtype=torch.uint8)
             peers=[torch.empty_like(local) for _ in range(2)]
@@ -325,10 +335,14 @@ def install(runtime_config=None):
             h.bind_native(b)
             if query_fallback:
                 from .query_fallback import QueryFallbackPath
-                path=QueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile)
+                if optimized_query:
+                    from .query_optimized import OptimizedQueryFallbackPath
+                    path=OptimizedQueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile,query_mode=query_mode)
+                else:
+                    path=QueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile)
             else:
                 path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,cfg['policy'],rank=rank,packet_topk=opt['k'] if cfg['strategy'] in ('single_gather','single_gather_graph','representative','local_topk') else None,packet_support=width if support else None,graph=not graph_gather,dynamic=dynamic)
-            sampler=DeferredSampler(m,n,path.packet_cap,w.device,opt['k'],opt['p'],opt['temperature'],self.sampler.use_fp64_gumbel,sync_rows=(m if graph_gather else max(ms)) if single_gather else None,graph=not graph_gather,sync_allow_pad=single_gather and (support or cfg['strategy'].startswith('full_gather')),dynamic=dynamic,query_fallback=query_fallback) if not representative or rank==0 else None
+            sampler=DeferredSampler(m,n,path.packet_cap,w.device,opt['k'],opt['p'],opt['temperature'],self.sampler.use_fp64_gumbel,sync_rows=(m if graph_gather else max(ms)) if single_gather else None,graph=not graph_gather,sync_allow_pad=single_gather and (support or cfg['strategy'].startswith('full_gather')),dynamic=dynamic,query_fallback=query_fallback,optimized_query=optimized_query) if not representative or rank==0 else None
             samplers[m]=sampler
             if graph_gather:
                 collective=CollectiveHeadGraph(path,sampler,state['graph_group'],profile=profile)
@@ -379,7 +393,9 @@ def install(runtime_config=None):
         state.update(paths=paths,samplers=samplers,shapes=shapes,stock=stock,head=h,lib=lib,n=n,s=s)
         state['meta'].update(ready=True,local_n=s,padded_n=padded,additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,temperature_cases=temp_cases,profiler_qualification=mode=='audit' and not public,isolated_qualification=public,caps={str(m):p.cap for m,p in paths.items()},tuned_configs=configs,strategy=cfg.get('strategy'),packet_caps={str(m):p.packet_cap for m,p in paths.items()},packet_bytes={str(m):(16*(m if graph_gather else max(ms))*(p.packet_cap+4) if single_gather else 16*m*(p.packet_cap+1)) for m,p in paths.items()},sync_contract=state.get('sync_contract'),normal_collectives=2 if representative else 1 if single_gather else 3,normal_host_decisions=1 if single_gather or representative else 2);
         state['meta']['tp2_query_fallback']=query_fallback
-        if query_fallback:state['meta']['query_fallback_contract']='relaxed_fp16_and_cutoff_ties'
+        if query_fallback:
+            state['meta'].update(query_fallback_contract='relaxed_fp16_and_cutoff_ties',tp2_query_mode=query_mode,tp2_query_shadow=query_shadow)
+            if optimized_query:state['meta'].update(query_tile=next(iter(paths.values())).tile,query_short_tile=next(iter(paths.values())).short_tile)
         if graph_gather:state['meta']['collective_graph_shapes']=sorted(state['collective_graphs'])
         if representative:
             state['meta'].update(representative_rank=0,sampler_graphs=sorted(m for m,sm in samplers.items() if sm is not None),local_graphs=sorted(paths),packet_bytes={str(m):16*(1+max(ms)*(opt['k']+1)) for m in ms},remote_gather_bytes=8*(1+max(ms)*(opt['k']+1)),broadcast_bytes=8*(max(ms)+2))
@@ -438,7 +454,7 @@ def install(runtime_config=None):
                 state['counts']['bypass']+=1;return old_runner(self,h,ib,grammar_output)
             fallback=route not in (0,1);route_disagreement=False
             sparse_ranks=2 if not fallback else 0;cert_votes=2 if route==0 else 0;native_votes=2 if route==1 else 0
-            pos=positions[inds] if fallback or mode=='audit' else None
+            pos=positions[inds] if fallback or mode=='audit' or query_shadow else None
             if mode=='audit':gathered=transport.audit_packet(m)
             if state['rank']==0:state['counts']['representative_samples']+=1
         elif single_gather:
@@ -503,9 +519,11 @@ def install(runtime_config=None):
                 route_disagreement=not torch.equal(peers[0],peers[1]);fallback=fallback or route_disagreement
                 gathered=payload(gathered_sync,m,p.packet_cap)
             sparse_ranks=2 if not fallback else 0;cert_votes=2 if not fallback else 0;native_votes=0
-            pos=positions[inds] if fallback or mode=='audit' else None
+            pos=positions[inds] if fallback or mode=='audit' or query_shadow else None
             if mode=='speed':
-                stats=state['shapes'][str(m)];stats['local_steps']=stats.get('local_steps',0)+1;stats['sparse']+=int(local_sparse==1);stats['union_sum']+=union
+                stats=state['shapes'][str(m)];stats['local_steps']=stats.get('local_steps',0)+1;stats['sparse']+=int(local_sparse==1)
+                if union>=0:
+                    stats['union_sum']+=union;stats['union_measured_steps']=stats.get('union_measured_steps',0)+1
         else:
             elig=torch.tensor([int(eligible),m if eligible else 0,(p.packet_cap if eligible else 0)],device=h.device,dtype=torch.int32)
             dist.all_reduce(elig,group=get_tp_group().device_group);votes_eligible,msum,csum=elig.tolist()
@@ -520,7 +538,7 @@ def install(runtime_config=None):
             decision=torch.stack(((sampler.route>=2).to(torch.int32),p.route.to(torch.int32),(sampler.route==0).to(torch.int32),(sampler.route==1).to(torch.int32)))
             dist.all_reduce(decision,group=get_tp_group().device_group);votes,sparse_ranks,cert_votes,native_votes=decision.tolist();route_disagreement=(votes not in (0,2) or (votes==0 and (sparse_ranks!=2 or cert_votes+native_votes!=2 or cert_votes not in (0,2))));fallback=votes!=0 or route_disagreement
         stats=state['shapes'][str(m)];state['counts']['attempted']+=1
-        args=(ib.expanded_idx_mapping,ib.idx_mapping,ib.idx_mapping_np,pos,ib.input_ids[inds],ib.expanded_local_pos,ib.seq_lens_cpu_upper_bound.numpy()) if fallback or mode=='audit' else None
+        args=(ib.expanded_idx_mapping,ib.idx_mapping,ib.idx_mapping_np,pos,ib.input_ids[inds],ib.expanded_local_pos,ib.seq_lens_cpu_upper_bound.numpy()) if fallback or mode=='audit' or query_shadow else None
         ref=None;filtered=None
         if fallback:
             stats['global_fallback']+=1
@@ -546,7 +564,7 @@ def install(runtime_config=None):
             from .profiling import begin_fallback
             fb_timer=begin_fallback()
         else:fb_timer=None
-        if fallback or mode=='audit':
+        if fallback or mode=='audit' or query_shadow:
             ref=self.model_state.compute_sample_logits(x)
             if ref is None or tuple(ref.shape)!=(m,state['n']) or ref.dtype!=torch.float16:raise RuntimeError('actual TP2 Stock must return full logits on both ranks')
         if fallback:
@@ -560,6 +578,21 @@ def install(runtime_config=None):
         if fb_timer is not None:
             from .profiling import end_fallback
             end_fallback(state,m,fb_timer)
+        if query_shadow and not fallback:
+            # Untimed: both ranks project the very same selected hidden rows
+            # with the original native head, not a second generated sequence.
+            ref_token,_=old_sample(s,ref.clone(),*args,return_logprobs=False)
+            actual=token.reshape(-1).long();native=ref_token.reshape(-1).long()
+            absent=~(sampler.keys.long()==native[:,None]).any(dim=1)
+            vote=torch.stack((actual,native,absent.long()))
+            peers=[torch.empty_like(vote) for _ in range(2)]
+            dist.all_gather(peers,vote,group=get_tp_group().device_group)
+            a,b=peers
+            actual_bad=a[0]!=b[0];ref_bad=a[1]!=b[1]
+            different=(a[0]!=a[1])|(b[0]!=b[1])|actual_bad|ref_bad
+            counts=torch.stack((different.sum(),(a[2].bool()|b[2].bool()).sum(),ref_bad.sum(),actual_bad.sum())).tolist()
+            for name,value in zip(('shadow_checked_rows','shadow_mismatch_rows','shadow_native_not_in_packet','shadow_ref_rank_bad','shadow_actual_rank_bad'),(m,*counts)):
+                stats[name]=stats.get(name,0)+value
         if mode=='audit':
             st=p.state;rank=state['rank'];local_ref=state['stock'](x);actual_shard=ref[:,rank*state['s']:(rank+1)*state['s']].contiguous();sparse=int(p.route.item())==1
             kth=local_ref.topk(opt['k'],dim=1).values[:,-1:];seed=local_ref.gather(1,st['seed']);rf=local_ref.float();glob_k=ref.topk(opt['k'],dim=1).values[:,-1:];keep=ref>=glob_k

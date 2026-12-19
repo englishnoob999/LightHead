@@ -48,7 +48,7 @@ def collect(root,arm,baseline):
         if arm=='progressive':
             ref=dict(workload=work,stock_tokens=stock_tokens,
                      tokens=read(file(speeds[0],'tokens.json')))
-        rates=[];fast=attempts=total=match=positions=0;statuses=[];diagnostic=[];union_sum=0;union_steps=0;primary=rescue=dense=full=sampler_retry=0
+        rates=[];fast=attempts=total=match=positions=0;statuses=[];diagnostic=[];union_sum=0;union_steps=0;local_fused=local_tiled=local_terminal=local_terminal_valid=local_head_rows=0;primary=rescue=dense=full=sampler_retry=0
         for j in speeds:
             detail=by[c,j['repeat']];z=read(file(j,'result.json'))
             rates.append(z['tok_s']);fast+=z['compact_fast_tokens'];attempts+=z['attempted_tokens'];total+=z['tokens']
@@ -66,7 +66,10 @@ def collect(root,arm,baseline):
                     for m in z['qualified_ms']:
                         shape=rank['shapes'][str(m)]
                         union_sum+=shape.get('union_sum',0)
-                        union_steps+=shape.get('local_steps',0)
+                        union_steps+=shape.get('union_measured_steps',shape.get('local_steps',0) if z.get('tp2_query_mode') not in ('direct_tiled','direct_fused') else 0)
+                        local_fused+=shape.get('rank_local_fused_rows',0);local_tiled+=shape.get('rank_local_tiled_rows',0)
+                        local_terminal+=shape.get('rank_local_terminal_candidates',0);local_terminal_valid+=shape.get('rank_local_terminal_valid_rows',0)
+                        local_head_rows+=shape.get('rank_local_head_rows',0)
             else:
                 counters=diagnostics['counts']
                 for m in z['qualified_ms']:
@@ -84,6 +87,9 @@ def collect(root,arm,baseline):
             attempted_tokens=attempts,compact_fast_tokens=fast,total_tokens=total,
             primary_rows=primary,sparse_rescue_rows=rescue,dense_fallback_rows=dense,full_stock_rows=full,compact_sampler_rescue_rows=sampler_retry,
             mean_packed_union=union_sum/union_steps if union_steps else None,
+            rank_local_fused_rows=local_fused if local_head_rows else None,rank_local_tiled_rows=local_tiled if local_head_rows else None,
+            mean_terminal_nonseed=local_terminal/local_terminal_valid if local_terminal_valid else None,
+            rank_local_fused_pct=100*local_fused/local_head_rows if local_head_rows else None,
             token_match_vs_progressive_pct=100*match/positions if positions else None,
             stock_matches_progressive=(stock_tokens==ref['stock_tokens']) if ref is not None else None,
             stock_reference_match=all(x=='MATCH' for x in statuses),
@@ -96,6 +102,8 @@ def main():
     p.add_argument('--tp',type=int,choices=[1,2],default=1)
     p.add_argument('--batch-sizes',nargs='+',type=int,default=[1,2,4,8,16,32,64])
     p.add_argument('--high-bits',nargs='+',type=int,choices=range(3,9),default=[5,6,7,8],help='8 = direct INT8, no refinement')
+    p.add_argument('--tp2-query-optimize',action='store_true',help='Compare legacy and optimized TP2 query rescoring with progressive')
+    p.add_argument('--tp2-query-modes',nargs='+',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused'],help='Select query variants for --tp2-query-optimize')
     p.add_argument('--tp2-query-fallback-only',action='store_true',help='Compare progressive baseline against query-local rescue only (TP2)')
     p.add_argument('--modes',nargs='+',choices=['split','fused','persistent'],default=['split'])
     p.add_argument('--tiles',nargs='+',type=int,choices=[16,32,64,128],default=[32])
@@ -114,7 +122,9 @@ def main():
     p.add_argument('--audit',action='store_true',help='After each E2E arm run separate same-state full Head audit')
     p.add_argument('--assume-rn',action='store_true',required=True)
     a=p.parse_args()
-    if a.tp2_query_fallback_only and (a.tp!=2 or a.audit):p.error('query fallback matrix requires TP2 and no strict head audit')
+    if a.tp2_query_modes and not a.tp2_query_optimize:p.error('--tp2-query-modes requires --tp2-query-optimize')
+    if a.tp2_query_optimize and a.tp2_query_fallback_only:p.error('choose one query matrix option')
+    if (a.tp2_query_fallback_only or a.tp2_query_optimize) and (a.tp!=2 or a.audit):p.error('query fallback matrix requires TP2 and no strict head audit')
     bs=sorted(set(a.batch_sizes));maximum=max(bs)
     if not 1<=min(bs)<=maximum<=64 or not 1<=a.sample_k<=a.seed_count<=256 or maximum*a.seed_count>2048:
         p.error('invalid batch/seed geometry')
@@ -135,7 +145,11 @@ def main():
     if a.workspace is not None:common+=['--workspace',a.workspace]
     arms=[('progressive',[])]
     if a.tp2_query_fallback_only:arms.append(('progressive_query_fallback',['--tp2-query-fallback']))
-    for b in ([] if a.tp2_query_fallback_only else sorted(set(a.high_bits))):
+    if a.tp2_query_optimize:
+        for mode in dict.fromkeys(a.tp2_query_modes or ['legacy','hybrid_tiled','direct_tiled','direct_fused']):
+            name='progressive_query_fallback' if mode=='legacy' else 'progressive_query_'+mode
+            arms.append((name,['--tp2-query-fallback','--tp2-query-mode',mode]))
+    for b in ([] if a.tp2_query_fallback_only or a.tp2_query_optimize else sorted(set(a.high_bits))):
         if b==8:
             arms.append((variant_name(8),['--split-int8-high-bits','8']))
             continue

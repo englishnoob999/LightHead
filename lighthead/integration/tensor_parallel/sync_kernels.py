@@ -115,3 +115,37 @@ def _query_counts(Kind, Retry, Out, M:tl.constexpr,B:tl.constexpr):
 
 def query_counts(kind,retry,out):
     _query_counts[(1,)](kind,retry,out,kind.numel(),tr.next_power_of_2(kind.numel()),num_warps=1)
+
+@tr.jit
+def _query_sampler_plan(HeadGood,Good,Reason,Retry,Flag,Route,M:tl.constexpr,B:tl.constexpr):
+    r=tl.arange(0,B)
+    head=tl.load(HeadGood)
+    good=tl.load(Good+r,r<M,True)
+    reason=tl.load(Reason+r,r<M,0)
+    retry=(r<M)&(reason==1)
+    malformed=tl.sum(((r<M)&(reason==4)).to(tl.int32),0)>0
+    accepted=tl.sum(((r<M)&~(good|retry)).to(tl.int32),0)==0
+    tl.store(Retry+r,retry,r<M)
+    tl.store(Flag,head&~malformed&(tl.sum(retry.to(tl.int32),0)>0))
+    tl.store(Route,tl.where(~head,3,tl.where(malformed,4,tl.where(accepted,0,2))))
+
+def query_sampler_plan(head,good,reason,retry,flag,route):
+    m=reason.numel()
+    _query_sampler_plan[(1,)](head,good,reason,retry,flag,route,m,tr.next_power_of_2(m),num_warps=1)
+
+
+@tr.jit
+def _query_decision(Ready,Route,LocalRoute,Union,Kind,Retry,Out,M:tl.constexpr,B:tl.constexpr):
+    tl.store(Out,tl.load(Ready).to(tl.int32))
+    tl.store(Out+1,tl.load(Route).to(tl.int32))
+    tl.store(Out+2,tl.load(LocalRoute).to(tl.int32))
+    tl.store(Out+3,tl.load(Union).to(tl.int32))
+    r=tl.arange(0,B);kind=tl.load(Kind+r,r<M,0)
+    retry=tl.load(Retry+r,r<M,False)
+    for i in tl.static_range(1,4):
+        tl.store(Out+3+i,tl.sum(((r<M)&(kind==i)).to(tl.int32),0))
+    tl.store(Out+7,tl.sum(retry.to(tl.int32),0))
+
+def query_decision(ready,route,local_route,union,kind,retry,out):
+    m=kind.numel()
+    _query_decision[(1,)](ready,route,local_route,union,kind,retry,out,m,tr.next_power_of_2(m),num_warps=1)
