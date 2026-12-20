@@ -440,3 +440,52 @@ transformer body. The profiler checks captured attempts and compact success
 against the normal counters. Use `--fixed-m` for a separate fixed-M benchmark.
 TP1 timed diagnostics currently support fixed-capacity fixed-request graphs,
 not speculative or full-head audit execution. TP2 profiling is unchanged.
+
+### Compact TP1 CUDA graph storage
+
+Ordinary TP1 performance mode now defaults to `--graph-memory compact`
+(`LIGHTHEAD_GRAPH_MEMORY=compact` for serving). Use `--graph-memory legacy`
+to reproduce the previous graph layout. Strict mode defaults to legacy; TP2
+and speculative paths keep legacy. Explicit compact on TP1 strict or
+`--audit-head` is supported for same-state verification.
+
+Compact mode does not relax head bounds, sampler certificates, tie handling or
+the native FP16/BF16 projection. It uses separate, shape-contiguous views of
+the fixed-address workspace for raw dense logits, filtered FP32 logits, seed
+mask and final mask when `--workspace shared` is enabled. The existing
+thread/stream admission guard remains mandatory; sampler tokens, request
+state, route counters and graph allocator pools remain private. Do not assume
+scratch output from an older replay remains valid after another shape runs.
+No shared CUDA graph allocator pool is introduced.
+
+Fixed-request capture consolidates the duplicate dense native sampler
+branches for head rejection and sampler rejection/split tie. The candidate
+native rescue remains independent, and a split tie still triggers stock
+recomputation for the whole batch. Dynamic serving already has a common
+dense fallback body. Eager warmup and native recheck cache is reclaimed
+only at startup. Compact startup replays all qualified M in different orders,
+checks forced fallback projection bits and tokens, and compares repeated
+normal replay tokens. Any failed check aborts initialization.
+
+In compact TP1 profiles, `dense_recompute_gpu_us` contains the common dense
+head + native sampler conditional, including head rejection; the old
+`dense_head_gpu_us` and `dense_sampler_gpu_us` boundaries no longer contain
+the full separate dense calls. Compare the total dense fallback spans for
+legacy vs compact. Use regular speed runs for throughput comparisons.
+
+For an A/B memory test use the identical command, shapes and workload with
+`--graph-memory legacy` and `--graph-memory compact` and different output
+directories. `startup.json` records `graph_memory`,
+`capture_memory_by_m`, `additional_allocated_bytes`,
+`additional_reserved_bytes` and `compact_cross_shape_checked_ms`.
+For exact-state audits:
+
+```bash
+python scripts/verify_same_state.py --from-run runs/moe_tp1_profile \
+  --batch-sizes 1 16 32 64 --assume-rn --audit-head --graph-memory compact \
+  --out runs/moe_tp1_compact_audit
+```
+
+Startup tests are empirical, not an all-input guarantee; GPU A/B testing
+is required before treating the compact layout as validated. The original
+strict graph remains available without compact memory.

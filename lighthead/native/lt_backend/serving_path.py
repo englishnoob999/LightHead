@@ -33,7 +33,7 @@ def candidate_argmax(Keys, Values, Targets, Tokens, Bad, N:tl.constexpr,
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False):
         if not dynamic:raise ValueError("dynamic serving only")
         self.policy=policy;self.layout=layout;self.dynamic=True
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
@@ -47,6 +47,11 @@ class DynamicServingPath(DynamicCapacityPath):
         if not self.rowwise_target:
             self._keys={c:torch.full((m,c),n,device=dev,dtype=torch.int32) for c in self.active_caps}
             self._values={c:torch.full((m,c),-torch.inf,device=dev,dtype=x.dtype) for c in self.active_caps}
+        self.compact_memory=bool(compact_memory and not greedy_logits and len(self.active_caps)==1)
+        scratch=getattr(head,'shared_workspace',None)
+        dense=scratch is not None and bool(getattr(scratch,'dense',None)) and self.compact_memory
+        filtered=scratch.dense_view('filtered',m,n) if dense else None
+        logits=scratch.dense_view('logits',m,n) if dense else None
         self.fp64 = fp64
         self.draft_targets = draft_targets
         self.stock_draft_tokens = stock_draft_tokens
@@ -55,7 +60,7 @@ class DynamicServingPath(DynamicCapacityPath):
         if greedy_target:
             self.target_tokens = torch.empty((m, 3), device=dev, dtype=torch.int64)
         if not greedy_logits:
-            self.samplers={c:BatchSampler(m,n,c,dev,head.sample_k,p,temp,fp64,dynamic=dynamic,dtype=x.dtype) for c in self.active_caps}
+            self.samplers={c:BatchSampler(m,n,c,dev,head.sample_k,p,temp,fp64,dynamic=dynamic,dtype=x.dtype,filtered_buffer=filtered) for c in self.active_caps}
             self.sampler=self.samplers[self.capmax]
             self._materializers={c:s.materialize for c,s in self.samplers.items()}
             # Only capacity-dependent scaled buffers differ. The native sampler and
@@ -66,7 +71,7 @@ class DynamicServingPath(DynamicCapacityPath):
             self.sampler.materialize=lambda keys:self._materializers[self.audit_capacity()](keys)
         self.enabled=torch.ones(len(self.active_caps),device=dev,dtype=torch.bool)
         self.init_stats(x,caps,padding)
-        BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph,keep_logits=not greedy_target)
+        BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph,keep_logits=not greedy_target,logits_buffer=logits,release_warm=self.compact_memory)
         self.reset_stats()
 
     def execute(self,if_body,warm=False):

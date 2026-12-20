@@ -46,7 +46,7 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
 
 
 class DynamicCapacityPath(ProgressiveSamplingPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False):
         self.policy=policy;self.layout=layout
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
@@ -58,9 +58,14 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
             self.profile_timer=GraphProfile()
         self.capmax=max(self.active_caps);m=x.shape[0];n=head.n;dev=x.device
         self.legacy=True;self.head_only=False
+        self.compact_memory=bool(compact_memory and len(self.active_caps)==1)
+        scratch=getattr(head,'shared_workspace',None)
+        dense=scratch is not None and bool(getattr(scratch,'dense',None)) and self.compact_memory
+        filtered=scratch.dense_view('filtered',m,n) if dense else None
+        logits=scratch.dense_view('logits',m,n) if dense else None
         self._keys={c:torch.full((m,c),n,device=dev,dtype=torch.int32) for c in self.active_caps}
         self._values={c:torch.full((m,c),-torch.inf,device=dev,dtype=x.dtype) for c in self.active_caps}
-        self.samplers={c:BatchSampler(m,n,c,dev,head.sample_k,p,temp,fp64,dtype=x.dtype) for c in self.active_caps}
+        self.samplers={c:BatchSampler(m,n,c,dev,head.sample_k,p,temp,fp64,dtype=x.dtype,filtered_buffer=filtered) for c in self.active_caps}
         self.sampler=self.samplers[self.capmax]
         self._materializers={c:s.materialize for c,s in self.samplers.items()}
         # Only capacity-dependent scaled buffers differ. The native sampler and
@@ -71,7 +76,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         self.sampler.materialize=lambda keys:self._materializers[self.audit_capacity()](keys)
         self.enabled=torch.ones(len(self.active_caps),device=dev,dtype=torch.bool)
         self.init_stats(x,caps,padding)
-        BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph)
+        BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph,logits_buffer=logits,release_warm=self.compact_memory)
         self.reset_stats()
 
     def init_stats(self,x,caps,padding):
@@ -121,6 +126,11 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
             return F.linear(x,w)
         def stock_logits():
             logits=full_linear(x,h.w)
+            if self.compact_memory:
+                # Store raw stock logits for the existing forced-fallback and
+                # full-head audits. This runs only on the dense route.
+                self.y.copy_(logits)
+                logits=self.y
             return softcap.transform(logits) if softcap is not None else logits
         # The original seed GEMM has its own independently qualified shape.
         # Final capacity may be smaller than M*seed_count when rows overlap.
@@ -156,7 +166,9 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
                 sample_rows[(m,)](q.scaled,keys,q.threshold,q.good,q.mapping,q.seeds,q.pos,q.token,c,n,b,q.fp64,num_warps=4)
             if_body(flags[i],head_branch)
         if profile:profile.mark('rescore_end')
-        def fallback():self.y.copy_(full_linear(x,h.w));self.route.zero_();self.used_capacity.zero_()
+        def fallback():
+            if not self.compact_memory:self.y.copy_(full_linear(x,h.w))
+            self.route.zero_();self.used_capacity.zero_()
         flag=torch.empty((),device=dev,dtype=torch.bool);fallback_flag[(1,)](self.route,bad,flag,num_warps=1);if_body(flag,fallback)
         if profile:profile.mark('dense_head_end')
         head_good=self.route==1
@@ -165,9 +177,9 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
             # Dense softcap is performed only inside the fallback branch.
             vals=self._values[c] if softcap is None else softcap.compact(self._values[c],self._keys[c],n)
             if softcap is None:
-                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,profile=profile)
+                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,profile=profile,compact_dense=self.compact_memory)
             else:
-                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,transform_full=softcap.transform,profile=profile)
+                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,transform_full=softcap.transform,profile=profile,compact_dense=self.compact_memory)
             self.account_route(samp,uc)
             if profile:profile.mark('graph_end')
             return samp.token

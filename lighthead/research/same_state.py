@@ -91,6 +91,7 @@ def summarize(folder, c, repeat):
                   accounting_or_api_bad=accounting_bad)
     result['rescore_backend']=z.get('rescore_backend','lt')
     result['workspace']=z.get('workspace','private')
+    result['graph_memory']=z.get('graph_memory','legacy')
     result['lighthead_mode']=z.get('lighthead_mode','performance')
     if a.get('audit_head'):
         if z.get('head_audited_tokens')!=z['attempted_tokens'] or z.get('head_audit_bad')!=0 or not z['attempted_tokens']:
@@ -168,14 +169,17 @@ def main(argv=None):
         p.add_argument('--from-run',type=Path,required=True); p.add_argument('--out',type=Path,required=True)
         p.add_argument('--batch-sizes',type=int,nargs='+'); p.add_argument('--speed-repeats',type=int,default=1); p.add_argument('--assume-rn',action='store_true'); p.add_argument('--audit-head',action='store_true',help='Additionally audit accelerated Head internals (TP1)')
         p.add_argument('--workspace',choices=['private','shared'],default=None,help='Override workspace mode; default inherits source benchmark')
+        p.add_argument('--graph-memory',choices=['legacy','compact'],default=None,help='Override graph memory; default inherits source benchmark')
         p.add_argument('--lighthead-mode',choices=['performance','strict'],default=None,help='Override source execution mode; --audit-head always uses strict')
         a=p.parse_args(argv)
         workloads=source_workloads(a.from_run,a.batch_sizes)
-        if a.audit_head or a.workspace is not None or a.lighthead_mode is not None:
+        if a.audit_head or a.workspace is not None or a.lighthead_mode is not None or a.graph_memory is not None:
             overrides={}
             if a.audit_head:overrides['audit_head']=True
             if a.workspace is not None:overrides['workspace']=a.workspace
             if a.lighthead_mode is not None:overrides['lighthead_mode']=a.lighthead_mode
+            if a.graph_memory is not None:overrides['graph_memory']=a.graph_memory
+            elif a.audit_head or a.lighthead_mode=='strict':overrides['graph_memory']='legacy'
             workloads=((dict(settings,**overrides),bank) for settings,bank in workloads)
     else:
         p=evaluation_parser(False,same_state=True); a=p.parse_args(argv)
@@ -190,8 +194,10 @@ def main(argv=None):
         if a.tp!=2 and (a.tp2_assets or a.tp2_capacity or a.tp2_capacity_policy!='reference'):p.error('TP2 options require --tp 2')
         if a.tp2_assets and not (a.tp2_assets/'manifest.json').is_file():p.error('missing rank assets manifest')
         if a.tp2_capacity and a.tp2_capacity<max(a.sample_k,max(a.batch_sizes)*a.seed_count):p.error('TP2 capacity too small for seed union')
-        from lighthead.native.lt_backend.workspace import resolve_workspace
-        try:a.workspace=resolve_workspace(a.workspace,a.tp)
+        from lighthead.native.lt_backend.workspace import resolve_workspace,resolve_graph_memory
+        try:
+            a.workspace=resolve_workspace(a.workspace,a.tp)
+            a.graph_memory=resolve_graph_memory(a.graph_memory,a.tp,'strict' if a.audit_head else a.lighthead_mode)
         except ValueError as exc:p.error(str(exc))
         workloads=direct_workloads(a)
     if a.speed_repeats<1:p.error('positive --speed-repeats required')

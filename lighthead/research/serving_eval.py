@@ -62,6 +62,9 @@ def worker(config):
     workspace=a.get('workspace','private')
     if workspace not in ('private','shared'):raise ValueError('invalid workspace mode')
     os.environ['LIGHTHEAD_SHARE_WORKSPACE']='1' if workspace=='shared' else '0'
+    from lighthead.native.lt_backend.workspace import resolve_graph_memory
+    graph_memory=resolve_graph_memory(a.get('graph_memory'),tp,head_mode)
+    os.environ['LIGHTHEAD_GRAPH_MEMORY']=graph_memory
     backend='lt'
     if a.get('dtype','half')=='bfloat16':
         if a['tp']!=1 or not 2.**-20<=a['temperature']<=2.**20:raise ValueError('experimental BF16 requires TP1, Lt, bounded temperature and no batch invariance')
@@ -127,6 +130,9 @@ def worker(config):
     if tp==1 and (z.get('rescore_backend','lt')!=backend or bool(z.get('full_head_audit'))!=full_audit or z.get('execution_mode')!=head_mode):raise RuntimeError('requested rescore backend/audit/execution mode not confirmed')
     if tp==1 and mode=='speed' and bool(z.get('padding_enabled'))!=padding_enabled(head_mode,tp):raise RuntimeError('requested M-padding policy not confirmed')
     if tp==1 and bool(z.get('profile_enabled'))!=bool(a.get('tp_profile')):raise RuntimeError('requested TP1 profiling mode not confirmed')
+    if tp==1 and z.get('graph_memory','legacy')!=graph_memory:raise RuntimeError('requested graph memory mode not confirmed')
+    if tp==1 and mode=='speed' and graph_memory=='compact' and (not z.get('compact_graph_memory') or sorted(z.get('compact_cross_shape_checked_ms',[]))!=sorted(z.get('paths',[]))):
+        raise RuntimeError('compact graph memory startup cross-shape checks not confirmed')
     if mode=='speed' and any(bool(q.get('shared_workspace'))!=(workspace=='shared') for q in ([z] if tp==1 else [r['meta'] for r in d])):
         raise RuntimeError('requested workspace mode not confirmed on every rank')
     shapes=z.get('paths',[]) if tp==1 else z.get('collective_graph_shapes',[])
@@ -149,7 +155,7 @@ def worker(config):
             if (case['mode']!=mode or case.get('batch_invariant') or case.get('trace')
                     or bool(case.get('verification'))!=bool(cfg.get('verification'))
                     or bool(case.get('timed_benchmark'))!=bool(cfg.get('timed_benchmark'))
-                    or ca.get('rescore_backend','lt')!=backend or ca.get('workspace','private')!=workspace or ca.get('split_int8_high_bits')!=split_bits or ca.get('split_int8_mode','split')!=split_mode or ca.get('split_int8_tile',32)!=split_tile or bool(ca.get('tp2_query_fallback'))!=bool(a.get('tp2_query_fallback')) or ca.get('tp2_query_mode','legacy')!=a.get('tp2_query_mode','legacy') or ca.get('tp2_seed_mode','native')!=a.get('tp2_seed_mode','native') or bool(ca.get('tp2_query_shadow'))!=bool(a.get('tp2_query_shadow')) or bool(ca.get('tp_profile'))!=bool(a.get('tp_profile')) or ca['tp']!=tp or ca['concurrency']>a['concurrency']):
+                    or ca.get('rescore_backend','lt')!=backend or ca.get('workspace','private')!=workspace or resolve_graph_memory(ca.get('graph_memory'),tp,head_mode)!=graph_memory or ca.get('split_int8_high_bits')!=split_bits or ca.get('split_int8_mode','split')!=split_mode or ca.get('split_int8_tile',32)!=split_tile or bool(ca.get('tp2_query_fallback'))!=bool(a.get('tp2_query_fallback')) or ca.get('tp2_query_mode','legacy')!=a.get('tp2_query_mode','legacy') or ca.get('tp2_seed_mode','native')!=a.get('tp2_seed_mode','native') or bool(ca.get('tp2_query_shadow'))!=bool(a.get('tp2_query_shadow')) or bool(ca.get('tp_profile'))!=bool(a.get('tp_profile')) or ca['tp']!=tp or ca['concurrency']>a['concurrency']):
                 raise ValueError('incompatible reusable case')
             progress(f"Reusing engine for C={ca['concurrency']}")
             write(cr/'engine_args.json',kw);write(cr/'startup.json',d)
@@ -227,6 +233,7 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
         write(root/'fallback.json',dict(summary=report,shapes=by_shape))
         csvwrite(root/'fallback_by_shape.csv',by_shape)
     result['workspace']=a.get('workspace','private')
+    result['graph_memory']=metas[0].get('graph_memory','legacy')
     result['workspace_shared_active']=all(bool(z.get('shared_workspace')) for z in metas)
     for key in ('additional_bytes','additional_allocated_bytes','additional_reserved_bytes','shared_workspace_bytes'):
         result[key+'_per_rank']=[z.get(key,0) for z in metas]
@@ -271,6 +278,7 @@ def parser(verify, same_state=False):
     p.add_argument('--split-int8-mode',choices=['split','fused','persistent'],default='split',help='Experimental screening/refinement launch strategy')
     p.add_argument('--split-int8-tile',type=int,choices=[16,32,64,128],default=32,help='Vocabulary tile size for fused/persistent modes')
     p.add_argument('--workspace',choices=['private','shared'],default=None,help='Fixed-address scratch sharing: default shared for TP1, private for TP2')
+    p.add_argument('--graph-memory',choices=['legacy','compact'],default=os.getenv('LIGHTHEAD_GRAPH_MEMORY'),help='TP1 graph storage layout; default compact in performance, legacy in strict')
     if same_state:p.add_argument('--audit-head',action='store_true',help='TP1 untimed: additionally audit bounds, seed bits, candidates, FP16 logits and filtered logits')
     if not verify and not same_state:
         p.add_argument('--per-c-engine',action='store_true',help='Use the legacy separate engine per C rather than one shared engine per mode/repeat')
@@ -287,7 +295,8 @@ def apply_benchmark_mode(a):
     from lighthead.integration.shape_policy import execution_mode
     a.lighthead_mode=execution_mode(getattr(a,'lighthead_mode',None) or os.getenv('LIGHTHEAD_MODE'))
     if a.tp>1 and a.lighthead_mode=='strict':raise ValueError('strict LightHead acceleration requires --tp 1; use stock for strict TP>=2')
-    from lighthead.native.lt_backend.workspace import resolve_workspace
+    from lighthead.native.lt_backend.workspace import resolve_workspace,resolve_graph_memory
+    a.graph_memory=resolve_graph_memory(getattr(a,'graph_memory',None),a.tp,a.lighthead_mode)
     a.workspace=resolve_workspace(getattr(a,'workspace',None),a.tp)
     return a
 
@@ -326,7 +335,7 @@ def run(a):
     reuse=not (getattr(a,'per_c_engine',False) or (a.tp_profile and a.tp==2))
     jobs=[];rows=[];prepared=[]
     def save(complete=False):
-        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode','legacy'),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
+        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),graph_memory=a.graph_memory,split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode','legacy'),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
         fields=list(dict.fromkeys(k for r in rows for k in r))
         csvwrite(out/'speed.csv',[{k:r.get(k) for k in fields} for r in sorted(rows,key=lambda r:(r['c'],r['mode']!='stock',r['repeat']))])
         reports=[r for r in rows if r['mode']=='speed']
@@ -421,7 +430,7 @@ def verify_run(root,out=None):
                 matching_token_positions=r['matching_token_positions'],total_tokens=r['total_tokens'],token_match_pct=r['token_match_pct'],
                 exact_sequences=r['exact_sequences'],total_sequences=n,sequence_match_pct=100*r['exact_sequences']/n,
                 exact_text_sequences=r['exact_text_sequences'],text_match_pct=100*r['exact_text_sequences']/n,
-                compact_fast_tokens=speed['compact_fast_tokens'],attempted_tokens=speed['attempted_tokens'],workspace=speed.get('workspace','private'),lighthead_mode=speed.get('lighthead_mode',man.get('lighthead_mode','legacy_exact')),lighthead_additional_allocated_bytes=max(speed.get('additional_allocated_bytes_per_rank',[0])),lighthead_additional_reserved_bytes=max(speed.get('additional_reserved_bytes_per_rank',[0])),lighthead_shared_workspace_bytes=max(speed.get('shared_workspace_bytes_per_rank',[0])),status='MATCH' if r['exact'] and r['text_exact'] is not False else 'UNMATCH',diagnostic_status=status['status'],missing_fast_ms=status['missing_fast_ms'],**speed.get('fallback',{})))
+                compact_fast_tokens=speed['compact_fast_tokens'],attempted_tokens=speed['attempted_tokens'],workspace=speed.get('workspace','private'),graph_memory=speed.get('graph_memory','legacy'),lighthead_mode=speed.get('lighthead_mode',man.get('lighthead_mode','legacy_exact')),lighthead_additional_allocated_bytes=max(speed.get('additional_allocated_bytes_per_rank',[0])),lighthead_additional_reserved_bytes=max(speed.get('additional_reserved_bytes_per_rank',[0])),lighthead_shared_workspace_bytes=max(speed.get('shared_workspace_bytes_per_rank',[0])),status='MATCH' if r['exact'] and r['text_exact'] is not False else 'UNMATCH',diagnostic_status=status['status'],missing_fast_ms=status['missing_fast_ms'],**speed.get('fallback',{})))
         csvwrite(dst/'summary.csv',report)
         print('\nC   vLLM w/o Qrita tok/s   LightHead tok/s    Gain    Token match    Exact texts    Status',flush=True)
         for r in report:
@@ -449,7 +458,7 @@ def main(verify=False):
     if not verify:
         try:apply_benchmark_mode(a)
         except ValueError as exc:p.error(str(exc))
-        print(f'[benchmark] mode={a.benchmark_mode} lighthead_mode={a.lighthead_mode} rescore={a.rescore_backend} workspace={a.workspace} fixed_output_lengths={a.fixed_m} per_c_engine={a.per_c_engine} vanilla_repeats={a.stock_repeats}',flush=True)
+        print(f'[benchmark] mode={a.benchmark_mode} lighthead_mode={a.lighthead_mode} rescore={a.rescore_backend} workspace={a.workspace} graph_memory={a.graph_memory} fixed_output_lengths={a.fixed_m} per_c_engine={a.per_c_engine} vanilla_repeats={a.stock_repeats}',flush=True)
     if getattr(a,'compare_qrita',False) and (a.tp!=1 or os.getenv('VLLM_ENABLE_V1_MULTIPROCESSING')!='0' or not 0<a.top_p<1 or a.tp_profile):p.error('--compare-qrita requires TP1, VLLM_ENABLE_V1_MULTIPROCESSING=0, active top-p and no profiling')
     if a.tp2_seed_mode!='native' and (not a.tp2_query_fallback or a.tp2_query_mode=='legacy'):p.error('rowwise seed requires optimized TP2 query mode')
     if a.tp2_query_mode=='direct_fused_global' and a.tp2_seed_mode!='native':p.error('global threshold requires native seed')

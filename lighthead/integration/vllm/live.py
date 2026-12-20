@@ -87,6 +87,8 @@ def install(runtime_config=None):
     if profile and (not public or dynamic or full_audit or mode not in ('stock','speed')):
         raise ValueError('TP1 profiling requires ordinary fixed-request diagnostic stock/speed mode')
     execution_mode=cfg.get('execution_mode','strict')
+    graph_memory=cfg.get('graph_memory','legacy')
+    compact_memory=bool(public and mode=='speed' and graph_memory=='compact')
     pad_m=bool(public and mode=='speed' and cfg.get('pad_m') and execution_mode=='performance' and not full_audit)
     if full_audit and (not public or dynamic or mode!='speed'):
         raise RuntimeError('full head audit is TP1 diagnostic speed path only')
@@ -145,7 +147,7 @@ def install(runtime_config=None):
         state.update(paths={}, dispatch={}, m=0, verification=None, snapshots=None, scratch=None)
         state['policy'].requests.clear()
         if profile:state['profile_samples'].reset()
-        plugin.LOADED['lighthead_runtime']=dict(ready=mode=='stock',mode=mode,execution_mode=execution_mode,profile_enabled=profile,padding_enabled=False,paths=[],reference='pytorch_native',lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True);flush()
+        plugin.LOADED['lighthead_runtime']=dict(ready=mode=='stock',mode=mode,execution_mode=execution_mode,profile_enabled=profile,graph_memory=graph_memory,padding_enabled=False,paths=[],reference='pytorch_native',lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True);flush()
         if mode=='stock':
             if profile:install_stock_hooks(state,self)
             return out
@@ -387,12 +389,15 @@ def install(runtime_config=None):
             planned_fp64=json.loads(Path(cfg['dispatch_plan']).read_text())['fp64_gumbel']
             if planned_fp64!=bool(fp64):print('[dispatch] standalone/live Gumbel precision differs; live audit still required',flush=True)
         startup_check(h,plans);bind(h,plans)
+        # Never alias speculative/verification buffers between independently
+        # invoked projections. The ordinary TP1 runner owns serial replay.
+        compact=compact_memory and role is None and not greedy_logits
         scratch=None
         if public and cfg.get('share_workspace'):
             from lighthead.native.lt_backend.workspace import SharedWorkspace
-            scratch=SharedWorkspace(w,max(cfg['batch_sizes']),max(c for cs,_ in startup_shapes.values() for c in cs),budget)
+            scratch=SharedWorkspace(w,max(cfg['batch_sizes']),max(c for cs,_ in startup_shapes.values() for c in cs),budget,dense_scratch=compact)
             h.shared_workspace=scratch
-        paths={};qualification={};hits=[];profiled=[];missing=[];checks={};enabled_by_m={};dispatch_by_m={};shape_memory={}
+        paths={};qualification={};hits=[];profiled=[];missing=[];checks={};enabled_by_m={};dispatch_by_m={};shape_memory={};replay_probes={}
         for m in cfg['batch_sizes']:
             if public:
                 memory_start=report_memory(f'M={m} Native restore start')
@@ -435,6 +440,9 @@ def install(runtime_config=None):
                 if public:
                     backend.close();missing.append(m);print(f'[LightHead] M={m} Stock only: projection mismatch',flush=True);continue
                 raise RuntimeError('live stock projection mismatch')
+            if compact:
+                del actual,ref
+                if softcap is not None:del raw
             dispatch_mode,planned=check_choice(dispatch[str(m)],caps)
             enabled=[c for c in planned if c in entry['enabled_caps']] if mode=='speed' and entry is not None else planned
             if not enabled:backend.close();continue
@@ -450,6 +458,11 @@ def install(runtime_config=None):
             ) if dynamic else {}
             if pad_m and not greedy_logits:path_options['padding']=True
             if profile:path_options['profile']=True
+            if compact:path_options['compact_memory']=True
+            if compact:
+                # Native recheck graphs are temporary. Return their inactive
+                # allocator blocks before building another persistent graph.
+                torch.cuda.synchronize(w.device);torch.cuda.empty_cache()
             if public:memory_capture=report_memory(f'M={m} CUDA Graph capture start')
             p=make_path(dispatch_mode,h,x,caps,cfg['seed_count'],cfg['policy'],'legacy',opt['p'],opt['temperature'],fp64,enabled=enabled,**path_options)
             enabled_by_m[str(m)]=enabled
@@ -495,8 +508,13 @@ def install(runtime_config=None):
                         token=p.sampler.token.clone();p.sampler.native(p.y)
                         if not torch.equal(token,p.sampler.token):raise RuntimeError(f'LightHead dynamic sampler forced fallback token mismatch M={m}')
                 finally:p.force.zero_()
+                if compact:replay_probes[m]=(z.clone(),p.sampler.token.clone())
             p.reset_stats()
             paths[m]=p
+            if compact:
+                # Release ordinary eager/qualification cache, not live graph
+                # storage. Startup only; never call on decode.
+                torch.cuda.synchronize(w.device);torch.cuda.empty_cache()
             if public:
                 memory_end=report_memory(f'M={m} CUDA Graph ready')
                 shape_memory[str(m)]=dict(before_native=memory_start,before_capture=memory_capture,after_capture=memory_end,
@@ -506,7 +524,35 @@ def install(runtime_config=None):
             if public:
                 reject_startup(f'no Native-qualified shape; requested={cfg["batch_sizes"]}, missing={missing}');return None
             raise RuntimeError('LightHead runtime no qualified shape/cache hit; run audit first or refresh qualification')
-        torch.cuda.synchronize(w.device);extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
+        if compact:
+            # Revisit captured graphs in reverse order after the larger shapes
+            # have used the same scratch. Recheck native bits and deterministic
+            # forced-fallback tokens, then alternate normal replays too. No
+            # full-vocabulary result is retained across graph replays.
+            normal={}
+            for m in reversed(sorted(paths)):
+                p=paths[m];z,tokens=replay_probes[m]
+                inds=torch.arange(m,device=w.device,dtype=torch.int64)
+                p.force.fill_(True)
+                try:
+                    p.run(z,inds,inds)
+                    if int(p.route.item())!=0 or int(p.sampler.route.item())!=3 or not torch.equal(p.y.view(torch.int16),projection(z,w).view(torch.int16)) or not torch.equal(p.sampler.token,tokens):
+                        raise RuntimeError(f'LightHead compact graph cross-shape forced fallback mismatch M={m}')
+                finally:p.force.zero_()
+                p.run(z,inds,inds);normal[m]=p.sampler.token.clone()
+            for m in sorted(paths):
+                p=paths[m];z,_=replay_probes[m]
+                inds=torch.arange(m,device=w.device,dtype=torch.int64);p.run(z,inds,inds)
+                if not torch.equal(normal[m],p.sampler.token):
+                    raise RuntimeError(f'LightHead compact graph cross-shape normal replay mismatch M={m}')
+                p.reset_stats()
+            replay_probes.clear();normal.clear()
+            plugin.LOADED['lighthead_runtime']['compact_cross_shape_checked_ms']=sorted(paths)
+            print(f'[LightHead] compact graph cross-shape checks passed M={sorted(paths)}',flush=True)
+        torch.cuda.synchronize(w.device)
+        if compact:torch.cuda.empty_cache()
+        if public:plugin.LOADED['lighthead_runtime']['graph_memory_final']=report_memory(f'TP1 {graph_memory} graph memory final')
+        extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
         if isinstance(getattr(runner,'model_memory_usage',None),(int,float)):runner.model_memory_usage+=extra
         if greedy_logits:
             mode_label = ' (greedy token output)' if role == 'target' else ''
@@ -519,7 +565,7 @@ def install(runtime_config=None):
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         state['dispatch']=dispatch_shapes(paths,padding=pad_m)
         if mode=='speed' and not explicit:state['snapshots']=Snapshots({m:paths[b] for m,b in state['dispatch'].items()})
-        plugin.LOADED['lighthead_runtime'].update(padding_enabled=pad_m,dispatch_m={str(m):b for m,b in state['dispatch'].items()},capture_memory_by_m=shape_memory)
+        plugin.LOADED['lighthead_runtime'].update(padding_enabled=pad_m,graph_memory=graph_memory,compact_graph_memory=compact,dispatch_m={str(m):b for m,b in state['dispatch'].items()},capture_memory_by_m=shape_memory)
         if public:print(f'[LightHead] TP1 ready M={sorted(paths)}; mode={execution_mode}; padding={pad_m}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
         plugin.LOADED['lighthead_runtime'].update(ready=True,paths=sorted(paths),fingerprint=key,qualification=qualification,selected_caps={str(m):p.native for m,p in paths.items()},additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,profiler_qualification=bool(profiled) and (not public),isolated_qualification=public,profiled_ms=profiled,cache_hit_ms=hits,missing_cache_ms=missing,fresh_selected_checks=checks,dynamic_capacity=True,lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuned_configs=plans,dispatch_by_m=dispatch_by_m,dispatch_planned_fp64_gumbel=planned_fp64,dispatch_live_fp64_gumbel=bool(fp64),enabled_caps=enabled_by_m,seed_caps={str(m):p.seed_cap for m,p in paths.items()});flush();return None
     @functools.wraps(old_execute)

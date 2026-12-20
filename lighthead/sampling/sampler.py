@@ -17,7 +17,7 @@ def check_native():
     if not all(s in source for s in ('descending=False','logits_sort < top_k_mask','logits_sort.softmax','torch.cumsum','probs_sum <= 1 - p','top_p_mask[:, -1] = False','logits.scatter_')):raise RuntimeError('Native filter contract changed; do not use certificate')
 
 class BatchSampler:
-    def __init__(self,m,n,cap,device,topk,p,temp,fp64=False,dynamic=False,dtype=None):
+    def __init__(self,m,n,cap,device,topk,p,temp,fp64=False,dynamic=False,dtype=None,filtered_buffer=None):
         check_native()
         if not (1<=topk<=cap<=4096 and 0<p<=1 and temp>0):raise ValueError('unsupported sampling parameters')
         self.m=m;self.n=n;self.cap=cap;self.p=fp32(p);self.temp=fp32(temp);self.k=topk;self.fp64=fp64;self.dynamic=dynamic
@@ -26,7 +26,12 @@ class BatchSampler:
         self.seeds=torch.zeros(m,device=device,dtype=torch.int64);self.pos=torch.zeros_like(self.seeds)
         self.temperature=torch.full((m,),self.temp,device=device,dtype=torch.float32);self.K=torch.full((m,),topk,device=device,dtype=torch.int32)
         self.P=None if self.p==1. and not dynamic else torch.full((m,),self.p,device=device,dtype=torch.float32)
-        self.scaled=torch.empty((m,cap),device=device,dtype=torch.float32);self.filtered=torch.empty((m,n),device=device,dtype=torch.float32)
+        self.scaled=torch.empty((m,cap),device=device,dtype=torch.float32)
+        if filtered_buffer is not None:
+            if filtered_buffer.shape!=(m,n) or filtered_buffer.dtype!=torch.float32 or filtered_buffer.device!=self.scaled.device or not filtered_buffer.is_contiguous():
+                raise ValueError('shared filtered logits buffer contract')
+            self.filtered=filtered_buffer
+        else:self.filtered=torch.empty((m,n),device=device,dtype=torch.float32)
         self.threshold=torch.empty(m,device=device,dtype=torch.float32);self.good=torch.empty(m,device=device,dtype=torch.bool);self.reason=torch.empty(m,device=device,dtype=torch.int32)
         self.force=torch.zeros((),device=device,dtype=torch.bool);self.token=torch.zeros(m,device=device,dtype=torch.int64);self.route=torch.zeros((),device=device,dtype=torch.int32)
     def native(self,logits,already_scaled=False):
@@ -62,7 +67,7 @@ class BatchSampler:
         else:
             if_body(self.route != 0, lambda: self.native(stock()))
         return self.token
-    def execute(self,keys,values,head_good,full,stock,if_body,*,transform_full=None,profile=None):
+    def execute(self,keys,values,head_good,full,stock,if_body,*,transform_full=None,profile=None,compact_dense=False):
         self.scaled.copy_(values)
         self.certify_and_draw(keys,head_good)
         self.route.zero_()
@@ -75,9 +80,21 @@ class BatchSampler:
             self.native(stock());self.route.copy_(torch.where(self.route==2,2,4))
         if_body(head_good&(self.reason==1).any()&(self.reason!=4).all(),lambda:self.candidate_native(keys))
         if profile:profile.mark('candidate_rescue_end')
-        if_body(~head_good,full_head)
-        if profile:profile.mark('dense_sampler_end')
-        if_body(head_good&((self.reason==4).any()|(self.route==2)),full_recompute)
+        if compact_dense:
+            # Both head and sampler rejection require identical stock logits
+            # and filtering. One captured body avoids a second dense sort's
+            # private graph arena. Candidate rescue and split-tie checks above
+            # are unchanged, including the full recomputation after a split.
+            if profile:profile.mark('dense_sampler_end')
+            retry=head_good&((self.reason==4).any()|(self.route==2))
+            def dense():
+                self.native(stock())
+                self.route.copy_(torch.where(head_good,torch.where(self.route==2,2,4),3))
+            if_body(~head_good|retry,dense)
+        else:
+            if_body(~head_good,full_head)
+            if profile:profile.mark('dense_sampler_end')
+            if_body(head_good&((self.reason==4).any()|(self.route==2)),full_recompute)
         if profile:profile.mark('dense_recompute_end')
     def candidate_native(self, keys):
         self.filtered.fill_(-torch.inf)

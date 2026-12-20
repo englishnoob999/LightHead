@@ -37,6 +37,14 @@ class NativeRescoreHead(ProgressiveResidualHead):
     def native_linear(self,x,w):
         return self._native_by_m[x.shape[0]].linear(x,w)
 
+    def dense_mask(self,name,m,n,dev,clear=False):
+        scratch=getattr(self,'shared_workspace',None)
+        view=scratch.dense_view(name,m,n) if scratch is not None and getattr(scratch,'dense',None) else None
+        if view is None:
+            return torch.zeros((m,n),device=dev,dtype=torch.bool) if clear else torch.empty((m,n),device=dev,dtype=torch.bool)
+        if clear:view.zero_()
+        return view
+
     def candidate_buffers(self,m,n,dev):
         workspace=getattr(self,'shared_workspace',None)
         if workspace is not None:return workspace.candidate_buffers(m,n)
@@ -65,7 +73,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
         initial=torch.zeros(m,device=dev,dtype=torch.int32)
         terminal=torch.zeros_like(initial)
-        mask=torch.empty_like(sm)
+        mask=self.dense_mask('mask',m,n,dev)
         ml=torch.empty_like(lo) if snapshots else bad
         mu=torch.empty_like(hi) if snapshots else bad
         p,s,r,_,b,_mul=self.planes[0]
@@ -145,7 +153,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         values=self.native_linear(x,sw)
         if profile:profile.mark('seed_gemm_end')
         sv=torch.empty((m,seed_count),device=dev,dtype=torch.float32);sl=torch.empty_like(sv);su=torch.empty_like(sv)
-        t=torch.empty(m,device=dev,dtype=torch.float32);sm=torch.zeros((m,n),device=dev,dtype=torch.bool)
+        t=torch.empty(m,device=dev,dtype=torch.float32);sm=self.dense_mask('seed_mask',m,n,dev,clear=True)
         seed_interval[(m,)](values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),num_warps=4,enable_fp_fusion=False)
         if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
         if getattr(self,'softcap',None) is not None:
@@ -189,7 +197,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
             src,ct=dst,nc
             if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
         if profile:profile.mark('refinement_end')
-        mask=torch.empty_like(sm);counts=torch.zeros_like(ct)
+        mask=self.dense_mask('mask',m,n,dev);counts=torch.zeros_like(ct)
         validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),num_warps=4)
         if profile:profile.mark('validate_end')
@@ -235,7 +243,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         # Restore the hierarchical seed selector for M1 and FP16 top-k seed FP16 topk for M>1.
         seed=(select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:] if m==1 and self.seed_backend=='hierarchical' else y.topk(seed_count,dim=1).indices).contiguous()
         sv=torch.empty((m,seed_count),device=dev,dtype=torch.float32);sl=torch.empty_like(sv);su=torch.empty_like(sv)
-        t=torch.empty(m,device=dev,dtype=torch.float32);sm=torch.zeros((m,n),device=dev,dtype=torch.bool)
+        t=torch.empty(m,device=dev,dtype=torch.float32);sm=self.dense_mask('seed_mask',m,n,dev,clear=True)
         if seed_events is not None:seed_events[0].record()
         if seed_mode=='native':
             sw=self.seed_weights(seed_capacity,d,x)
@@ -273,7 +281,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
         direct_int8=getattr(self,'split_bits',None)==(8,0)
         ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=ct if direct_int8 else torch.zeros_like(ct)
-        mask=torch.empty_like(sm)
+        mask=self.dense_mask('mask',m,n,dev)
         initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,rowwise,mask,prune_bounds,STORE_CENTER=not direct_int8,num_warps=4,enable_fp_fusion=False)
         if runtime_k is not None and not rowwise:
             if if_body is None or not seed_count<=max_k<=n:raise ValueError('dynamic candidate geometry')

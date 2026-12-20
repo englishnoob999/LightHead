@@ -70,7 +70,8 @@ def options(tp, max_m=None, *, decode_widths=None):
     if split_seeds:cfg['split_speculative_seeds']=True
     workspace=os.getenv('LIGHTHEAD_SHARE_WORKSPACE')
     if workspace not in (None,'0','1'):raise ValueError('LIGHTHEAD_SHARE_WORKSPACE must be 0 or 1')
-    from lighthead.native.lt_backend.workspace import resolve_workspace
+    from lighthead.native.lt_backend.workspace import resolve_workspace,resolve_graph_memory
+    cfg['graph_memory']=resolve_graph_memory(os.getenv('LIGHTHEAD_GRAPH_MEMORY'),tp,policy,speculative=speculative)
     cfg['share_workspace']=resolve_workspace({'0':'private','1':'shared',None:None}[workspace],tp)=='shared'
     if os.getenv('LIGHTHEAD_DEV_FULL_AUDIT')=='1':
         if not diag or tp!=1 or mode!='speed':

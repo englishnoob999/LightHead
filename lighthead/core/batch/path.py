@@ -8,7 +8,7 @@ from .spec import token_window
 from lighthead.core.variant.kernels import guarded_gather
 
 class BatchPath:
-    def __init__(self,head,x,mode,native,ind_shapes,seed_count,graph=True,*,keep_logits=True,seed_rows=None):
+    def __init__(self,head,x,mode,native,ind_shapes,seed_count,graph=True,*,keep_logits=True,seed_rows=None,logits_buffer=None,release_warm=False):
         self.head=head;self.x=x.clone();self.mode=mode;self.m,self.d=x.shape;self.n=head.n
         self.native=sorted(set(native));self.ind_shapes=dict(ind_shapes);self.seed_count=seed_count
         seed_need=(self.m if seed_rows is None else seed_rows)*seed_count
@@ -18,7 +18,11 @@ class BatchPath:
         self.ind_caps=sorted(self.ind_shapes)
         if not self.ind_caps:raise ValueError("no qualified individual shape")
         self.force=torch.zeros((),device=x.device,dtype=torch.bool)
-        self.y=torch.empty((self.m,self.n),device=x.device,dtype=x.dtype) if keep_logits else None
+        if logits_buffer is not None:
+            if not keep_logits or logits_buffer.shape!=(self.m,self.n) or logits_buffer.dtype!=x.dtype or logits_buffer.device!=x.device or not logits_buffer.is_contiguous():
+                raise ValueError('shared logits buffer contract')
+            self.y=logits_buffer
+        else:self.y=torch.empty((self.m,self.n),device=x.device,dtype=x.dtype) if keep_logits else None
         self.route=torch.zeros((),device=x.device,dtype=torch.int32)
         self.used_capacity=torch.zeros(self.m,device=x.device,dtype=torch.int32)
         self.graph=None
@@ -26,6 +30,13 @@ class BatchPath:
             side=torch.cuda.Stream(device=x.device);side.wait_stream(torch.cuda.current_stream(x.device))
             with torch.cuda.stream(side):self.execute(lambda pred,body:body(),warm=True)
             torch.cuda.current_stream(x.device).wait_stream(side);torch.cuda.synchronize(x.device)
+            if release_warm:
+                # Eager warmup's transient outputs otherwise remain live until
+                # the capture overwrites these attributes. Only release known
+                # transient attributes, not persistent graph state or outputs.
+                for name in ('state','bad','packed_ids','packed_count'):
+                    if hasattr(self,name):delattr(self,name)
+                torch.cuda.empty_cache()
             self.graph=torch.cuda.CUDAGraph()
             with torch.cuda.graph(self.graph):self.execute(lambda pred,body:capture_if(self.graph,pred,body))
 
