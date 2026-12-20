@@ -23,6 +23,15 @@ class OfflineEngineArgs(unittest.TestCase):
                     self.assertEqual(args['max_model_len'],1024)
                     self.assertEqual(args['max_num_seqs'],c)
 
+    def test_auto_backend_for_fp8(self):
+        from lighthead.research.serving_eval import parser
+        self.assertEqual(parser(False).parse_args(['--linear-backend','auto']).linear_backend,'auto')
+        self.assertEqual(parser(False).parse_args([]).linear_backend,'marlin')
+        args=engine_args(dict(model='org/model',concurrency=1,input_len=128,
+            output_len=128,linear_backend='auto',gpu_memory_utilization=.6,
+            kv_cache_memory_bytes=4294967296))
+        self.assertEqual(args['linear_backend'],'auto')
+
     def test_unresolved_model_id_keeps_existing_defaults(self):
         args=engine_args(dict(model='org/model',concurrency=1,input_len=128,
             output_len=128,linear_backend='marlin',gpu_memory_utilization=.6,

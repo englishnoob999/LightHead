@@ -685,7 +685,8 @@ query-shadow audit remain separate from the speed measurement.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 python scripts/benchmark_speed.py \
-  --model InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 \
+  --model RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic \
+  --linear-backend auto \
   --tp 2 --dtype bfloat16 --batch-sizes 1 16 --max-m 16 \
   --head-shapes $(seq 1 16) --progressive-base-bits 7 \
   --tp2-query-fallback --tp2-query-mode direct_fused_global \
@@ -697,6 +698,15 @@ CUDA_VISIBLE_DEVICES=0,1 python scripts/verify_same_state.py \
   --from-run runs/gemma4_tp2_bf16 --assume-rn \
   --out runs/gemma4_tp2_bf16_same_state
 ```
+
+The G64 GPTQ Gemma 4 26B checkpoint used in the TP1 example fails stock
+vLLM TP2 loading with Marlin: the shared MLP down projection has K=2112,
+so K per shard is 1056, which is not divisible by 64. Do not change the
+checkpoint's quantization group size in config.json. The FP8 dynamic model
+above uses per-channel scaling and its model card describes TP2 serving;
+`--linear-backend auto` allows vLLM to select an appropriate FP8 kernel.
+An alternative is the original `google/gemma-4-26B-A4B-it` BF16 checkpoint
+if memory permits. Keep the same checkpoint/backend for stock and speed.
 
 For a supported Qwen3.8/Qwen4 checkpoint, replace the model ID and choose
 its native supported dtype; start with the usual INT5 (remove
