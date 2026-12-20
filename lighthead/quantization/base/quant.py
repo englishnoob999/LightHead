@@ -4,7 +4,7 @@ import torch
 from lighthead.quantization.projection.projection import group_radius
 
 
-def fit_quant(w,bits,g,method='max',importance=None,grid=9,iters=3,mask=None,return_codes=False,bound_subgroup=None,bound_importance=None):
+def fit_quant(w,bits,g,method='max',importance=None,grid=9,iters=3,mask=None,return_codes=False,bound_subgroup=None,bound_importance=None,*,memory_guard=None):
     """FP16 scales, symmetric [-qmax,qmax] or affine unsigned codes.
     Choose best evaluated scale, including the initial absmax/minmax. For
     affine search, zero point is an integer per group. Not a global optimum.
@@ -22,6 +22,9 @@ def fit_quant(w,bits,g,method='max',importance=None,grid=9,iters=3,mask=None,ret
     mn=x.amin(-1).clamp(max=0);mx=x.amax(-1).clamp(min=0)
     initial=(mx-mn)/qm if affine else x.abs().amax(-1)/qm
     def eval_scale(s,z=None):
+        # Between trials all rejected candidate temporaries are dead. The
+        # retained best scale/codes are still live and cannot be reclaimed.
+        if memory_guard is not None:memory_guard.checkpoint()
         s=s.half().double().clamp_min(2.**-24)
         if affine:
             if z is None:z=(-mn/s).round().clamp(0,qm)

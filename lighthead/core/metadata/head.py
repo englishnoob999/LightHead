@@ -15,7 +15,7 @@ from .metadata import DirectedResidualMetadata
 from .kernels import group_norm,seed_interval,refine_three
 
 class ProgressiveResidualHead(DirectedResidualMetadata):
-    def __init__(self,w,asset,variant,group=256,grid=9,iters=3,ctas=512,base_mode='humming',pipeline='optimized',warps=4,seed_tile=1024,initial_capacity=None,seed_backend='hierarchical'):
+    def __init__(self,w,asset,variant,group=256,grid=9,iters=3,ctas=512,base_mode='humming',pipeline='optimized',warps=4,seed_tile=1024,initial_capacity=None,seed_backend='hierarchical',*,memory_guard=None):
         from lighthead.quantization.ablation import split_variant
         variant,ablation=split_variant(variant)
         bits,method,cta,tile,policy,bg,objective,signed,cap,qg,order,plane_obj,joint,jp,rescue=parse_variant(variant)
@@ -23,6 +23,7 @@ class ProgressiveResidualHead(DirectedResidualMetadata):
             raise ValueError('use progressive_int3 through progressive_int7 (with optional _two_residuals suffix)')
         d=w.shape[1];dev=w.device
         cfg=SimpleNamespace(group=qg,align=128,grid=grid,iters=iters,batch=512,transform_rows=0,bound_size=group,hot=min(128,max(0,((d+group-1)//group-1)*16)),hot_size=16,ctas=512,warps=warps,first_ctas=ctas or cta,first_tile=tile,sample_k=20,quant_objective=objective,full_signed=signed,plane_objective=plane_obj,joint_mode=joint,joint_power=jp,joint_passes=1,proxy_sigma=None,holder_steps=0,trace_depth=False)
+        cfg.memory_guard=memory_guard
         cfg.quant_objective=ablation.objective_name
         cfg.maxabs=ablation.objective=="maxabs"
         cfg.activation_weighting=ablation.activation_weighting
@@ -30,6 +31,7 @@ class ProgressiveResidualHead(DirectedResidualMetadata):
         sigma=asset['stats']['original'].get('residual');cfg.proxy_sigma=sigma.to(dev).double().abs() if sigma is not None else None
         l=layout(asset,'original',order,'norm',0,bits,6,qg,128,'l2',dev)
         super().__init__(cfg,w,l,asset['stats']['original']['norm'].to(dev).double(),method,policy)
+        cfg.memory_guard=None # Never retain the startup-only guard on the head.
         self.seed_backend=seed_backend;self.pipeline=pipeline
         self.base_mode=base_mode;self.direct_q=None
         if len(self.layers)!=1 or self.bias is not None or any(p[4]!=1 or p[5]!=1. for p in self.planes):raise ValueError('unsupported payload')

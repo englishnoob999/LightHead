@@ -17,7 +17,7 @@ from lighthead.core.metadata.kernels import group_norm,seed_interval,refine_thre
 from lighthead.core.metadata.head import ProgressiveResidualHead
 
 class NativeRescoreHead(ProgressiveResidualHead):
-    def __init__(self,w,asset,variant,group=256,grid=9,iters=3,ctas=512,base_mode='humming',pipeline='optimized',warps=4,seed_tile=1024,initial_capacity=None,seed_backend='hierarchical'):
+    def __init__(self,w,asset,variant,group=256,grid=9,iters=3,ctas=512,base_mode='humming',pipeline='optimized',warps=4,seed_tile=1024,initial_capacity=None,seed_backend='hierarchical',*,memory_guard=None):
         from lighthead.core.metadata.split_variant import parse_split_variant
         split=parse_split_variant(variant)
         if split is not None:
@@ -25,9 +25,9 @@ class NativeRescoreHead(ProgressiveResidualHead):
             if base_mode!='humming' or initial_capacity is not None:
                 raise ValueError('split INT8 requires Native Humming and unbounded initial list')
             from lighthead.core.metadata.split_int8 import initialize_split
-            initialize_split(self,w,asset,high_bits,group,ctas,warps,seed_backend)
+            initialize_split(self,w,asset,high_bits,group,ctas,warps,seed_backend,memory_guard=memory_guard)
         else:
-            super().__init__(w,asset,variant,group,grid,iters,ctas,base_mode,pipeline,warps,seed_tile,initial_capacity,seed_backend)
+            super().__init__(w,asset,variant,group,grid,iters,ctas,base_mode,pipeline,warps,seed_tile,initial_capacity,seed_backend,memory_guard=memory_guard)
 
     def bind_native(self,backend):
         if not hasattr(self,'_native_by_m'):self._native_by_m={}

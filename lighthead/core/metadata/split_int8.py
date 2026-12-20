@@ -48,7 +48,10 @@ def quantize_split(w,group,high_bits):
     low=code&(factor-1)
     return high.reshape_as(w).contiguous(),low.reshape_as(w).contiguous(),scale.contiguous()
 
-def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend):
+def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend,*,memory_guard=None):
+    def memory(label=None,*,force=False,report=False):
+        if memory_guard is not None:memory_guard.checkpoint(label,force=force,report=report)
+    memory('split INT8 validation',report=True)
     from humming.layer import HummingLayer
     from humming import ops
     from humming.utils.weight import dequantize_weight
@@ -80,6 +83,7 @@ def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend):
         except TypeError:c=ops.unpack_weight(raw,high_bits)
         return (c.int()-(1<<(high_bits-1))).double()*scale.double().repeat_interleave(qg,dim=1)
     for st in range(0,n,batch):
+        memory(f'split INT8 fit {st}/{n}',report=st%8192==0)
         ww=head.w[st:st+batch]
         hi,lo,sc=quantize_split(ww,qg,high_bits)
         raw=ops.pack_weight((hi+(1<<(high_bits-1))).contiguous(),high_bits)
@@ -103,6 +107,7 @@ def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend):
         norm_parts.append(norm(upper_f32(torch.maximum(q.abs(),qh.abs()))))
         r0=torch.maximum((ww.double()-q).abs(),(ww.double()-qh).abs())
         residual_sum+=r0.square().sum(0)
+    memory('split INT8 base concatenate',force=True,report=True)
     head.wn=torch.cat(weight_norm_parts);head.qn=torch.cat(norm_parts);head.qns=[head.qn]
     packed=torch.cat(packed_parts) if lb else None;scales=torch.cat(scale_parts)
     # Same weighted channel partition / power-of-two diagonal as progressive metadata.
@@ -119,6 +124,7 @@ def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend):
         return torch.stack([norm(upper_f32((z[:,ix]*diag[ix]).abs())) for ix in groups],dim=1).contiguous()
     r0_parts=[];r1_parts=[];corr_norm=[]
     for st in range(0,n,batch):
+        memory(f'split INT8 residual {st}/{n}',report=st%8192==0)
         ww=head.w[st:st+batch].double()
         sc=scales[st:st+len(ww)]
         q=decoded(layer.weight[st:st+len(ww)].contiguous(),sc)
@@ -130,6 +136,7 @@ def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend):
             correction=(low.double()-factor//2)*sc.double().repeat_interleave(qg,dim=1)/factor
             r1_parts.append(group_norm(torch.maximum((r-correction).abs(),(rh-correction).abs())))
             corr_norm.append(norm(upper_f32(correction.abs())))
+    memory('split INT8 residual concatenate',force=True,report=True)
     head.r0=torch.cat(r0_parts)
     head.planes=[];extra_meta=[]
     if lb:
@@ -137,6 +144,7 @@ def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend):
         head.planes=[(packed,scales,r1,cn,lb,1.)];extra_meta=[r1,cn]
     if not all(bool(torch.isfinite(z).all()) for z in (head.wn,head.qn,head.r0,head.db32,head.inv_diag,scales,*extra_meta)):
         raise ValueError('invalid split INT8 metadata')
+    memory('split INT8 Humming transform',force=True,report=True)
     layer.transform()
     size=lambda z:z.numel()*z.element_size()
     head.weight_bytes=size(layer.weight)+size(layer.weight_scale)

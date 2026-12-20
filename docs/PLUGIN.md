@@ -489,3 +489,23 @@ python scripts/verify_same_state.py --from-run runs/moe_tp1_profile \
 Startup tests are empirical, not an all-input guarantee; GPU A/B testing
 is required before treating the compact layout as validated. The original
 strict graph remains available without compact memory.
+
+### TP1 startup quantization memory pressure
+
+The public TP1 path now bounds unused allocator cache during offline weight
+fitting, before any persistent LightHead graph capture. It retains the original
+512-row batches, FP64 fitting, scale candidates, strict bounds, and stored
+quantization payload. A startup-only guard checks device free/allocated/reserved
+memory between fitting trials and row chunks; it synchronizes and releases
+unused cache only under pressure and at major stage boundaries. The guard does
+not change allocator configuration or free live model/graph tensors.
+If synchronized reclaim still leaves critically low free memory, startup
+fails with the metadata phase instead of retrying allocation indefinitely.
+
+`worker.log` contains `[LightHead] metadata memory` stage snapshots.
+`diagnostics.json` / `startup.json` record `metadata_memory` with sampled
+peak reserved/allocated bytes, minimum free bytes and reclaim counts. These
+are sampled values, not a CUDA allocator global high-water mark. This
+change is independent of `--graph-memory compact/legacy` and does not
+introduce any decode-time synchronization. Other research constructors and
+TP2 retain their existing startup behavior.

@@ -50,9 +50,10 @@ class Objective:
         return ww/ww.amax(-1,keepdim=True).clamp_min(1e-100)
 
 
-def _select(w,g,obj,baseline_scale,codefn,initial,grid,iters,baseline_codes=None):
+def _select(w,g,obj,baseline_scale,codefn,initial,grid,iters,baseline_codes=None,*,memory_guard=None):
     x=w.double().reshape(len(w),-1,g)
     def evaluate(s,c=None):
+        if memory_guard is not None:memory_guard.checkpoint()
         s=s.clamp(2**-24,65504).half().double();c=codefn(x,s) if c is None else c
         q=c*s[...,None];return q,s,c,obj.loss(x,q)
     best=evaluate(baseline_scale.double(),baseline_codes)
@@ -71,23 +72,24 @@ def _select(w,g,obj,baseline_scale,codefn,initial,grid,iters,baseline_codes=None
     return best[0].reshape_as(w),best[1].half(),best[2].reshape_as(w).int()
 
 
-def fit_base(w,bits,g,obj,signed=False,grid=9,iters=3):
+def fit_base(w,bits,g,obj,signed=False,grid=9,iters=3,*,memory_guard=None):
     if w.ndim!=2 or w.shape[1]!=obj.d or obj.g!=g or not 3<=bits<=7 or grid<1 or iters<0:raise ValueError('invalid quant config')
     # Preserve fused residual bit-for-bit in the baseline. For experimental modes the
     # exact legacy candidate is always included in the search.
-    q,s,c=fit_quant(w,bits,g,'l2',grid=grid,iters=iters,return_codes=True)
+    q,s,c=fit_quant(w,bits,g,'l2',grid=grid,iters=iters,return_codes=True,memory_guard=memory_guard)
     if obj.name=='l2' and not signed:return q,s,c
     qm=(1<<(bits-1))-1;mn=-qm-int(signed);x=w.reshape(len(w),-1,g)
     scale=torch.maximum(x.amax(-1).clamp_min(0)/qm,-x.amin(-1).clamp_max(0)/(-mn))
-    return _select(w,g,obj,s,lambda x,s:(x/s[...,None]).round().clamp(mn,qm),[scale,s.double()],grid,iters,c.reshape_as(x))
+    return _select(w,g,obj,s,lambda x,s:(x/s[...,None]).round().clamp(mn,qm),[scale,s.double()],grid,iters,c.reshape_as(x),memory_guard=memory_guard)
 
 
-def fit_residual(e,g,b,gamma,obj,grid,iters):
+def fit_residual(e,g,b,gamma,obj,grid,iters,*,memory_guard=None):
     from lighthead.kernels.native_layers.core import fit_plane,pack,unpack
+    if memory_guard is not None:memory_guard.checkpoint()
     packed,s,v=fit_plane(e,g,b,gamma)
     if obj is None:return packed,s,v
     qm=(1<<b)-1;x=e.reshape(len(e),-1,g);c=(2*unpack(packed,b)-qm).reshape_as(x)
-    v,s,c=_select(e,g,obj,s,lambda x,s:2*((x/s[...,None]+qm)/2).round().clamp(0,qm)-qm,[s.double(),x.abs().amax(-1)/qm],grid,iters,c)
+    v,s,c=_select(e,g,obj,s,lambda x,s:2*((x/s[...,None]+qm)/2).round().clamp(0,qm)-qm,[s.double(),x.abs().amax(-1)/qm],grid,iters,c,memory_guard=memory_guard)
     return pack((c+qm)//2,b),s,v
 
 

@@ -370,13 +370,23 @@ def install(runtime_config=None):
             report_memory(f'Native qualification start M={sorted(startup_shapes)}')
             prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],budget,algos)
             report_memory('Native qualification complete')
+        metadata_guard=None
+        if public:
+            # This is before any persistent LightHead graph capture. Keep the
+            # 512-row quantization and certificate math exactly as before.
+            from lighthead.core.metadata.memory import MetadataMemoryGuard
+            metadata_guard=MetadataMemoryGuard(w.device)
         try:
-            h=NativeRescoreHead(w,asset,cfg['variant'],cfg['bound_group'],9,3,cfg['ctas'],'humming',pipeline=cfg['pipeline'],warps=cfg['warps'],seed_backend=cfg['seed_backend'])
+            h=NativeRescoreHead(w,asset,cfg['variant'],cfg['bound_group'],9,3,cfg['ctas'],'humming',pipeline=cfg['pipeline'],warps=cfg['warps'],seed_backend=cfg['seed_backend'],memory_guard=metadata_guard)
         except ValueError as e:
             if public and w.dtype==torch.bfloat16:
                 print(f'[LightHead] Stock only: BF16 metadata rejected: {e}',flush=True);return None
             raise
         h.sample_k=opt['k'];h.softcap=softcap;del asset
+        if metadata_guard is not None:
+            metadata_guard.checkpoint('complete',force=True,report=True)
+            plugin.LOADED['lighthead_runtime']['metadata_memory']=metadata_guard.summary()
+            report_memory('Head metadata complete')
         plugin.LOADED['lighthead_runtime']['variant']=cfg['variant']
         if plan_digest(cfg['tuning_plan'])!=cfg['tuning_plan_sha']:raise RuntimeError('tuning plan changed')
         plans=load_plan(cfg['tuning_plan'],h,sha(cfg['asset']),cfg['variant'],cfg['batch_sizes'])
