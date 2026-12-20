@@ -58,7 +58,7 @@ def install(runtime_config=None):
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-    from .contract import model_class_ok,head_model,validate_config,model_state_ok,model_class_issue,projection_issues,class_name
+    from .contract import model_class_ok,head_model,validate_config,model_state_ok,model_class_issue,projection_issues,class_name,GEMMA4_TYPES
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.distributed import get_tensor_model_parallel_world_size,get_pp_group
@@ -283,10 +283,13 @@ def install(runtime_config=None):
             issues.append('expected TP1/PP1')
         if getattr(runner,'lora_config',None) is not None:issues.append('LoRA active')
         lm=getattr(model,'lm_head',None);lp=getattr(model,'logits_processor',None);w=getattr(lm,'weight',None)
+        gemma_softcap=(hf.model_type in GEMMA4_TYPES and getattr(lp,'soft_cap',None) is not None
+                       and public and not dynamic and not greedy_logits and w is not None
+                       and w.dtype==torch.float16 and cfg['variant']=='progressive_int5')
         if vocab is not None:
             issues.extend(projection_issues(model,hf,lm,lp,shape=(vocab,hidden),vocab=vocab,tp=1,
                 model_dtype=mc.dtype,allowed_dtypes=(torch.float16,torch.bfloat16),
-                quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),require_tied=not mapped_draft))
+                quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),require_tied=not mapped_draft,allow_softcap=gemma_softcap))
         if issues:
             reason=f'unsupported {role or "target"} model/head layout: '+'; '.join(issues)
             if public:
@@ -303,6 +306,15 @@ def install(runtime_config=None):
         else:asset=torch.load(cfg['asset'],map_location='cpu',weights_only=True)
         if not asset.get('data_free') or any(asset['meta'].get(k)!=v for k,v in dict(n=w.shape[0],k=w.shape[1],vocab=w.shape[0],sha256_fp16=wh).items()):raise RuntimeError('asset mismatch')
         projection=F.linear
+        softcap=None
+        raw_projection=stock_projection
+        if gemma_softcap:
+            from vllm.model_executor.layers.logits_processor import LogitsProcessor
+            from .softcap import FP16Softcap
+            if type(lp) is not LogitsProcessor:
+                reject_startup('Gemma softcap requires the exact reviewed LogitsProcessor');return None
+            softcap=FP16Softcap(lp.soft_cap,w.device)
+            raw_projection=lambda z: lp._get_logits(z,lm,None)
         projection(torch.zeros((1,w.shape[1]),device=w.device,dtype=w.dtype),w);torch.cuda.synchronize(w.device)
         lib=open_library(Path(cfg['root'])/'lt_build')
         key=fingerprint(w,wh,identity_config(cfg),old_sample,old_runner)
@@ -312,6 +324,8 @@ def install(runtime_config=None):
         key['precision']=dict(tf32=torch.backends.cuda.matmul.allow_tf32,fp16_reduced=torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,bf16_reduced=torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,fp16_accum=getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',None),matmul_precision=torch.get_float32_matmul_precision())
         key['dispatch_env']={k:v for k,v in os.environ.items() if k.startswith(('CUBLAS_','TORCH_CUBLAS_','PYTORCH_CUDA_','NVIDIA_TF32_','VLLM_MARLIN_'))}
         key['projection_source']=sha(inspect.getsourcefile(stock_projection))
+        if softcap is not None:
+            key['softcap']=dict(cap=softcap.cap,source=sha(inspect.getsourcefile(type(lp))),adapter=sha(inspect.getsourcefile(type(softcap))))
         if role == 'draft':
             key['model_projection_source'] = sha(inspect.getsourcefile(model.compute_logits))
         key['fp64_gumbel']=bool(fp64)
@@ -325,7 +339,7 @@ def install(runtime_config=None):
             if public and w.dtype==torch.bfloat16:
                 print(f'[LightHead] Stock only: BF16 metadata rejected: {e}',flush=True);return None
             raise
-        h.sample_k=opt['k'];del asset
+        h.sample_k=opt['k'];h.softcap=softcap;del asset
         plugin.LOADED['lighthead_runtime']['variant']=cfg['variant']
         if plan_digest(cfg['tuning_plan'])!=cfg['tuning_plan_sha']:raise RuntimeError('tuning plan changed')
         plans=load_plan(cfg['tuning_plan'],h,sha(cfg['asset']),cfg['variant'],cfg['batch_sizes'])
@@ -347,7 +361,7 @@ def install(runtime_config=None):
         for m in cfg['batch_sizes']:
             if public:
                 requested,final=startup_shapes[m]
-                backend,q,caps,hit,fresh=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],stock_projection,budget,algos,final,prepared=prepared,scratch=scratch)
+                backend,q,caps,hit,fresh=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],raw_projection,budget,algos,final,prepared=prepared,scratch=scratch)
                 if not caps:missing.append(m);continue
                 qualification[str(m)]=q;checks[str(m)]=fresh
                 (hits if hit else profiled).append(m);entry=None
@@ -376,6 +390,10 @@ def install(runtime_config=None):
             projection_ok=True
             for z in (x,torch.randn_like(x)*.125):
                 actual=stock_projection(z);ref=projection(z,w)
+                if softcap is not None:
+                    raw=raw_projection(z)
+                    if raw.dtype!=ref.dtype or raw.shape!=ref.shape or not torch.equal(raw.view(torch.int16),ref.view(torch.int16)):projection_ok=False
+                    ref=softcap.transform(ref)
                 if actual.dtype!=ref.dtype or actual.shape!=ref.shape or not torch.equal(actual.view(torch.int16),ref.view(torch.int16)):projection_ok=False
             if not projection_ok:
                 if public:
@@ -452,6 +470,8 @@ def install(runtime_config=None):
                 mode_label += ' (row fallback enabled)'
             print(f'[LightHead] TP1 speculative {role} ready M={sorted(paths)}{mode_label}', flush=True)
             return GreedyProjection(paths, scratch, counts, role)
+        state['softcap']=softcap;state['raw_projection']=raw_projection
+        plugin.LOADED['lighthead_runtime']['softcap']=softcap.cap if softcap is not None else None
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         if mode=='speed' and not explicit:state['snapshots']=Snapshots(paths)
         if public:print(f'[LightHead] TP1 ready M={sorted(paths)}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
@@ -486,15 +506,18 @@ def install(runtime_config=None):
         counts[f'lighthead_runtime_seen_m{m}']+=1
         if p is None or not allowed(s,ib,grammar_output,self,opt,mod.Sampler,m,p.capmax if dynamic else None):
             counts[f'lighthead_runtime_bypass_m{m}']+=1
+            counts[f'lighthead_runtime_bypass_{"unqualified_shape" if p is None else "request_policy"}_m{m}']+=1
             return old_runner(self,hidden_states,ib,grammar_output)
         h=hidden_states;inds=ib.logits_indices;mapping=ib.expanded_idx_mapping;seeds=s.sampling_states.seeds.gpu;positions=ib.positions
         if h.ndim!=2 or h.shape[-1]!=p.d or h.dtype!=p.x.dtype or h.device!=p.x.device or inds.numel()!=m or mapping.numel()!=m or s.use_fp64_gumbel!=p.sampler.fp64 or not h.is_contiguous() or not all(z.ndim==1 and z.is_contiguous() and z.device==h.device and z.dtype in (torch.int32,torch.int64) for z in (inds,mapping,seeds,positions)):
             counts[f'lighthead_runtime_bypass_m{m}']+=1
+            counts[f'lighthead_runtime_bypass_tensor_contract_m{m}']+=1
             return old_runner(self,hidden_states,ib,grammar_output)
         scratch=state.get('scratch')
         if scratch is not None and not scratch.admits(torch.cuda.current_stream(h.device)):
             counts[f'lighthead_runtime_bypass_m{m}']+=1
             counts['lighthead_runtime_workspace_stream_bypass']+=1
+            counts[f'lighthead_runtime_bypass_workspace_stream_m{m}']+=1
             return old_runner(self,hidden_states,ib,grammar_output)
         if dynamic:
             from lighthead.sampling.kernels import stage_request
@@ -507,8 +530,9 @@ def install(runtime_config=None):
             ref_logits=self.model_state.compute_sample_logits(p.x);ref_token,ref=old_sample(s,ref_logits.clone(),ib.expanded_idx_mapping,ib.idx_mapping,ib.idx_mapping_np,positions[inds],ib.input_ids[inds],ib.expanded_local_pos,ib.seq_lens_cpu_upper_bound.numpy(),return_logprobs=False)
             actual=p.sampler.materialize(p.keys);bad=int((actual.contiguous().view(torch.int32)!=ref.contiguous().view(torch.int32)).sum().item());tb=int((token.reshape(-1)!=ref_token.reshape(-1)).sum().item());route=int(p.sampler.route.item())
             # Audit membership and retained FP16 bits independently before sampling.
-            mask=p.mask();out=p.head_output();take=mask if int(p.route.item()) else torch.ones_like(mask);hb=int((out[take].view(torch.int16)!=ref_logits[take].view(torch.int16)).sum().item());missing=int(((ref_logits>=ref_logits.topk(opt['k'],dim=1).values[:,-1:])&~mask).sum().item()) if int(p.route.item()) else 0
-            st=p.state;z=ref_logits.float();kth=ref_logits.topk(opt['k'],dim=1).values[:,-1].float();seed=ref_logits.gather(1,st['seed']).float()
+            raw_ref=state['raw_projection'](p.x) if state.get('softcap') is not None else ref_logits
+            mask=p.mask();out=p.head_output();take=mask if int(p.route.item()) else torch.ones_like(mask);hb=int((out[take].view(torch.int16)!=raw_ref[take].view(torch.int16)).sum().item());missing=int(((ref_logits>=ref_logits.topk(opt['k'],dim=1).values[:,-1:])&~mask).sum().item()) if int(p.route.item()) else 0
+            st=p.state;z=raw_ref.float();kth=raw_ref.topk(opt['k'],dim=1).values[:,-1].float();seed=raw_ref.gather(1,st['seed']).float()
             domain_fallback=st.get('domain_bad') is not None and bool(st['domain_bad'].item())
             if domain_fallback:
                 bound=seedbad=seedbits=threshold=listbad=0
@@ -516,7 +540,7 @@ def install(runtime_config=None):
             else:
                 bound=int(((z<st['lower'])|(z>st['upper'])|~torch.isfinite(st['lower'])|~torch.isfinite(st['upper'])).sum().item())
                 seedbad=int(((seed<st['seed_lower'])|(seed>st['seed_upper'])|~torch.isfinite(st['seed_lower'])|~torch.isfinite(st['seed_upper'])).sum().item())
-                seedbits=int((st['seed_values'].to(ref_logits.dtype).contiguous().view(torch.int16)!=seed.to(ref_logits.dtype).contiguous().view(torch.int16)).sum().item())
+                seedbits=int((st['seed_values'].to(raw_ref.dtype).contiguous().view(torch.int16)!=seed.to(raw_ref.dtype).contiguous().view(torch.int16)).sum().item())
                 threshold=int(((st['threshold']>kth)|~torch.isfinite(st['threshold'])).sum().item());listbad=audit_list(st)
             routebad=int((domain_fallback and int(p.route.item())!=0) or route not in (0,1,2,3,4) or (int(p.route.item())==1 and int(p.bad.item())!=0))
             error=bad+tb+hb+missing+bound+seedbad+seedbits+threshold+listbad+routebad

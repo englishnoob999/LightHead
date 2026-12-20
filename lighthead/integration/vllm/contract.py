@@ -3,7 +3,15 @@ CLASSES={'qwen3':('qwen3','Qwen3ForCausalLM'),
          'qwen3_moe':('qwen3_moe','Qwen3MoeForCausalLM'),
          'llama':('llama','LlamaForCausalLM'),
          'qwen3_5':('qwen3_5','Qwen3_5ForConditionalGeneration'),
-         'qwen3_5_text':('qwen3_5','Qwen3_5ForCausalLM')}
+         'qwen3_5_text':('qwen3_5','Qwen3_5ForCausalLM'),
+         'qwen3_5_moe':('qwen3_5','Qwen3_5MoeForConditionalGeneration'),
+         'qwen3_5_moe_text':('qwen3_5','Qwen3_5MoeForCausalLM'),
+         'gemma4':('gemma4_mm','Gemma4ForConditionalGeneration'),
+         'gemma4_text':('gemma4','Gemma4ForCausalLM')}
+
+WRAPPERS={'qwen3_5':'qwen3_5_text','qwen3_5_moe':'qwen3_5_moe_text','gemma4':'gemma4_text'}
+QWEN35_TYPES=('qwen3_5','qwen3_5_text','qwen3_5_moe','qwen3_5_moe_text')
+GEMMA4_TYPES=('gemma4','gemma4_text')
 
 # vLLM 0.34.0 ships a separate NVIDIA implementation of the dense Qwen3.5
 # family. Its CausalLM uses the same ParallelLMHead, LogitsProcessor and
@@ -13,10 +21,10 @@ QWEN35_NVIDIA_MODULE='vllm.models.qwen3_5.nvidia.model'
 
 
 def text_config(c):
-    if c.get('model_type')=='qwen3_5':
+    if c.get('model_type') in WRAPPERS:
         t=c.get('text_config')
-        if not isinstance(t,dict) or t.get('model_type') not in (None,'qwen3_5_text'):
-            raise ValueError('unsupported Qwen3.5 text configuration')
+        if not isinstance(t,dict) or t.get('model_type') not in (None,WRAPPERS[c['model_type']]):
+            raise ValueError('unsupported nested text configuration')
         return t
     return c
 
@@ -41,15 +49,18 @@ def model_class_issue(model,hf, *, require_vocab_alignment=True):
         validate_config(hf.to_dict(),require_vocab_alignment=require_vocab_alignment)
         module,name=CLASSES[hf.model_type]
         module_path='vllm.model_executor.models.'+module
-        if hf.model_type in ('qwen3_5','qwen3_5_text') and type(model).__module__==QWEN35_NVIDIA_MODULE:
+        if hf.model_type in QWEN35_TYPES and type(model).__module__==QWEN35_NVIDIA_MODULE:
             module_path=QWEN35_NVIDIA_MODULE
         # Import only the actually selected implementation, avoiding optional
         # NVIDIA dependencies / duplicate registry imports on other backends.
         mod=importlib.import_module(module_path)
         if type(model) is not getattr(mod,name):
             return f'model class={class_name(model)} expected={mod.__name__}.{name}'
-        if hf.model_type=='qwen3_5' and type(model.language_model) is not mod.Qwen3_5ForCausalLM:
-            return f'language_model class={class_name(model.language_model)} expected={mod.__name__}.Qwen3_5ForCausalLM'
+        if hf.model_type in WRAPPERS:
+            inner_module,inner_name=CLASSES[WRAPPERS[hf.model_type]]
+            inner_mod=mod if inner_module==module else importlib.import_module('vllm.model_executor.models.'+inner_module)
+            if type(model.language_model) is not getattr(inner_mod,inner_name):
+                return f'language_model class={class_name(model.language_model)} expected={getattr(inner_mod,"__name__",inner_module)}.{inner_name}'
     except (AttributeError,ImportError,ValueError,KeyError,TypeError) as e:
         return f'model class/config check: {type(e).__name__}: {e}; actual={class_name(model)}'
     return None
@@ -59,7 +70,7 @@ def model_class_ok(model,hf, *, require_vocab_alignment=True):
     return model_class_issue(model,hf,require_vocab_alignment=require_vocab_alignment) is None
 
 
-def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes,quant_methods,require_tied=True):
+def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes,quant_methods,require_tied=True,allow_softcap=False):
     """Evaluate precisely the existing neutral FP16/BF16 head contract.
 
     These checks run only at startup. Return actual and expected values for
@@ -83,7 +94,12 @@ def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes
     else:
         hd=getattr(lp,'head_dtype',None)
         if hd is not None and (w is None or hd!=w.dtype):issues.append(f'logits_processor.head_dtype={hd} != weight dtype={getattr(w,"dtype",None)}')
-        if getattr(lp,'soft_cap',None) is not None:issues.append(f'logits_processor.soft_cap={lp.soft_cap}')
+        if getattr(lp,'soft_cap',None) is not None:
+            # Only the dedicated TP1 FP16 Gemma experiment may opt in.
+            import math
+            cap=lp.soft_cap;expected=text_config(hf.to_dict()).get('final_logit_softcapping')
+            if not (allow_softcap and hf.model_type in GEMMA4_TYPES and tp==1 and isinstance(cap,(float,int)) and math.isfinite(cap) and cap>0 and cap==expected):
+                issues.append(f'logits_processor.soft_cap={cap} (requires dedicated TP1 Gemma softcap path)')
         if getattr(lp,'logits_as_input',False):issues.append('logits_processor.logits_as_input=True')
         if float(getattr(lp,'scale',1.))!=1.:issues.append(f'logits_processor.scale={lp.scale}')
         if getattr(lp,'org_vocab_size',None)!=vocab:issues.append(f'logits_processor.org_vocab_size={getattr(lp,"org_vocab_size",None)} expected={vocab}')
@@ -93,7 +109,7 @@ def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes
 def model_state_ok(state,hf):
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
     if type(state) is DefaultModelState:return True
-    if hf.model_type not in ('qwen3_5','qwen3_5_text'):return False
+    if hf.model_type not in QWEN35_TYPES:return False
     # vLLM 0.34 MambaHybridModelState inherits the exact same projection
     # method. Its cache/postprocess logic is outside GPUModelRunner.sample
     # and stays untouched. Reject an override or unfamiliar state type.
@@ -105,7 +121,7 @@ def model_state_ok(state,hf):
 
 def head_model(model,hf):
     """Only call after checking the outer and inner exact model classes."""
-    return model.language_model if hf.model_type=='qwen3_5' else model
+    return model.language_model if hf.model_type in WRAPPERS else model
 
 
 def tied_storage_ok(model,hf,lm):
@@ -128,9 +144,9 @@ def checkpoint_tensor(model,c,name):
         with safe_open(str(model/'model.safetensors'),framework='pt',device='cpu') as f:
             keys=dict.fromkeys(f.keys(),'model.safetensors')
     candidates=[name]
-    if c.get('model_type') in ('qwen3_5','qwen3_5_text'):
+    if c.get('model_type') in QWEN35_TYPES+GEMMA4_TYPES:
         if name in ('model.norm.weight','model.embed_tokens.weight'):
-            candidates=['model.language_model.'+name.removeprefix('model.'),'language_model.'+name,name]
+            candidates=['model.language_model.'+name.removeprefix('model.'),'language_model.'+name,'language_model.'+name.removeprefix('model.'),name]
         elif name=='lm_head.weight':
             candidates=[name,'language_model.'+name,'model.language_model.'+name]
     for key in candidates:

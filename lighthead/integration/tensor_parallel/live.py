@@ -24,7 +24,7 @@ def reset_counters(state):
     state['counts'].clear();state.pop('profile_samples',None)
     for shape in state['shapes'].values():
         for key in list(shape):
-            if key in ('audited','sparse','global_fast','global_fallback','sparse_global_fast','both_sparse_global_fast','compact_certified','candidate_native','union_sum','union_max','local_steps','union_measured_steps','shadow_checked_rows','shadow_mismatch_rows','shadow_native_not_in_packet','shadow_ref_rank_bad','shadow_actual_rank_bad','fast_rows','attempted_rows','primary_rows','sparse_rescue_rows','dense_fallback_rows','full_stock_rows','compact_sampler_rescue_rows') or key.startswith(('sampler_route','sampler_reason','local_wire_','local_cutoff_','local_support_','rank_local_','shadow_')):
+            if key in ('audited','sparse','global_fast','global_fallback','sparse_global_fast','both_sparse_global_fast','compact_certified','candidate_native','union_sum','union_max','local_steps','union_measured_steps','shadow_checked_rows','shadow_mismatch_rows','shadow_native_not_in_packet','shadow_ref_rank_bad','shadow_actual_rank_bad','fast_rows','attempted_rows','primary_rows','sparse_rescue_rows','dense_fallback_rows','full_stock_rows','compact_sampler_rescue_rows') or key.startswith(('sampler_route','sampler_reason','local_wire_','local_cutoff_','local_support_','rank_local_','shadow_','timed_sampler_route')):
                 shape[key]=0
 
 
@@ -442,6 +442,7 @@ def install(runtime_config=None):
         # Sampling rows before vLLM's batch sharder are replicated across TP ranks.
         # Path availability was negotiated at startup.
         if dynamic and p is None:
+            state['counts'][f'bypass_m{m}']+=1
             return old_runner(self,h,ib,grammar_output)
         inds=ib.logits_indices;mapping=ib.expanded_idx_mapping;seeds=s.sampling_states.seeds.gpu;positions=ib.positions
         eligible=(p is not None and (not public or bool(s.use_fp64_gumbel)==state['samplers'][m].fp64) and allowed(s,ib,grammar_output,self,opt,mod.Sampler,m,(p.seed_count if query_fallback else p.cap) if dynamic else None) and h.ndim==2 and h.shape[-1]==p.d and h.dtype==p.x.dtype and h.device==p.x.device and inds.numel()==m and mapping.numel()==m and h.is_contiguous() and all(z.ndim==1 and z.is_contiguous() and z.device==h.device and z.dtype in (torch.int32,torch.int64) for z in (inds,mapping,seeds,positions)))
@@ -456,7 +457,7 @@ def install(runtime_config=None):
             active,route,token=transport.exchange(packet,m if eligible else 0,sampler,rng,pos)
             state['counts']['wire_collectives']+=2;state['counts']['host_decisions']+=1
             if not active:
-                state['counts']['bypass']+=1;return old_runner(self,h,ib,grammar_output)
+                state['counts']['bypass']+=1;state['counts'][f'bypass_m{m}']+=1;return old_runner(self,h,ib,grammar_output)
             fallback=route not in (0,1);route_disagreement=False
             sparse_ranks=2 if not fallback else 0;cert_votes=2 if route==0 else 0;native_votes=2 if route==1 else 0
             pos=positions[inds] if fallback or mode=='audit' or query_shadow else None
@@ -504,7 +505,7 @@ def install(runtime_config=None):
                 if not eligible:
                     # Our own header is zero; the peer MUST also bypass regardless
                     # of its local eligibility. No host read or second vote needed.
-                    state['counts']['bypass']+=1;return old_runner(self,hidden_states,ib,grammar_output)
+                    state['counts']['bypass']+=1;state['counts'][f'bypass_m{m}']+=1;return old_runner(self,hidden_states,ib,grammar_output)
                 sampler=state['samplers'][m]
                 token=sampler.run(gathered_sync).clone()
                 # One blocking GPU->CPU read, required to choose the distributed
@@ -513,7 +514,7 @@ def install(runtime_config=None):
                 ready,route,local_sparse,union=readback_packet(sampler.sync_ready,sampler.route,p.route,p.packed_count,state['sync_decision']).tolist()
             state['counts']['host_decisions']+=1
             if not ready:
-                state['counts']['bypass']+=1;return old_runner(self,hidden_states,ib,grammar_output)
+                state['counts']['bypass']+=1;state['counts'][f'bypass_m{m}']+=1;return old_runner(self,hidden_states,ib,grammar_output)
             route_disagreement=False;fallback=route!=0
             # During validation ONLY, independently compare both ranks' route
             # and sampled IDs before branching. Speed relies on the matching
@@ -534,7 +535,7 @@ def install(runtime_config=None):
             elig=torch.tensor([int(eligible),m if eligible else 0,(p.packet_cap if eligible else 0)],device=h.device,dtype=torch.int32)
             dist.all_reduce(elig,group=get_tp_group().device_group);votes_eligible,msum,csum=elig.tolist()
             if votes_eligible!=2:
-                state['counts']['bypass']+=1;return old_runner(self,hidden_states,ib,grammar_output)
+                state['counts']['bypass']+=1;state['counts'][f'bypass_m{m}']+=1;return old_runner(self,hidden_states,ib,grammar_output)
             if msum!=2*m or csum!=2*p.packet_cap:raise RuntimeError('TP2 ranks disagree on packet geometry')
             x=h[inds].contiguous();packet=p.run(x);gathered=tensor_model_parallel_all_gather(packet,dim=-1)
             if tuple(gathered.shape)!=(m,2*(p.packet_cap+1)) or gathered.dtype!=torch.int64:raise RuntimeError('TP2 compact gather contract')
@@ -546,6 +547,8 @@ def install(runtime_config=None):
         stats=state['shapes'][str(m)];state['counts']['attempted']+=1
         args=(ib.expanded_idx_mapping,ib.idx_mapping,ib.idx_mapping_np,pos,ib.input_ids[inds],ib.expanded_local_pos,ib.seq_lens_cpu_upper_bound.numpy()) if fallback or mode=='audit' or query_shadow else None
         ref=None;filtered=None
+        if single_gather or representative:
+            name=f'timed_sampler_route{route}';stats[name]=stats.get(name,0)+1
         if fallback:
             stats['global_fallback']+=1
         else:

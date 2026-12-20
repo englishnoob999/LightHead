@@ -53,7 +53,8 @@ def collect(root,arm,baseline):
             detail=by[c,j['repeat']];z=read(file(j,'result.json'))
             rates.append(z['tok_s']);fast+=z['compact_fast_tokens'];attempts+=z['attempted_tokens'];total+=z['tokens']
             primary+=z.get('primary_rows',z['compact_fast_tokens']);rescue+=z.get('sparse_rescue_rows',0)
-            dense+=z.get('dense_fallback_rows',0);full+=z.get('full_stock_rows',z['attempted_tokens']-z['compact_fast_tokens']);sampler_retry+=z.get('compact_sampler_rescue_rows',0)
+            fb=z.get('fallback',{})
+            dense+=fb.get('dense_fallback_rows',z.get('dense_fallback_rows',0));full+=fb.get('full_stock_rows',z.get('full_stock_rows',z['attempted_tokens']-z['compact_fast_tokens']));sampler_retry+=fb.get('compact_sampler_rescue_rows',z.get('compact_sampler_rescue_rows',0))
             statuses.append(detail['status']);diagnostic.append(detail['diagnostic_status'])
             if ref is not None:
                 x,y=token_agreement(ref['tokens'],read(file(j,'tokens.json')));match+=x;positions+=y
@@ -97,6 +98,7 @@ def collect(root,arm,baseline):
             gain_vs_own_stock_pct=100*(mean/statistics.mean(stock_rates)-1),
             fast_coverage_pct=100*fast/total if total else 0,
             fallback_pct_of_attempted=100*(attempts-fast)/attempts if attempts else None,
+            dense_head_pct_of_attempted=100*(dense+full)/attempts if attempts else None,unattempted_tokens=total-attempts,
             attempted_tokens=attempts,compact_fast_tokens=fast,total_tokens=total,
             primary_rows=primary,sparse_rescue_rows=rescue,dense_fallback_rows=dense,full_stock_rows=full,compact_sampler_rescue_rows=sampler_retry,
             mean_packed_union=union_sum/union_steps if union_steps else None,

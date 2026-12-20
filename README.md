@@ -37,6 +37,43 @@ Throughput values are means of three timed runs per configuration.
 All 744 generated sequences (372 per GPU) matched the Qrita-disabled
 vLLM reference token-for-token. See the [benchmark setup and verification commands](docs/DEVELOPMENT.md#reported-tp1-results).
 
+
+### Medium-size MoE evaluation (experimental)
+
+The reviewed model contract includes Qwen3-30B-A3B (Qwen3 MoE) and
+Qwen3.5-35B-A3B (both canonical and NVIDIA vLLM 0.34.0 Qwen3.5 classes).
+Use a local body-quantized checkpoint with a floating, unquantized LM Head.
+The Gemma4-26B-A4B path is experimental **TP1, FP16, fixed-request
+progressive benchmark / same-state audit only**. Its tied head requires
+identical embedding storage. The adapter widens the raw FP16 threshold
+to preserve rounded softcap ties, then applies stock softcap before
+sampling. TP2, dynamic serving, speculative decoding and split-INT8
+Gemma softcap are not enabled. GPU validation is still required.
+
+```bash
+python scripts/benchmark_speed.py --model /models/moe-checkpoint --out runs/moe_tp1 \
+  --tp 1 --dtype half --assume-rn --batch-sizes 1 2 4 8 16 32 64 \
+  --max-m 64 --max-model-len 1024 --waves 2 --stock-repeats 1 --speed-repeats 1
+```
+
+For Qwen MoE TP2, use the same command with `--tp 2` and a different
+output directory. Add `--tp2-query-fallback --tp2-query-mode direct_fused_global`
+to test the fixed-request global-threshold experiment. Compare the
+same-state audit separately before relying on it.
+
+`fallback_summary.csv` reports per-C coverage and dense head utilization;
+each speed run additionally writes `fallback.json` and
+`fallback_by_shape.csv`. The historical compact-fast metric excludes
+TP1 native-sampler rescue, although that route avoids a dense head.
+`dense_head_pct_of_attempted` counts only rows that use a full head
+(including query-local dense rescue). Unattempted output tokens are
+reported separately. M=0 scheduler bypass counts are steps, not tokens.
+TP1 full-head fallback is separated into head rejection, split tie and
+sampler rejection; TP2 legacy reports the global route rather than
+inventing per-query causes. TP2 rank-local candidate counters are not summed
+as independent output-token counts. A fallback-only run with actual
+attempts is reported explicitly rather than claimed as acceleration.
+
 ## How it works
 
 1. Use Humming Native INT5 for a fast approximate projection over the full vocabulary.

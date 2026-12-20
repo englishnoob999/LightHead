@@ -141,6 +141,8 @@ class NativeRescoreHead(ProgressiveResidualHead):
         t=torch.empty(m,device=dev,dtype=torch.float32);sm=torch.zeros((m,n),device=dev,dtype=torch.bool)
         seed_interval[(m,)](values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),num_warps=4,enable_fp_fusion=False)
         if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
+        if getattr(self,'softcap',None) is not None:
+            t.copy_(self.softcap.widen(t))
         if getattr(self,'split_mode','split')!='split':
             return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots)
         zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)

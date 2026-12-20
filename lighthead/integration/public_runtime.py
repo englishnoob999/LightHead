@@ -237,7 +237,7 @@ def final_norm(model,hf=None):
     w=model.model.norm.weight
     # Qwen3.5 RMSNorm uses a zero-centered learned scale. This is a
     # ranking/diagonal heuristic only; bounds still use actual weights/input.
-    if hf is not None and hf.model_type in ('qwen3_5','qwen3_5_text'):
+    if hf is not None and hf.model_type in ('qwen3_5','qwen3_5_text','qwen3_5_moe','qwen3_5_moe_text'):
         return 1.+w.float()
     return w
 

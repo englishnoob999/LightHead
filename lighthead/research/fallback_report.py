@@ -1,0 +1,85 @@
+"""CPU-only reporting. Count output rows once, never sum replicated TP ranks.
+Existing compact-fast coverage is retained separately from dense LM Head use.
+"""
+import re
+
+
+def pct(n,d):
+    return 100*n/d if d else None
+
+
+def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
+    shapes=[]
+    if tp==1:
+        counts=diagnostics['counts']
+        ms=set(qualified)
+        ms.update(int(match[1]) for key in counts if (match:=re.fullmatch(r'lighthead_runtime_bypass_m(\d+)',key)))
+        for m in sorted(ms):
+            prefix=f'lighthead_runtime_m{m}_'
+            routes=[int(counts.get(prefix+f'route{i}',0))*m for i in range(5)]
+            a=int(counts.get(prefix+'attempted',0))*m
+            # Routes 0 and 1 both avoid the full head. Route 1 invokes the
+            # native sampler on the retained logits, not the dense projection.
+            row=dict(m=m,attempted_tokens=a,compact_fast_tokens=routes[0],
+                     compact_sampler_rescue_rows=routes[1],full_stock_rows=sum(routes[2:]),
+                     dense_fallback_rows=0,stock_split_tie_rows=routes[2],
+                     stock_head_reject_rows=routes[3],stock_sampler_reject_rows=routes[4],
+                     bypass_steps=counts.get(f'lighthead_runtime_bypass_m{m}',0),
+                     bypass_unqualified_steps=counts.get(f'lighthead_runtime_bypass_unqualified_shape_m{m}',0),
+                     bypass_request_policy_steps=counts.get(f'lighthead_runtime_bypass_request_policy_m{m}',0),
+                     bypass_tensor_contract_steps=counts.get(f'lighthead_runtime_bypass_tensor_contract_m{m}',0),
+                     bypass_workspace_steps=counts.get(f'lighthead_runtime_bypass_workspace_stream_m{m}',0))
+            row['route_accounting_complete']=sum(routes)==a
+            steps=counts.get(prefix+'attempted',0)
+            row['mean_packed_union']=counts.get(prefix+'candidate_sum',0)/steps if steps else None
+            row['max_packed_union']=counts.get(prefix+'candidate_max',0)
+            shapes.append(row)
+    else:
+        rank=diagnostics[0]
+        counts=rank.get('counts',{})
+        ms=set(qualified)
+        ms.update(int(match[1]) for key in counts if (match:=re.fullmatch(r'bypass_m(\d+)',key)))
+        for m in sorted(ms):
+            q=rank['shapes'].get(str(m),{})
+            a=q.get('attempted_rows',0) if query else m*(q.get('global_fast',0)+q.get('global_fallback',0))
+            f=q.get('fast_rows',0) if query else m*q.get('global_fast',0)
+            dense=q.get('dense_fallback_rows',0) if query else 0
+            full=q.get('full_stock_rows',0) if query else m*q.get('global_fallback',0)
+            row=dict(m=m,attempted_tokens=a,compact_fast_tokens=f,dense_fallback_rows=dense,
+                     full_stock_rows=full,compact_sampler_rescue_rows=q.get('compact_sampler_rescue_rows',0) if query else m*q.get('candidate_native',0),
+                     primary_rows=q.get('primary_rows') if query else None,
+                     sparse_rescue_rows=q.get('sparse_rescue_rows') if query else None,
+                     bypass_steps=counts.get(f'bypass_m{m}',0),
+                     stock_split_tie_rows=None,stock_head_reject_rows=None,stock_sampler_reject_rows=None,
+                     route_accounting_complete=(a==f+dense+full))
+            # Local candidate/union counts are deliberately rank-separated.
+            for i,r in enumerate(diagnostics):
+                local=r['shapes'].get(str(m),{})
+                steps=local.get('union_measured_steps',0)
+                row[f'rank{i}_mean_packed_union']=local.get('union_sum',0)/steps if steps else None
+                for key in ('rank_local_fused_rows','rank_local_tiled_rows','rank_local_terminal_candidates'):
+                    row[f'rank{i}_{key}']=local.get(key)
+            for key in range(5):
+                row[f'timed_sampler_route{key}_steps']=q.get(f'timed_sampler_route{key}',0)
+            shapes.append(row)
+    for row in shapes:
+        a=row['attempted_tokens'];f=row['compact_fast_tokens']
+        row['fallback_pct_of_attempted']=pct(a-f,a)
+        row['dense_head_pct_of_attempted']=pct(row['full_stock_rows']+row['dense_fallback_rows'],a)
+    full=sum(r['full_stock_rows'] for r in shapes)
+    dense=sum(r['dense_fallback_rows'] for r in shapes)
+    rescue=sum(r['compact_sampler_rescue_rows'] for r in shapes)
+    complete=(sum(r['attempted_tokens'] for r in shapes)==attempted and
+              sum(r['compact_fast_tokens'] for r in shapes)==fast and
+              all(r['route_accounting_complete'] for r in shapes) and
+              0<=fast<=attempted<=total)
+    summary=dict(fast_coverage_pct=pct(fast,total),fallback_pct_of_attempted=pct(attempted-fast,attempted),
+                 attempted_coverage_pct=pct(attempted,total),unattempted_tokens=total-attempted,
+                 full_stock_rows=full,dense_fallback_rows=dense,compact_sampler_rescue_rows=rescue,
+                 dense_head_pct_of_attempted=pct(full+dense,attempted) if complete else None,
+                 fallback_accounting_complete=complete,
+                 fallback_execution_status='NO_ATTEMPTS' if not attempted else 'FALLBACK_ONLY' if not fast else 'OBSERVED_COMPACT',
+                 stock_split_tie_rows=sum(r['stock_split_tie_rows'] for r in shapes) if tp==1 else None,
+                 stock_head_reject_rows=sum(r['stock_head_reject_rows'] for r in shapes) if tp==1 else None,
+                 stock_sampler_reject_rows=sum(r['stock_sampler_reject_rows'] for r in shapes) if tp==1 else None)
+    return summary,shapes

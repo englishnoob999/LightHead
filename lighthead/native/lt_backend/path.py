@@ -88,7 +88,12 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
 
     def execute(self,if_body,warm=False):
         x=self.x;h=self.head;m=self.m;n=self.n;dev=x.device;capmax=self.capmax;samp=self.sampler
-        full_linear=F.linear
+        softcap=getattr(h,'softcap',None)
+        def full_linear(x,w):
+            return F.linear(x,w)
+        def stock_logits():
+            logits=full_linear(x,h.w)
+            return softcap.transform(logits) if softcap is not None else logits
         # The original seed GEMM has its own independently qualified shape.
         # Final capacity may be smaller than M*seed_count when rows overlap.
         s=h.candidates(x,self.seed_cap,self.seed_count);self.state=s;bad=s['bad'].clone();self.bad=bad
@@ -112,7 +117,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
                     pack_union[(tr.cdiv(c,128),m)](ui,uc,vals,s['mask'],keys,valsout,bad,n,c,c,128,num_warps=4)
                 self.route.fill_(1);self.used_capacity[0].fill_(c)
                 if len(self.active_caps)==1:return # use original one-cap sampler below
-                q=self.samplers[c];q.scaled.copy_(valsout)
+                q=self.samplers[c];q.scaled.copy_(softcap.compact(valsout,keys,n) if softcap is not None else valsout)
                 if q.temp!=1.:apply_temperature(q.scaled,q.mapping,q.temperature)
                 b=tr.next_power_of_2(c)
                 # A pack failure never reaches the compact sampler as a valid head.
@@ -125,7 +130,12 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         head_good=self.route==1
         if len(self.active_caps)==1:
             c=self.active_caps[0]
-            samp.execute(self._keys[c],self._values[c],head_good,self.y,lambda:full_linear(x,h.w),if_body)
+            # Dense softcap is performed only inside the fallback branch.
+            vals=self._values[c] if softcap is None else softcap.compact(self._values[c],self._keys[c],n)
+            if softcap is None:
+                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body)
+            else:
+                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,transform_full=softcap.transform)
             account[(1,)](samp.route,self.used_capacity,uc,self.route_counts,self.capacity_counts,self.capacity_fast_counts,self.candidate_sum,self.candidate_max,tuple(self.native),num_warps=1)
             return samp.token
         candidate=head_good&(samp.reason==1).any()&(samp.reason!=4).all()
@@ -144,8 +154,8 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
                 split=((vs[:,1:]==vs[:,:-1])&torch.isfinite(vs[:,1:])&(kept[:,1:]!=kept[:,:-1])).any()
                 samp.route.copy_(torch.where(split,2,1))
             if_body(candidate&flags[i],tie)
-        def full_head():samp.native(self.y);samp.route.fill_(3)
-        def full_recompute():samp.native(full_linear(x,h.w));samp.route.copy_(torch.where(samp.route==2,2,4))
+        def full_head():samp.native(softcap.transform(self.y) if softcap is not None else self.y);samp.route.fill_(3)
+        def full_recompute():samp.native(stock_logits());samp.route.copy_(torch.where(samp.route==2,2,4))
         if_body(~head_good,full_head)
         if_body(head_good&((samp.reason==4).any()|(samp.route==2)),full_recompute)
         account[(1,)](samp.route,self.used_capacity,uc,self.route_counts,self.capacity_counts,self.capacity_fast_counts,self.candidate_sum,self.candidate_max,tuple(self.native),num_warps=1)

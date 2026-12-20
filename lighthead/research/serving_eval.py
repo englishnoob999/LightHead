@@ -199,10 +199,17 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
         audited=sum(m*counts.get(f'lighthead_runtime_m{m}_audited',0) for m in shapes)
         if audited!=attempts or counts.get('lighthead_runtime_bad',0) or not audited:
             raise RuntimeError('incomplete or failed full head audit')
-    if mode=='speed' and fast<=0 and not (tp==2 and a.get('tp2_query_fallback') and attempts>0):raise RuntimeError('no compact fast route observed; cannot report LightHead speed; inspect diagnostics')
+    if mode=='speed' and attempts<=0:print('[LightHead] No eligible attempt observed; reporting bypass-only timing, not an acceleration claim.',flush=True)
+    elif mode=='speed' and fast<=0:print('[LightHead] No compact fast route observed; reporting fallback-only timing, not an acceleration claim.',flush=True)
     total=sum(x['tokens'] for x in rows)
     result=dict(complete=True,benchmark_mode=a.get('benchmark_mode','speed'),rescore_backend='lt',diagnostic_only=bool(cfg.get('trace') or verify),mode=mode,tokens=total,qualified_ms=shapes,compact_fast_tokens=fast,attempted_tokens=attempts,coverage=coverage,profile=bool(a.get('tp_profile')),native_cache_hit_ms=native_hits,native_fresh_ms=native_fresh)
     metas=[d['loaded']['lighthead_runtime']] if tp==1 else [r['meta'] for r in d]
+    if mode=='speed':
+        from .fallback_report import fallback_report
+        report,by_shape=fallback_report(d,tp,shapes,total,attempts,fast,bool(a.get('tp2_query_fallback')))
+        result['fallback']=report
+        write(root/'fallback.json',dict(summary=report,shapes=by_shape))
+        csvwrite(root/'fallback_by_shape.csv',by_shape)
     result['workspace']=a.get('workspace','private')
     result['workspace_shared_active']=all(bool(z.get('shared_workspace')) for z in metas)
     for key in ('additional_bytes','additional_allocated_bytes','additional_reserved_bytes','shared_workspace_bytes'):
@@ -285,7 +292,10 @@ def run(a):
     jobs=[];rows=[];prepared=[]
     def save(complete=False):
         write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),combined_e2e=True,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode','legacy'),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
-        csvwrite(out/'speed.csv',sorted(rows,key=lambda r:(r['c'],r['mode']!='stock',r['repeat'])))
+        fields=list(dict.fromkeys(k for r in rows for k in r))
+        csvwrite(out/'speed.csv',[{k:r.get(k) for k in fields} for r in sorted(rows,key=lambda r:(r['c'],r['mode']!='stock',r['repeat']))])
+        reports=[r for r in rows if r['mode']=='speed']
+        if reports:csvwrite(out/'fallback_summary.csv',sorted(reports,key=lambda r:(r['c'],r['repeat'])))
     save()
     for c in sorted(set(a.batch_sizes)):
         folder=out/f'c{c}';folder.mkdir();bank=bank_tokens(a,config,(a.waves+1)*c);workload=folder/'workload.json';write(workload,dict(prompts=bank,seed=a.seed))
@@ -313,7 +323,7 @@ def run(a):
                     z=json.loads((root/'result.json').read_text());assert z['complete'] and not z.get('diagnostic_only')
                     if mode=='stock' and i==1:bases[c]=z['tok_s']
                     if mode=='qrita' and z.get('qrita_dispatch_confirmed') is not True:raise RuntimeError('unconfirmed Qrita result')
-                    row=dict(c=c,mode=mode,repeat=i,tok_s=z['tok_s'],speedup_vs_stock1=z['tok_s']/bases[c],compact_fast_tokens=z['compact_fast_tokens'],attempted_tokens=z['attempted_tokens'],total_tokens=z['tokens'],profile=z.get('profile',False),native_cache_hit_ms=';'.join(map(str,z.get('native_cache_hit_ms',[]))),native_fresh_ms=';'.join(map(str,z.get('native_fresh_ms',[]))));rows.append(row);print(row,flush=True)
+                    row=dict(c=c,mode=mode,repeat=i,tok_s=z['tok_s'],speedup_vs_stock1=z['tok_s']/bases[c],compact_fast_tokens=z['compact_fast_tokens'],attempted_tokens=z['attempted_tokens'],total_tokens=z['tokens'],profile=z.get('profile',False),native_cache_hit_ms=';'.join(map(str,z.get('native_cache_hit_ms',[]))),native_fresh_ms=';'.join(map(str,z.get('native_fresh_ms',[]))));row.update(z.get('fallback',{}));rows.append(row);print(row,flush=True)
                     jobs.append(dict(c=c,mode=mode,repeat=i,path=str(root.relative_to(out)),engine_log=str(log.relative_to(out))))
                     save()
     save(True);return out
@@ -371,7 +381,7 @@ def verify_run(root,out=None):
                 matching_token_positions=r['matching_token_positions'],total_tokens=r['total_tokens'],token_match_pct=r['token_match_pct'],
                 exact_sequences=r['exact_sequences'],total_sequences=n,sequence_match_pct=100*r['exact_sequences']/n,
                 exact_text_sequences=r['exact_text_sequences'],text_match_pct=100*r['exact_text_sequences']/n,
-                compact_fast_tokens=speed['compact_fast_tokens'],attempted_tokens=speed['attempted_tokens'],workspace=speed.get('workspace','private'),lighthead_additional_allocated_bytes=max(speed.get('additional_allocated_bytes_per_rank',[0])),lighthead_additional_reserved_bytes=max(speed.get('additional_reserved_bytes_per_rank',[0])),lighthead_shared_workspace_bytes=max(speed.get('shared_workspace_bytes_per_rank',[0])),status='MATCH' if r['exact'] and r['text_exact'] is not False else 'UNMATCH',diagnostic_status=status['status'],missing_fast_ms=status['missing_fast_ms']))
+                compact_fast_tokens=speed['compact_fast_tokens'],attempted_tokens=speed['attempted_tokens'],workspace=speed.get('workspace','private'),lighthead_additional_allocated_bytes=max(speed.get('additional_allocated_bytes_per_rank',[0])),lighthead_additional_reserved_bytes=max(speed.get('additional_reserved_bytes_per_rank',[0])),lighthead_shared_workspace_bytes=max(speed.get('shared_workspace_bytes_per_rank',[0])),status='MATCH' if r['exact'] and r['text_exact'] is not False else 'UNMATCH',diagnostic_status=status['status'],missing_fast_ms=status['missing_fast_ms'],**speed.get('fallback',{})))
         csvwrite(dst/'summary.csv',report)
         print('\nC   vLLM w/o Qrita tok/s   LightHead tok/s    Gain    Token match    Exact texts    Status',flush=True)
         for r in report:

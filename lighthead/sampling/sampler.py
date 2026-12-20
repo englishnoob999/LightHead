@@ -62,13 +62,13 @@ class BatchSampler:
         else:
             if_body(self.route != 0, lambda: self.native(stock()))
         return self.token
-    def execute(self,keys,values,head_good,full,stock,if_body):
+    def execute(self,keys,values,head_good,full,stock,if_body,*,transform_full=None):
         self.scaled.copy_(values)
         self.certify_and_draw(keys,head_good)
         self.route.zero_()
         if self.dynamic:
             return self.finish_dynamic(head_good,stock,if_body,keys=keys)
-        def full_head():self.native(full);self.route.fill_(3)
+        def full_head():self.native(transform_full(full) if transform_full is not None else full);self.route.fill_(3)
         def full_recompute():
             self.native(stock());self.route.copy_(torch.where(self.route==2,2,4))
         if_body(head_good&(self.reason==1).any()&(self.reason!=4).all(),lambda:self.candidate_native(keys))
