@@ -617,6 +617,10 @@ CUDA_VISIBLE_DEVICES=0 python scripts/verify_same_state.py \
 ```
 
 The GPTQ body checkpoint must retain the floating embedding/head.
+The offline Gemma 4 benchmark automatically sets vLLM `language_model_only=True`
+for the stock, LightHead and same-state arms. This avoids unused media encoder
+budgets without increasing `max_num_batched_tokens`. Live multimodal serving
+is not changed. Use a fresh output directory when retrying a failed run.
 Inspect `fallback_summary.csv` and `accuracy.csv` (same hidden state) before
 increasing concurrency. The above model/GPU combination is not yet GPU-tested.
 

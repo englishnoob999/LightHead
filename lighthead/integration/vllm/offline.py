@@ -16,7 +16,18 @@ def lengths(count,length,staggered):
 
 def engine_args(a,tp=1):
     c=a['concurrency'];max_len=a.get('max_model_len') or max(1024,a['input_len']+max(a['output_len'],a.get('warmup_output_len',a.get('warmup',64)))+32)
-    return dict(model=a['model'],dtype=a.get('dtype','half'),tensor_parallel_size=tp,pipeline_parallel_size=1,linear_backend=a['linear_backend'],enable_prefix_caching=False,async_scheduling=False,generation_config='vllm',max_num_seqs=c,max_num_batched_tokens=max(1024,c*a['input_len']),max_model_len=max_len,gpu_memory_utilization=a['gpu_memory_utilization'],kv_cache_memory_bytes=a['kv_cache_memory_bytes'],compilation_config=dict(mode=0,cudagraph_mode='FULL_DECODE_ONLY',decode_cudagraph_capture_request_sizes=sorted(set(list(range(1,min(c,8)+1))+[c]))))
+    kw=dict(model=a['model'],dtype=a.get('dtype','half'),tensor_parallel_size=tp,pipeline_parallel_size=1,linear_backend=a['linear_backend'],enable_prefix_caching=False,async_scheduling=False,generation_config='vllm',max_num_seqs=c,max_num_batched_tokens=max(1024,c*a['input_len']),max_model_len=max_len,gpu_memory_utilization=a['gpu_memory_utilization'],kv_cache_memory_bytes=a['kv_cache_memory_bytes'],compilation_config=dict(mode=0,cudagraph_mode='FULL_DECODE_ONLY',decode_cudagraph_capture_request_sizes=sorted(set(list(range(1,min(c,8)+1))+[c]))))
+    # Offline workloads contain only token IDs, never media or precomputed
+    # multimodal embeddings. Gemma4 forces unchunked MM input, so its
+    # unused encoder budget can exceed the text batch budget (e.g. C=1).
+    # Keep the same text scheduling budget for stock, speed, Qrita and
+    # same-state evaluation; disable the unused modalities for Gemma4.
+    config_path=Path(a['model'])/'config.json'
+    if config_path.is_file():
+        model_type=json.loads(config_path.read_text(encoding='utf-8')).get('model_type')
+        if model_type=='gemma4':
+            kw['language_model_only']=True
+    return kw
 
 def worker(config):
     cfg=json.loads(Path(config).read_text());a=cfg['offline_bench'];root=Path(cfg['root']);log=root/'runtime_diagnostics.json'
