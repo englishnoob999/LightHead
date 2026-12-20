@@ -326,7 +326,8 @@ def install(runtime_config=None):
         lm=getattr(model,'lm_head',None);lp=getattr(model,'logits_processor',None);w=getattr(lm,'weight',None)
         gemma_softcap=(hf.model_type in GEMMA4_TYPES and getattr(lp,'soft_cap',None) is not None
                        and public and not greedy_logits and w is not None
-                       and w.dtype in (torch.float16,torch.bfloat16) and cfg['variant']=='progressive_int5')
+                       and w.dtype in (torch.float16,torch.bfloat16)
+                       and cfg['variant'] in ('progressive_int5','progressive_int6','progressive_int7','int8_direct'))
         if vocab is not None:
             issues.extend(projection_issues(model,hf,lm,lp,shape=(vocab,hidden),vocab=vocab,tp=1,
                 model_dtype=mc.dtype,allowed_dtypes=(torch.float16,torch.bfloat16),
@@ -337,6 +338,11 @@ def install(runtime_config=None):
                 reject_startup(reason);return None
             raise RuntimeError(reason)
         if w.dtype==torch.bfloat16:
+            from lighthead.core.metadata.split_variant import parse_split_variant,validate_variant_dtype
+            split=parse_split_variant(cfg['variant'])
+            try:validate_variant_dtype(1,'bfloat16',split[0] if split is not None else None,speculative=greedy_logits)
+            except ValueError as e:
+                reject_startup(str(e));return None
             from lighthead.bounds.bf16 import weight_domain_ok
             if not public or os.getenv('LIGHTHEAD_EXPERIMENTAL_BF16')!='1' or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w):
                 print('[LightHead] Stock only: unsupported BF16 arithmetic domain/backend',flush=True);return None

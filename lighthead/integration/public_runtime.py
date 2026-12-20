@@ -53,13 +53,12 @@ def options(tp, max_m=None, *, decode_widths=None):
     cfg=dict(public_startup=True,mode=mode,root=str(root),cache_dir=str(cache/'native_startup'),asset_cache=str(cache/'assets'),batch_sizes=selected,variant='progressive_int5',bound_group=256,ctas=512,warps=4,pipeline='optimized',seed_backend='hierarchical',policy='qualified',seed_count=s,sampler=dict(k=k,p=p,temperature=t),probes=8,assume_native_rn=True,assume_humming_rn=True,capacity_policy='all',dynamic_capacity=True,lt_native=True,lt_workspace_mib=4,lt_full_algos=32,humming_tune=False,humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuning_plan=None,tuning_plan_sha='humming_default_heuristics',dispatch_plan=None,dispatch_plan_sha=None,linear_backend='runtime',strategy='full_gather_graph',adaptive_capacity=True,capacity=1024,wire_capacity=32,profile=False,workspace_mib=4,full_algos=32)
 
     split_bits=os.getenv('LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
-    if split_bits is not None:
-        if tp not in (1,2) or split_bits not in ('3','4','5','6','7','8'):
-            raise ValueError('experimental INT8 requires TP1/TP2 and high bits 3..8 (8 = direct)')
-        from lighthead.core.metadata.split_variant import variant_name
-        cfg['variant']=variant_name(int(split_bits),os.getenv('LIGHTHEAD_SPLIT_INT8_MODE','split'),int(os.getenv('LIGHTHEAD_SPLIT_INT8_TILE','32')))
-    elif os.getenv('LIGHTHEAD_SPLIT_INT8_MODE') is not None or os.getenv('LIGHTHEAD_SPLIT_INT8_TILE') is not None:
+    progressive_bits=int(os.getenv('LIGHTHEAD_PROGRESSIVE_BASE_BITS','5'))
+    if split_bits is None and (os.getenv('LIGHTHEAD_SPLIT_INT8_MODE') is not None or os.getenv('LIGHTHEAD_SPLIT_INT8_TILE') is not None):
         raise ValueError('split INT8 mode/tile requires LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
+    from lighthead.core.metadata.split_variant import head_variant
+    cfg['variant']=head_variant(tp,progressive_bits,int(split_bits) if split_bits is not None else None,
+                               os.getenv('LIGHTHEAD_SPLIT_INT8_MODE','split'),int(os.getenv('LIGHTHEAD_SPLIT_INT8_TILE','32')),speculative=speculative)
     cfg['serving_dynamic']=not bool(diag)
     cfg['profile']=bool(diag and os.getenv('LIGHTHEAD_DEV_TP_PROFILE')=='1')
     if cfg['profile'] and (speculative or audit):raise ValueError('timed profiling requires ordinary non-audit diagnostic sampling')

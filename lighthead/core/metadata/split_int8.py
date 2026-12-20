@@ -31,9 +31,14 @@ def unpack_low(packed,bits):
     return ((word[...,None]>>shifts)&((1<<bits)-1)).to(torch.int32).reshape(n,-1)
 
 def quantize_split(w,group,high_bits):
-    """Return signed high digit, unsigned low digit, stored FP16 high scale."""
+    """Return signed high digit, unsigned low digit, stored native scale.
+
+    BF16 is currently restricted to direct INT8 (no low-digit arithmetic).
+    """
     if not 3<=high_bits<=8 or w.ndim!=2 or w.shape[1]%group:
         raise ValueError('invalid split geometry')
+    if w.dtype==torch.bfloat16 and high_bits!=8:
+        raise ValueError('BF16 supports direct INT8 only')
     low_bits=8-high_bits
     factor=1<<low_bits
     offset=factor//2
@@ -41,7 +46,9 @@ def quantize_split(w,group,high_bits):
     # Symmetric coverage around zero in the shifted signed-code lattice.
     # The high scale is the one Humming actually stores. The low step is
     # derived exactly from it in FP32/FP64, not separately rounded to half.
-    scale=(x.abs().amax(-1)*(factor/(127-offset))).half().clamp_min(2**-24)
+    dtype=torch.bfloat16 if w.dtype==torch.bfloat16 else torch.float16
+    minimum=2**-45 if dtype==torch.bfloat16 else 2**-24
+    scale=(x.abs().amax(-1)*(factor/(127-offset))).to(dtype).clamp_min(minimum)
     step=scale.double()[...,None]/factor
     code=(torch.round(x/step)+offset).clamp(-128,127).to(torch.int32)
     high=code>>low_bits
@@ -55,8 +62,13 @@ def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend,*,memo
     from humming.layer import HummingLayer
     from humming import ops
     from humming.utils.weight import dequantize_weight
-    if w.dtype!=torch.float16 or not bool(torch.isfinite(w).all()):
-        raise ValueError('split INT8 requires finite FP16 weights')
+    if w.dtype not in (torch.float16,torch.bfloat16) or not bool(torch.isfinite(w).all()):
+        raise ValueError('INT8 requires finite native 16-bit weights')
+    bf16=w.dtype==torch.bfloat16
+    if bf16:
+        from lighthead.bounds.bf16 import weight_domain_ok,residual_envelope
+        if high_bits!=8 or not weight_domain_ok(w):
+            raise ValueError('BF16 supports direct INT8 within the experimental arithmetic domain')
     n,d=w.shape
     qg=128
     if d%qg or n%128 or not 3<=high_bits<=8:
@@ -92,7 +104,11 @@ def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend,*,memo
         if not torch.equal(q,expected):
             raise ValueError('split high pack/unpack mismatch')
         dq=dequantize_weight(raw,sc,None,None,schema.b_dtype,packed=True).double()
-        qh=q.half().double()
+        qh=q.to(w.dtype).double()
+        if bf16 and bool((torch.maximum(q.abs(),qh.abs())>1024).any()):
+            raise ValueError('BF16 decoded INT8 base outside arithmetic domain')
+        if sc.dtype!=w.dtype or layer.weight_scale.dtype!=w.dtype or not bool(torch.isfinite(sc).all()):
+            raise ValueError('invalid INT8 scale dtype')
         if not bool(torch.isfinite(qh).all()) or not bool(((dq==q)|(dq==qh)).all()):
             raise ValueError('split high dequant mismatch')
         layer.weight[st:st+len(ww)].copy_(raw)
@@ -128,9 +144,14 @@ def initialize_split(head,w,asset,high_bits,group,ctas,warps,seed_backend,*,memo
         ww=head.w[st:st+batch].double()
         sc=scales[st:st+len(ww)]
         q=decoded(layer.weight[st:st+len(ww)].contiguous(),sc)
-        qh=q.half().double()
+        qh=q.to(w.dtype).double()
         r=ww-q;rh=ww-qh
-        r0_parts.append(group_norm(torch.maximum(r.abs(),rh.abs())))
+        mag=torch.maximum(r.abs(),rh.abs())
+        # Bound BOTH actual possible dequantization roundings. BF16 dyadic
+        # subtraction can round in FP64; use the same outward envelope as
+        # the existing progressive BF16 path.
+        if bf16:mag=residual_envelope(mag,1)
+        r0_parts.append(group_norm(mag))
         if lb:
             low=unpack_low(packed[st:st+len(ww)],lb)
             correction=(low.double()-factor//2)*sc.double().repeat_interleave(qg,dim=1)/factor

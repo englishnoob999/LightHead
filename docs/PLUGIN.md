@@ -650,3 +650,19 @@ inputs are counted as skipped, not silently interpreted as candidate counts.
 Read `candidate_oracle.csv` for the per-actual-M/route means. This is an
 untimed diagnostic of candidate quality; the extra dense work may perturb
 subsequent scheduling/cache state. Do not use its throughput to rank kernels.
+
+
+#### Gemma 4 coarse screening ablations
+
+The candidate oracle found nearly ideal seed selection and negligible softcap
+widening, but many excess candidates from the residual interval. Compare
+`--progressive-base-bits 7` (INT7 with the existing three sign refinements)
+and `--split-int8-high-bits 8` (direct INT8, no residual pass) against default
+INT5. INT6/7 is ordinary TP1 only. BF16 direct INT8 uses BF16 Humming scales,
+both exact and rounded dequantization envelopes, the same BF16 outward
+residual allowance and raw-domain softcap proof; BF16 split low digits,
+TP2, and speculative acceleration are not enabled by this change.
+Retain the default capacity, seed count, and sampling policy for comparison.
+Use ordinary unprofiled benchmarks for tok/s and then the candidate oracle
+separately if needed. These are experimental ablations, not a new default
+or GPU-validated speedup claim.
