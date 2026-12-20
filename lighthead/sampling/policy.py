@@ -31,8 +31,11 @@ def safe(p,k,top_p,temp,dynamic=False):
         return all(getattr(p,x,None) in (None,[],{},()) for x in ('logit_bias','allowed_token_ids','bad_words','bad_words_token_ids','structured_outputs','guided_decoding','logits_processors','extra_args','logprob_token_ids','thinking_token_budget'))
     except (AttributeError,TypeError,ValueError,OverflowError):return False
 
+MIXED_SCHEDULE=-1  # resolve M from InputBatch.logits_indices, not scheduled token count
+
+
 class Policy:
-    def __init__(self,k,p,temp,dynamic=False):self.k=k;self.p=p;self.temp=temp;self.dynamic=dynamic;self.requests={}
+    def __init__(self,k,p,temp,dynamic=False,allow_mixed=False):self.k=k;self.p=p;self.temp=temp;self.dynamic=dynamic;self.allow_mixed=allow_mixed;self.requests={}
     def update(self,s):
         for rid in getattr(s,'finished_req_ids',()) or ():self.requests.pop(rid,None)
         new=getattr(s,'scheduled_new_reqs',None);cached=getattr(s,'scheduled_cached_reqs',None);counts=getattr(s,'num_scheduled_tokens',None);drafts=getattr(s,'scheduled_spec_decode_tokens',None)
@@ -40,13 +43,25 @@ class Policy:
         for r in new:
             tokens=getattr(r,'prompt_token_ids',None);self.requests[r.req_id]=(len(tokens) if tokens is not None else None,safe(getattr(r,'sampling_params',None),self.k,self.p,self.temp,self.dynamic))
         m=len(counts)
-        if new or drafts or not 1<=m<=64:return 0
+        if drafts or not 1<=m<=64:return 0
         ids=getattr(cached,'req_ids',None);computed=getattr(cached,'num_computed_tokens',None);produced=getattr(cached,'num_output_tokens',None)
-        if any(x is None or len(x)!=m for x in (ids,computed,produced)) or set(ids)!=set(counts):return 0
-        for rid,c,o in zip(ids,computed,produced):
-            prompt,allowed=self.requests.get(rid,(None,False))
-            if not(allowed and prompt is not None and counts[rid]==1 and c>=prompt and (o>=0 if self.dynamic else o>0)):return 0
-        return m
+        if not new and not any(x is None or len(x)!=m for x in (ids,computed,produced)) and set(ids)==set(counts):
+            if all(allowed and prompt is not None and counts[rid]==1 and c>=prompt and (o>=0 if self.dynamic else o>0)
+                   for rid,c,o in zip(ids,computed,produced)
+                   for prompt,allowed in [self.requests.get(rid,(None,False))]):
+                return m
+        if not self.allow_mixed:return 0
+        # In a mixed step the request count and transformer token count are
+        # not the LM-head geometry. Defer shape selection until sample().
+        # Every scheduled request must have passed the original sampling
+        # policy, including prompt-logprob and logits-processor restrictions.
+        if ids is None or computed is None or produced is None or len(ids)!=len(computed) or len(ids)!=len(produced):return 0
+        scheduled=[r.req_id for r in new]+list(ids)
+        if len(scheduled)!=m or set(scheduled)!=set(counts):return 0
+        if any(not isinstance(count,int) or count<1 for count in counts.values()):return 0
+        if not all(prompt is not None and allowed for rid in scheduled
+                   for prompt,allowed in [self.requests.get(rid,(None,False))]):return 0
+        return MIXED_SCHEDULE
 
 def serving_rows(batch):
     # The runner gathers this many hidden states for the LM head. Scheduled

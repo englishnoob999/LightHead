@@ -116,7 +116,8 @@ class GraphProfile:
         values.update(used_capacity_count=int(path.used_capacity[0].item()),
                       packed_union_count=int(path.packed_count.item()))
         # Read existing GPU-computed counts only after synchronization. The
-        # per-row summaries exclude dummy rows; the packed union is physical Q.
+        # per-row summaries exclude dummy rows; active-row paths also exclude
+        # dummy candidates from the packed union.
         for name,key in (('initial','initial'),('terminal','terminal'),('retained','counts')):
             rows=path.state[key][:m].tolist()
             values['candidate_'+name+'_mean_count']=sum(rows)/m

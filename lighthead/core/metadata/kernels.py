@@ -51,73 +51,81 @@ def seed_interval(Y,Seed,HN,WN,SV,SL,SU,T,SM,Bad,N:tl.constexpr,S:tl.constexpr,C
         tl.store(T+t,float('inf'));tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
 
 @tr.jit
-def refine_three(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,P2,S2,R2,WN,ZL,ZH,L,U,T,NextIds,NextCount,MidL,MidU,MidIds,MidCount,MidL2,MidU2,MidIds2,MidCount2,Bad,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,CTA:tl.constexpr,SNAP:tl.constexpr,PLANES:tl.constexpr,ROW_BAD:tl.constexpr=False,COUNT_ONLY:tl.constexpr=False):
+def refine_three(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,P2,S2,R2,WN,ZL,ZH,L,U,T,NextIds,NextCount,MidL,MidU,MidIds,MidCount,MidL2,MidU2,MidIds2,MidCount2,Bad,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,CTA:tl.constexpr,SNAP:tl.constexpr,PLANES:tl.constexpr,ROW_BAD:tl.constexpr=False,COUNT_ONLY:tl.constexpr=False,ActualM=None):
     t=tl.program_id(1);p0=tl.program_id(0);j=tl.arange(0,B);g=tl.arange(0,G)
-    raw=tl.load(Count+t)
-    if (raw<0)|(raw>N):tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
-    count=tl.maximum(0,tl.minimum(raw,N))
-    h=tl.load(H+t*D+j,j<D,0).to(tl.float32)
-    a=tl.load(A+t*NG+g,g<NG,0);hn=tl.load(HN+t);threshold=tl.load(T+t)
-    # Profile-only counters, one atomic add per CTA and stage, no dense snapshots.
-    if COUNT_ONLY:
-        first=tl.full((),0,tl.int32);second=tl.full((),0,tl.int32)
-    # One bounded loop; second stage only for surviving row. No inter-CTA dependency.
-    for p in range(p0,count,CTA):
-        r=tl.load(Ids+t*N+p).to(tl.int64)
-        if (r>=0)&(r<N):
-            idx=t*N+r;stock=mu(mu(hn,tl.load(WN+r)),ACC)
-            zl=tl.load(ZL+idx);zh=tl.load(ZH+idx);l=tl.load(L+idx);u=tl.load(U+idx)
-            zl,zh,l,u,ok=residual_step(h,a,stock,j,g,r,P0,S0,R0,zl,zh,l,u,D,QG,NG,H.dtype.element_ty)
-            if ~ok:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
-            survive=(u>=threshold)|~ok
-            if COUNT_ONLY:first+=survive.to(tl.int32)
-            if SNAP:
-                tl.store(MidL+idx,l);tl.store(MidU+idx,u)
-                if PLANES==3:
-                    tl.store(MidL2+idx,l);tl.store(MidU2+idx,u)
-                if survive:
-                    dest=tl.atomic_add(MidCount+t,1,sem='relaxed')
-                    if (dest>=0)&(dest<N):tl.store(MidIds+t*N+dest,r.to(tl.int32))
-                    else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
-            if survive:
-                zl,zh,l,u,ok2=residual_step(h,a,stock,j,g,r,P1,S1,R1,zl,zh,l,u,D,QG,NG,H.dtype.element_ty)
-                ok=ok&ok2
+    row_active=True
+    if ActualM is not None:row_active=t<tl.load(ActualM)
+    if row_active:
+        raw=tl.load(Count+t)
+        if (raw<0)|(raw>N):tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
+        count=tl.maximum(0,tl.minimum(raw,N))
+        h=tl.load(H+t*D+j,j<D,0).to(tl.float32)
+        a=tl.load(A+t*NG+g,g<NG,0);hn=tl.load(HN+t);threshold=tl.load(T+t)
+        # Profile-only counters, one atomic add per CTA and stage, no dense snapshots.
+        if COUNT_ONLY:
+            first=tl.full((),0,tl.int32);second=tl.full((),0,tl.int32)
+        # One bounded loop; second stage only for surviving row. No inter-CTA dependency.
+        for p in range(p0,count,CTA):
+            r=tl.load(Ids+t*N+p).to(tl.int64)
+            if (r>=0)&(r<N):
+                idx=t*N+r;stock=mu(mu(hn,tl.load(WN+r)),ACC)
+                zl=tl.load(ZL+idx);zh=tl.load(ZH+idx);l=tl.load(L+idx);u=tl.load(U+idx)
+                zl,zh,l,u,ok=residual_step(h,a,stock,j,g,r,P0,S0,R0,zl,zh,l,u,D,QG,NG,H.dtype.element_ty)
                 if ~ok:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
-                survive2=(u>=threshold)|~ok
-                if COUNT_ONLY:second+=survive2.to(tl.int32)
-                if PLANES==3:
-                    if SNAP:
+                survive=(u>=threshold)|~ok
+                if COUNT_ONLY:first+=survive.to(tl.int32)
+                if SNAP:
+                    tl.store(MidL+idx,l);tl.store(MidU+idx,u)
+                    if PLANES==3:
                         tl.store(MidL2+idx,l);tl.store(MidU2+idx,u)
+                    if survive:
+                        dest=tl.atomic_add(MidCount+t,1,sem='relaxed')
+                        if (dest>=0)&(dest<N):tl.store(MidIds+t*N+dest,r.to(tl.int32))
+                        else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
+                if survive:
+                    zl,zh,l,u,ok2=residual_step(h,a,stock,j,g,r,P1,S1,R1,zl,zh,l,u,D,QG,NG,H.dtype.element_ty)
+                    ok=ok&ok2
+                    if ~ok:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
+                    survive2=(u>=threshold)|~ok
+                    if COUNT_ONLY:second+=survive2.to(tl.int32)
+                    if PLANES==3:
+                        if SNAP:
+                            tl.store(MidL2+idx,l);tl.store(MidU2+idx,u)
+                            if survive2:
+                                d2=tl.atomic_add(MidCount2+t,1,sem='relaxed')
+                                if (d2>=0)&(d2<N):tl.store(MidIds2+t*N+d2,r.to(tl.int32))
+                                else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
                         if survive2:
-                            d2=tl.atomic_add(MidCount2+t,1,sem='relaxed')
-                            if (d2>=0)&(d2<N):tl.store(MidIds2+t*N+d2,r.to(tl.int32))
-                            else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
-                    if survive2:
-                        zl,zh,l,u,ok3=residual_step(h,a,stock,j,g,r,P2,S2,R2,zl,zh,l,u,D,QG,NG,H.dtype.element_ty)
-                        ok=ok&ok3
-                        if ~ok:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
-                if (u>=threshold)|~ok:
-                    dest=tl.atomic_add(NextCount+t,1,sem='relaxed')
-                    if (dest>=0)&(dest<N):tl.store(NextIds+t*N+dest,r.to(tl.int32))
-                    else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
-            tl.store(ZL+idx,zl);tl.store(ZH+idx,zh);tl.store(L+idx,l);tl.store(U+idx,u)
-        else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
-    if COUNT_ONLY:
-        if first>0:tl.atomic_add(MidCount+t,first,sem='relaxed')
-        if second>0:tl.atomic_add(MidCount2+t,second,sem='relaxed')
-
+                            zl,zh,l,u,ok3=residual_step(h,a,stock,j,g,r,P2,S2,R2,zl,zh,l,u,D,QG,NG,H.dtype.element_ty)
+                            ok=ok&ok3
+                            if ~ok:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
+                    if (u>=threshold)|~ok:
+                        dest=tl.atomic_add(NextCount+t,1,sem='relaxed')
+                        if (dest>=0)&(dest<N):tl.store(NextIds+t*N+dest,r.to(tl.int32))
+                        else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
+                tl.store(ZL+idx,zl);tl.store(ZH+idx,zh);tl.store(L+idx,l);tl.store(U+idx,u)
+            else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
+        if COUNT_ONLY:
+            if first>0:tl.atomic_add(MidCount+t,first,sem='relaxed')
+            if second>0:tl.atomic_add(MidCount2+t,second,sem='relaxed')
 
 @tr.jit
-def pack_union(Ids,Count,V,Mask,Keys,Values,Bad,N:tl.constexpr,R:tl.constexpr,CAP:tl.constexpr,B:tl.constexpr):
+def pack_union(Ids,Count,V,Mask,Keys,Values,Bad,N:tl.constexpr,R:tl.constexpr,CAP:tl.constexpr,B:tl.constexpr,ActualM=None):
     t=tl.program_id(1);j=tl.program_id(0)*B+tl.arange(0,B);count=tl.load(Count)
-    active=(j<R)&(j<count)&(count>=0)&(count<=R)
-    r=tl.load(Ids+j,active,0).to(tl.int64);valid=active&(r>=0)&(r<N)
-    keep=valid&tl.load(Mask+t*N+r,valid,0).to(tl.int1)
-    v=tl.load(V+t*R+j,keep,0).to(tl.float32)
-    fail=(active&~valid)|(keep&~finite(v))
-    if tl.sum(fail.to(tl.int32),0)>0:tl.atomic_or(Bad,1,sem='relaxed')
-    tl.store(Keys+t*CAP+j,tl.where(keep&~fail,r,N),j<CAP)
-    tl.store(Values+t*CAP+j,tl.where(keep&~fail,v,-float('inf')),j<CAP)
+    row_active=True
+    if ActualM is not None:row_active=t<tl.load(ActualM)
+    if row_active:
+        active=(j<R)&(j<count)&(count>=0)&(count<=R)
+        r=tl.load(Ids+j,active,0).to(tl.int64);valid=active&(r>=0)&(r<N)
+        keep=valid&tl.load(Mask+t*N+r,valid,0).to(tl.int1)
+        v=tl.load(V+t*R+j,keep,0).to(tl.float32)
+        fail=(active&~valid)|(keep&~finite(v))
+        if tl.sum(fail.to(tl.int32),0)>0:tl.atomic_or(Bad,1,sem='relaxed')
+        tl.store(Keys+t*CAP+j,tl.where(keep&~fail,r,N),j<CAP)
+        tl.store(Values+t*CAP+j,tl.where(keep&~fail,v,-float('inf')),j<CAP)
+    else:
+        tl.store(Keys+t*CAP+j,N,j<CAP)
+        tl.store(Values+t*CAP+j,-float('inf'),j<CAP)
 
 @tr.jit
 def pack_m1(Seed,SV,Ids,Count,V,Keys,Values,Bad,N:tl.constexpr,S:tl.constexpr,R:tl.constexpr,CAP:tl.constexpr,B:tl.constexpr):

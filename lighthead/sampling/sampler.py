@@ -20,6 +20,7 @@ class BatchSampler:
     def __init__(self,m,n,cap,device,topk,p,temp,fp64=False,dynamic=False,dtype=None,filtered_buffer=None):
         check_native()
         if not (1<=topk<=cap<=4096 and 0<p<=1 and temp>0):raise ValueError('unsupported sampling parameters')
+        self.actual_m=None
         self.m=m;self.n=n;self.cap=cap;self.p=fp32(p);self.temp=fp32(temp);self.k=topk;self.fp64=fp64;self.dynamic=dynamic
         qualify_temperature(self.temp,cap,device,dtype)
         self.mapping=torch.arange(m,device=device,dtype=torch.int32)
@@ -45,11 +46,11 @@ class BatchSampler:
         if self.dynamic or self.temp!=1.:apply_temperature(self.scaled,self.mapping,self.temperature)
         b=tr.next_power_of_2(self.cap)
         if self.dynamic:
-            certify_rows[(self.m,)](self.scaled,keys,head_good,self.force,self.threshold,self.good,self.reason,self.cap,self.n,self.k,self.p,fp32(1.-self.p),b,self.K,self.P,True,num_warps=4,enable_fp_fusion=False)
-            sample_rows[(self.m,)](self.scaled,keys,self.threshold,self.good,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,self.temperature,True,num_warps=4)
+            certify_rows[(self.m,)](self.scaled,keys,head_good,self.force,self.threshold,self.good,self.reason,self.cap,self.n,self.k,self.p,fp32(1.-self.p),b,self.K,self.P,True,ActualM=self.actual_m,num_warps=4,enable_fp_fusion=False)
+            sample_rows[(self.m,)](self.scaled,keys,self.threshold,self.good,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,self.temperature,True,ActualM=self.actual_m,num_warps=4)
         else:
-            certify_rows[(self.m,)](self.scaled,keys,head_good,self.force,self.threshold,self.good,self.reason,self.cap,self.n,self.k,self.p,fp32(1.-self.p),b,num_warps=4,enable_fp_fusion=False)
-            sample_rows[(self.m,)](self.scaled,keys,self.threshold,self.good,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,num_warps=4)
+            certify_rows[(self.m,)](self.scaled,keys,head_good,self.force,self.threshold,self.good,self.reason,self.cap,self.n,self.k,self.p,fp32(1.-self.p),b,ActualM=self.actual_m,num_warps=4,enable_fp_fusion=False)
+            sample_rows[(self.m,)](self.scaled,keys,self.threshold,self.good,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,ActualM=self.actual_m,num_warps=4)
     def finish_dynamic(self,head_good,stock,if_body,*,keys=None):
         """Finish a local serving draw without a host route decision.
 
@@ -99,6 +100,10 @@ class BatchSampler:
     def candidate_native(self, keys):
         self.filtered.fill_(-torch.inf)
         k.scatter[(tr.cdiv(self.cap,128),self.m)](keys,self.scaled,self.filtered,self.n,self.cap,128,num_warps=4)
+        if self.actual_m is not None:
+            # Native filtering must see a finite logit even on ignored rows.
+            # The compact keys remain invalid so split-tie accounting stays neutral.
+            k.dummy_finite[(self.m,)](self.filtered,self.actual_m,self.n,num_warps=1)
         self.native(self.filtered,already_scaled=True)
         vs,perm=self.scaled.sort(dim=1);ids=keys.gather(1,perm).long();valid=(ids>=0)&(ids<self.n)
         kept=torch.isfinite(self.filtered.gather(1,ids.clamp(0,self.n-1)))&valid

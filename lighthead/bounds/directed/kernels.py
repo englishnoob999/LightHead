@@ -56,7 +56,7 @@ def initial(C,QN,WN,R,A,HN,ZL,ZH,L,U,Bad,N:tl.constexpr,NG:tl.constexpr,G:tl.con
     tl.store(ZL+p,zl,i<N);tl.store(ZH+p,zh,i<N);tl.store(L+p,lo,i<N);tl.store(U+p,hi,i<N)
 
 @tr.jit
-def native_rows(H,W,WN,HN,Ids,Count,Mask,Values,Lower,Upper,Bad,N:tl.constexpr,D:tl.constexpr,R:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,SEED:tl.constexpr,CHECK:tl.constexpr,ROW_BAD:tl.constexpr=False,Rows=None,GROUP:tl.constexpr=-1):
+def native_rows(H,W,WN,HN,Ids,Count,Mask,Values,Lower,Upper,Bad,N:tl.constexpr,D:tl.constexpr,R:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,SEED:tl.constexpr,CHECK:tl.constexpr,ROW_BAD:tl.constexpr=False,Rows=None,GROUP:tl.constexpr=-1,ActualM=None):
     # Seed: per-token IDs, no partial GEMM assumptions. Final: union IDs;
     # verify only retained logits, not padded or another token's candidates.
     i=tl.program_id(0);t=tl.program_id(1);j=tl.arange(0,B)
@@ -64,6 +64,7 @@ def native_rows(H,W,WN,HN,Ids,Count,Mask,Values,Lower,Upper,Bad,N:tl.constexpr,D
         active=True;r=tl.load(Ids+t*R+i).to(tl.int64)
     else:
         c=tl.load(Count);active=(i<c)&(c>=0)&(c<=R);r=tl.load(Ids+i,active,0).to(tl.int64)
+    if ActualM is not None:active=active&(t<tl.load(ActualM))
     if GROUP>=0:
         active=active&(tl.load(Rows+t)==GROUP)
     good=(r>=0)&(r<N)

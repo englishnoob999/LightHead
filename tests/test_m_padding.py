@@ -35,13 +35,20 @@ class PaddingPolicy(unittest.TestCase):
             cfg=options(1,64)
             self.assertEqual(cfg['execution_mode'],'performance')
             self.assertTrue(cfg['pad_m'])
+            self.assertTrue(cfg['mixed_prefill'])
+            self.assertTrue(cfg['skip_padding_rows'])
             self.assertEqual(cfg['batch_sizes'],shapes(64))
             self.assertEqual(dispatch_shapes(cfg['batch_sizes'],padding=True)[17],32)
             self.assertEqual(dispatch_shapes(cfg['batch_sizes'],padding=True)[33],64)
             self.assertFalse(options(2,64)['pad_m'])
+            self.assertFalse(options(2,64)['mixed_prefill'])
+            os.environ.update(LIGHTHEAD_MIXED_PREFILL='0',LIGHTHEAD_SKIP_PADDING_ROWS='0')
+            self.assertFalse(options(1,64)['mixed_prefill']);self.assertFalse(options(1,64)['skip_padding_rows'])
+            os.environ.update(LIGHTHEAD_MIXED_PREFILL='1',LIGHTHEAD_SKIP_PADDING_ROWS='1')
             os.environ['LIGHTHEAD_MODE']='strict'
             cfg=options(1,64)
             self.assertFalse(cfg['pad_m'])
+            self.assertFalse(cfg['mixed_prefill']);self.assertFalse(cfg['skip_padding_rows'])
             self.assertEqual(cfg['batch_sizes'],shapes(64))
             with self.assertRaisesRegex(ValueError,'requires TP=1'):
                 options(2,64)
@@ -68,6 +75,8 @@ class PaddingPolicy(unittest.TestCase):
             'lighthead_runtime_m20_route2':1,
             'lighthead_runtime_m20_padded_steps':2,
             'lighthead_runtime_m20_padding_rows':8,
+            'lighthead_runtime_m20_skipped_padding_rows':8,
+            'lighthead_runtime_m20_mixed_prefill_attempted':1,
             'lighthead_runtime_m20_candidate_sum':80,
             'lighthead_runtime_m20_candidate_max':50,
             'lighthead_runtime_m24_attempted':1,
@@ -81,6 +90,8 @@ class PaddingPolicy(unittest.TestCase):
         self.assertEqual(summary['unattempted_tokens'],6)
         self.assertEqual(summary['full_stock_rows'],20)
         self.assertEqual(summary['padding_rows'],8)
+        self.assertEqual(summary['skipped_padding_rows'],8)
+        self.assertEqual(summary['mixed_prefill_attempted_rows'],20)
         self.assertEqual(summary['padded_actual_tokens'],40)
         self.assertEqual(summary['padded_pct_of_attempted'],62.5)
         padded=next(r for r in rows if r['m']==20)

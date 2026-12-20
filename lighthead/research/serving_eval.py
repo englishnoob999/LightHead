@@ -65,6 +65,8 @@ def worker(config):
     from lighthead.native.lt_backend.workspace import resolve_graph_memory
     graph_memory=resolve_graph_memory(a.get('graph_memory'),tp,head_mode)
     os.environ['LIGHTHEAD_GRAPH_MEMORY']=graph_memory
+    os.environ['LIGHTHEAD_MIXED_PREFILL']='1' if a.get('mixed_prefill',True) else '0'
+    os.environ['LIGHTHEAD_SKIP_PADDING_ROWS']='1' if a.get('skip_padding_rows',True) else '0'
     backend='lt'
     if a.get('dtype','half')=='bfloat16':
         if a['tp']!=1 or not 2.**-20<=a['temperature']<=2.**20:raise ValueError('experimental BF16 requires TP1, Lt, bounded temperature and no batch invariance')
@@ -155,7 +157,7 @@ def worker(config):
             if (case['mode']!=mode or case.get('batch_invariant') or case.get('trace')
                     or bool(case.get('verification'))!=bool(cfg.get('verification'))
                     or bool(case.get('timed_benchmark'))!=bool(cfg.get('timed_benchmark'))
-                    or ca.get('rescore_backend','lt')!=backend or ca.get('workspace','private')!=workspace or resolve_graph_memory(ca.get('graph_memory'),tp,head_mode)!=graph_memory or ca.get('split_int8_high_bits')!=split_bits or ca.get('split_int8_mode','split')!=split_mode or ca.get('split_int8_tile',32)!=split_tile or bool(ca.get('tp2_query_fallback'))!=bool(a.get('tp2_query_fallback')) or ca.get('tp2_query_mode','legacy')!=a.get('tp2_query_mode','legacy') or ca.get('tp2_seed_mode','native')!=a.get('tp2_seed_mode','native') or bool(ca.get('tp2_query_shadow'))!=bool(a.get('tp2_query_shadow')) or bool(ca.get('tp_profile'))!=bool(a.get('tp_profile')) or ca['tp']!=tp or ca['concurrency']>a['concurrency']):
+                    or ca.get('rescore_backend','lt')!=backend or ca.get('workspace','private')!=workspace or resolve_graph_memory(ca.get('graph_memory'),tp,head_mode)!=graph_memory or bool(ca.get('mixed_prefill',True))!=bool(a.get('mixed_prefill',True)) or bool(ca.get('skip_padding_rows',True))!=bool(a.get('skip_padding_rows',True)) or ca.get('split_int8_high_bits')!=split_bits or ca.get('split_int8_mode','split')!=split_mode or ca.get('split_int8_tile',32)!=split_tile or bool(ca.get('tp2_query_fallback'))!=bool(a.get('tp2_query_fallback')) or ca.get('tp2_query_mode','legacy')!=a.get('tp2_query_mode','legacy') or ca.get('tp2_seed_mode','native')!=a.get('tp2_seed_mode','native') or bool(ca.get('tp2_query_shadow'))!=bool(a.get('tp2_query_shadow')) or bool(ca.get('tp_profile'))!=bool(a.get('tp_profile')) or ca['tp']!=tp or ca['concurrency']>a['concurrency']):
                 raise ValueError('incompatible reusable case')
             progress(f"Reusing engine for C={ca['concurrency']}")
             write(cr/'engine_args.json',kw);write(cr/'startup.json',d)
@@ -234,6 +236,8 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
         csvwrite(root/'fallback_by_shape.csv',by_shape)
     result['workspace']=a.get('workspace','private')
     result['graph_memory']=metas[0].get('graph_memory','legacy')
+    result['mixed_prefill_enabled']=metas[0].get('mixed_prefill_enabled',False)
+    result['skip_padding_rows_enabled']=metas[0].get('skip_padding_rows_enabled',False)
     result['workspace_shared_active']=all(bool(z.get('shared_workspace')) for z in metas)
     for key in ('additional_bytes','additional_allocated_bytes','additional_reserved_bytes','shared_workspace_bytes'):
         result[key+'_per_rank']=[z.get(key,0) for z in metas]
@@ -270,6 +274,8 @@ def parser(verify, same_state=False):
     if verify:p.add_argument('--from-run',type=Path,help='Compare existing complete benchmark run without GPUs')
     p.add_argument('--model',help='Hugging Face model ID or local checkpoint directory');p.add_argument('--out',type=Path);p.add_argument('--tp',type=int,choices=[1,2],default=1);p.add_argument('--batch-sizes',type=int,nargs='+',default=[1,2,4,8,16]);p.add_argument('--max-m',type=int,choices=range(1,65),default=16);p.add_argument('--head-shapes',type=int,nargs='+',help='exact M shapes to qualify/capture; TP1 performance can pad intermediate M');p.add_argument('--dtype',choices=['half','bfloat16'],default='half');p.add_argument('--waves',type=int,default=4);p.add_argument('--input-len',type=int,default=128);p.add_argument('--output-len',type=int,default=512);p.add_argument('--warmup-output-len',type=int,default=64);p.add_argument('--max-model-len',type=int,default=None,help='default: TP1 8192; TP2 smallest legacy-comparable limit >=1024');p.add_argument('--seed',type=int,default=1270000);p.add_argument('--sample-k',type=int,default=20);p.add_argument('--seed-count',type=int,default=32);p.add_argument('--top-p',type=float,default=.95);p.add_argument('--temperature',type=float,default=.6);p.add_argument('--gpu-memory-utilization',type=float,default=.6);p.add_argument('--kv-cache-memory-bytes',type=int,default=4294967296);p.add_argument('--linear-backend',choices=['marlin','humming'],default='marlin');p.add_argument('--stock-repeats','--vanilla-repeats',dest='stock_repeats',type=int,default=2 if verify else 1) if not same_state else p.set_defaults(stock_repeats=1);p.add_argument('--speed-repeats',type=int,default=1);p.add_argument('--prompts',type=Path);p.add_argument('--random-input',action='store_true');p.add_argument('--fixed-m',action='store_true');p.add_argument('--assume-rn',action='store_true')
     p.add_argument('--lighthead-mode',choices=['performance','strict'],default=os.getenv('LIGHTHEAD_MODE','performance'),help='TP1 performance pads missing M; strict uses qualified exact M only')
+    p.add_argument('--no-mixed-prefill',dest='mixed_prefill',action='store_false',help='TP1 fixed-request performance ablation: bypass non-decode schedules')
+    p.add_argument('--no-skip-padding-rows',dest='skip_padding_rows',action='store_false',help='TP1 performance ablation: evaluate every padded Graph row')
     p.add_argument('--tp2-capacity-policy',choices=['reference','adaptive'],default='reference');p.add_argument('--tp2-capacity',type=int,choices=[0,64,96,128,192,256,384,512,768,1024,1536,2048],default=0);p.add_argument('--tp2-assets',type=Path,help='developer-only: reuse exact prior rank assets');p.add_argument('--tp-profile',action='store_true',help='TP1/TP2 diagnostic CUDA event timing; not a normal throughput benchmark') if not same_state else p.set_defaults(tp_profile=False)
     p.add_argument('--tp2-seed-mode',choices=['native','rowwise','rowwise_splitk'],default='native',help='Experimental per-query seed projection (requires optimized TP2 query mode)')
     p.add_argument('--tp2-query-mode',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global'],default='legacy',help='Query rescore experiment (with --tp2-query-fallback)')
@@ -335,7 +341,7 @@ def run(a):
     reuse=not (getattr(a,'per_c_engine',False) or (a.tp_profile and a.tp==2))
     jobs=[];rows=[];prepared=[]
     def save(complete=False):
-        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),graph_memory=a.graph_memory,split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode','legacy'),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
+        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),graph_memory=a.graph_memory,mixed_prefill=getattr(a,'mixed_prefill',True),skip_padding_rows=getattr(a,'skip_padding_rows',True),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode','legacy'),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
         fields=list(dict.fromkeys(k for r in rows for k in r))
         csvwrite(out/'speed.csv',[{k:r.get(k) for k in fields} for r in sorted(rows,key=lambda r:(r['c'],r['mode']!='stock',r['repeat']))])
         reports=[r for r in rows if r['mode']=='speed']

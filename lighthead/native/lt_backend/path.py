@@ -46,7 +46,7 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
 
 
 class DynamicCapacityPath(ProgressiveSamplingPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False):
         self.policy=policy;self.layout=layout
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
@@ -76,6 +76,8 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         self.sampler.materialize=lambda keys:self._materializers[self.audit_capacity()](keys)
         self.enabled=torch.ones(len(self.active_caps),device=dev,dtype=torch.bool)
         self.init_stats(x,caps,padding)
+        self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 else None
+        self.sampler.actual_m=self.active_m
         BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph,logits_buffer=logits,release_warm=self.compact_memory)
         self.reset_stats()
 
@@ -134,12 +136,15 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
             return softcap.transform(logits) if softcap is not None else logits
         # The original seed GEMM has its own independently qualified shape.
         # Final capacity may be smaller than M*seed_count when rows overlap.
-        s=h.candidates(x,self.seed_cap,self.seed_count,profile=profile) if profile else h.candidates(x,self.seed_cap,self.seed_count)
+        candidate_options={}
+        if profile:candidate_options['profile']=profile
+        if self.active_m is not None:candidate_options['actual_m']=self.active_m
+        s=h.candidates(x,self.seed_cap,self.seed_count,**candidate_options)
         self.state=s;bad=s['bad'].clone();self.bad=bad
         self.route.zero_();self.used_capacity.zero_();samp.route.zero_();samp.reason.fill_(3)
         ui=torch.empty(capmax,device=dev,dtype=torch.int32);uc=torch.zeros(1,device=dev,dtype=torch.int32)
         if m==1:pack_final[(tr.cdiv(capmax,128),)](s['seed'],s['terminal_lists'][0],s['terminal'],s['mask'],ui,uc,bad,n,self.seed_count,capmax,128,num_warps=4)
-        else:union_compact[(tr.cdiv(n,256 if m<=16 else 64),)](s['mask'],ui,uc,bad,n,m,tr.next_power_of_2(m),capmax,256 if m<=16 else 64,num_warps=4)
+        else:union_compact[(tr.cdiv(n,256 if m<=16 else 64),)](s['mask'],ui,uc,bad,n,m,tr.next_power_of_2(m),capmax,256 if m<=16 else 64,ActualM=self.active_m,num_warps=4)
         self.packed_ids=ui;self.packed_count=uc
         flags=torch.empty(len(self.active_caps),device=dev,dtype=torch.bool)
         plan[(1,)](uc,s['ok'],self.force,bad,self.enabled,flags,n,tuple(self.active_caps),num_warps=1)
@@ -153,8 +158,8 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
                     pack_m1[(tr.cdiv(c,128),)](s['seed'],s['seed_values'],s['terminal_lists'][0],s['terminal'],vals,keys,valsout,bad,n,self.seed_count,c,c,128,num_warps=4)
                 else:
                     vals=h.native_linear(x,self.gather(ui,uc,c,bad))
-                    if self.policy=='interval':native_rows[(c,m)](x,h.w,h.wn,s['hn'],ui,uc,s['mask'],vals,bad,bad,bad,n,self.d,c,h.acc,tr.next_power_of_2(self.d),False,True,num_warps=4,enable_fp_fusion=False)
-                    pack_union[(tr.cdiv(c,128),m)](ui,uc,vals,s['mask'],keys,valsout,bad,n,c,c,128,num_warps=4)
+                    if self.policy=='interval':native_rows[(c,m)](x,h.w,h.wn,s['hn'],ui,uc,s['mask'],vals,bad,bad,bad,n,self.d,c,h.acc,tr.next_power_of_2(self.d),False,True,ActualM=self.active_m,num_warps=4,enable_fp_fusion=False)
+                    pack_union[(tr.cdiv(c,128),m)](ui,uc,vals,s['mask'],keys,valsout,bad,n,c,c,128,ActualM=self.active_m,num_warps=4)
                 self.route.fill_(1);self.used_capacity[0].fill_(c)
                 if len(self.active_caps)==1:return # use original one-cap sampler below
                 q=self.samplers[c];q.scaled.copy_(softcap.compact(valsout,keys,n) if softcap is not None else valsout)

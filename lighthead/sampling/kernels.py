@@ -170,3 +170,9 @@ def stage_request(hidden,indices,seeds,mapping,positions,x,out_seeds,out_pos,sam
     """No host-device copies or graph recapture for changes in sampling parameters."""
     m,d=x.shape
     stage_inputs_dynamic[(m,)](hidden,indices,seeds,mapping,positions,states.top_k.gpu,states.top_p.gpu,states.temperature.gpu,x,out_seeds,out_pos,sampler.K,sampler.P,sampler.temperature,d,tr.next_power_of_2(d),indices.numel(),actual_m,num_warps=4)
+
+
+@tr.jit
+def dummy_finite(Logits,ActualM,N:tl.constexpr):
+    row=tl.program_id(0)
+    if row>=tl.load(ActualM):tl.store(Logits+row*N,0.)

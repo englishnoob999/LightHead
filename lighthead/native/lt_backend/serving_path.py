@@ -33,7 +33,7 @@ def candidate_argmax(Keys, Values, Targets, Tokens, Bad, N:tl.constexpr,
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False):
         if not dynamic:raise ValueError("dynamic serving only")
         self.policy=policy;self.layout=layout;self.dynamic=True
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
@@ -71,6 +71,8 @@ class DynamicServingPath(DynamicCapacityPath):
             self.sampler.materialize=lambda keys:self._materializers[self.audit_capacity()](keys)
         self.enabled=torch.ones(len(self.active_caps),device=dev,dtype=torch.bool)
         self.init_stats(x,caps,padding)
+        self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 and not greedy_logits else None
+        if not greedy_logits:self.sampler.actual_m=self.active_m
         BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph,keep_logits=not greedy_target,logits_buffer=logits,release_warm=self.compact_memory)
         self.reset_stats()
 
@@ -85,7 +87,7 @@ class DynamicServingPath(DynamicCapacityPath):
         full_linear=F.linear
         # The original seed GEMM has its own independently qualified shape.
         # Final capacity may be smaller than M*seed_count when rows overlap.
-        s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,runtime_k=runtime_k,max_k=capmax,if_body=if_body);self.state=s;bad=s['bad'].clone();self.bad=bad
+        s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,runtime_k=runtime_k,max_k=capmax,if_body=if_body,actual_m=self.active_m);self.state=s;bad=s['bad'].clone();self.bad=bad
         self.route.zero_();self.used_capacity.zero_()
         if samp is not None:
             samp.route.zero_();samp.reason.fill_(3)
@@ -93,7 +95,7 @@ class DynamicServingPath(DynamicCapacityPath):
         if m==1:pack_final[(tr.cdiv(capmax,128),)](s['seed'],s['terminal_lists'][0],s['terminal'],s['mask'],ui,uc,bad,n,self.seed_count,capmax,128,num_warps=4)
         else:
             row_tile=tr.next_power_of_2(m);vocab_tile=min(64,4096//row_tile) if m>16 else 256
-            union_compact[(tr.cdiv(n,vocab_tile),)](s['mask'],ui,uc,bad,n,m,row_tile,capmax,vocab_tile,num_warps=4)
+            union_compact[(tr.cdiv(n,vocab_tile),)](s['mask'],ui,uc,bad,n,m,row_tile,capmax,vocab_tile,ActualM=self.active_m,num_warps=4)
         self.packed_ids=ui;self.packed_count=uc
         flags=torch.empty(len(self.active_caps),device=dev,dtype=torch.bool)
         plan[(1,)](uc,s['ok'],self.force,bad,self.enabled,flags,n,tuple(self.active_caps),num_warps=1)
@@ -106,8 +108,8 @@ class DynamicServingPath(DynamicCapacityPath):
                     pack_m1[(tr.cdiv(c,128),)](s['seed'],s['seed_values'],s['terminal_lists'][0],s['terminal'],vals,keys,valsout,bad,n,self.seed_count,c,c,128,num_warps=4)
                 else:
                     vals=h.native_linear(x,self.gather(ui,uc,c,bad))
-                    if self.policy=='interval':native_rows[(c,m)](x,h.w,h.wn,s['hn'],ui,uc,s['mask'],vals,bad,bad,bad,n,self.d,c,h.acc,tr.next_power_of_2(self.d),False,True,num_warps=4,enable_fp_fusion=False)
-                    pack_union[(tr.cdiv(c,128),m)](ui,uc,vals,s['mask'],keys,valsout,bad,n,c,c,128,num_warps=4)
+                    if self.policy=='interval':native_rows[(c,m)](x,h.w,h.wn,s['hn'],ui,uc,s['mask'],vals,bad,bad,bad,n,self.d,c,h.acc,tr.next_power_of_2(self.d),False,True,ActualM=self.active_m,num_warps=4,enable_fp_fusion=False)
+                    pack_union[(tr.cdiv(c,128),m)](ui,uc,vals,s['mask'],keys,valsout,bad,n,c,c,128,ActualM=self.active_m,num_warps=4)
                 self.route.fill_(1);self.used_capacity[0].fill_(c)
                 if self.draft_targets is not None:
                     candidate_argmax[(m,)](

@@ -26,6 +26,9 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
             row=dict(m=m,capture_m=dispatch.get(str(m),m if m in qualified else None),
                      padded_steps=padded_steps,padded_actual_tokens=m*padded_steps,
                      padding_rows=int(counts.get(prefix+'padding_rows',0)),
+                     skipped_padding_rows=int(counts.get(prefix+'skipped_padding_rows',0)),
+                     mixed_prefill_attempted_steps=int(counts.get(prefix+'mixed_prefill_attempted',0)),
+                     mixed_prefill_attempted_rows=m*int(counts.get(prefix+'mixed_prefill_attempted',0)),
                      attempted_tokens=a,compact_fast_tokens=routes[0],
                      compact_sampler_rescue_rows=routes[1],full_stock_rows=sum(routes[2:]),
                      dense_fallback_rows=0,stock_split_tie_rows=routes[2],
@@ -91,6 +94,9 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
     if tp==1:
         summary.update(padded_steps=sum(r['padded_steps'] for r in shapes),
                        padded_actual_tokens=sum(r['padded_actual_tokens'] for r in shapes),
-                       padding_rows=sum(r['padding_rows'] for r in shapes))
+                       padding_rows=sum(r['padding_rows'] for r in shapes),
+                       skipped_padding_rows=sum(r['skipped_padding_rows'] for r in shapes),
+                       mixed_prefill_attempted_steps=sum(r['mixed_prefill_attempted_steps'] for r in shapes),
+                       mixed_prefill_attempted_rows=sum(r['mixed_prefill_attempted_rows'] for r in shapes))
         summary['padded_pct_of_attempted']=pct(summary['padded_actual_tokens'],attempted)
     return summary,shapes

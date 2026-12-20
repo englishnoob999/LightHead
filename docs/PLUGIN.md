@@ -509,3 +509,36 @@ are sampled values, not a CUDA allocator global high-water mark. This
 change is independent of `--graph-memory compact/legacy` and does not
 introduce any decode-time synchronization. Other research constructors and
 TP2 retain their existing startup behavior.
+
+
+### TP1 performance: mixed prefill and active-row graphs
+
+Ordinary fixed-request TP1 performance mode can now use LightHead on mixed
+prefill/decode steps, including the first output token, when all scheduled
+requests satisfy the existing fixed sampling policy. Capture dispatch uses
+`input_batch.logits_indices.numel()`, never the number of scheduled transformer
+tokens. Existing actual sampler, tensor, request, speculative, and workspace
+guards still apply. Unsupported or unqualified steps use Stock. Dynamic
+serving already selects its shape from the actual logits rows; its existing
+eligibility rules are unchanged. Strict and TP2 paths are unchanged.
+
+For padded captures, the staged GPU actual-M scalar gates screening,
+refinement, validation, candidate union, rescore packing and compact sampling.
+Inactive rows do not contribute candidates, errors or sampler fallback
+decisions, even when reusing shared scratch from a larger replay. The coarse
+Humming and qualified seed/final GEMMs still use their original fixed capture
+shape, as do rare dense fallback operations. Only captures that may actually receive smaller qualified requests use the
+active-row variant. Startup probes shrink and grow the actual M on these
+existing graphs and compare real-row tokens and dummy candidate counts.
+No additional graph captures, decode-time GPU synchronization, or changes to real-row bound arithmetic are introduced.
+Performance mode still does not promise bitwise equality to a different
+stock GEMM shape. GPU regression tests require CUDA and vLLM.
+
+Both optimizations are enabled by default in ordinary TP1 performance mode.
+For standalone serving ablations set `LIGHTHEAD_MIXED_PREFILL=0` (fixed
+request policy only) or `LIGHTHEAD_SKIP_PADDING_ROWS=0`. The offline benchmark
+instead takes `--no-mixed-prefill` and `--no-skip-padding-rows` because it
+sanitizes environment variables. Its fallback summary reports
+`mixed_prefill_attempted_steps`, `mixed_prefill_attempted_rows` and
+`skipped_padding_rows` (row slots skipped by row-local kernels, not GEMM
+rows eliminated). These are LM-head rows, not transformer prefill tokens.

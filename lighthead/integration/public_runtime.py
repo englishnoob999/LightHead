@@ -65,6 +65,11 @@ def options(tp, max_m=None, *, decode_widths=None):
     if cfg['profile'] and (speculative or audit):raise ValueError('timed profiling requires ordinary non-audit diagnostic sampling')
     cfg['execution_mode']=policy
     cfg['pad_m']=padding
+    for env,key in (('LIGHTHEAD_MIXED_PREFILL','mixed_prefill'),('LIGHTHEAD_SKIP_PADDING_ROWS','skip_padding_rows')):
+        flag=os.getenv(env,'1')
+        if flag not in ('0','1'):raise ValueError(env+' must be 0 or 1')
+        cfg[key]=bool(flag=='1' and tp==1 and policy=='performance' and not speculative and not audit)
+    cfg['skip_padding_rows'] &= padding
     if policy=='strict' and tp>1 and mode!='stock':
         raise ValueError('strict LightHead acceleration currently requires TP=1; use stock vLLM for strict TP>=2')
     if split_seeds:cfg['split_speculative_seeds']=True

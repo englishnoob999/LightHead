@@ -3,7 +3,7 @@ Experimental neutral FP16 TP1 model-family extension; all original live guards r
 """
 import functools,inspect,json,os
 from pathlib import Path
-from lighthead.sampling.policy import Policy,allowed,f32,serving_rows
+from lighthead.sampling.policy import Policy,allowed,f32,serving_rows,MIXED_SCHEDULE
 from lighthead.integration.shape_policy import dispatch_shapes
 from lighthead.native.lt_backend.gate import validated_caps
 from lighthead.native.lt_backend.cache import identity_config,read_entry,revoke
@@ -90,6 +90,8 @@ def install(runtime_config=None):
     graph_memory=cfg.get('graph_memory','legacy')
     compact_memory=bool(public and mode=='speed' and graph_memory=='compact')
     pad_m=bool(public and mode=='speed' and cfg.get('pad_m') and execution_mode=='performance' and not full_audit)
+    mixed_prefill=bool(public and mode=='speed' and execution_mode=='performance' and cfg.get('mixed_prefill',True) and not full_audit and not dynamic)
+    skip_padding_rows=bool(pad_m and cfg.get('skip_padding_rows',True))
     if full_audit and (not public or dynamic or mode!='speed'):
         raise RuntimeError('full head audit is TP1 diagnostic speed path only')
     if not str(vllm.__version__).startswith('0.34.0') or os.getenv('LIGHTHEAD_BASE_MODE')!='stock' or mode not in ('stock','audit','speed'):raise RuntimeError('LightHead runtime requires vLLM 0.34.0 V2 stock base')
@@ -108,7 +110,7 @@ def install(runtime_config=None):
         torch.backends.cuda.matmul.allow_tf32=False;torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction=False
         if hasattr(torch.backends.cuda.matmul,'allow_fp16_accumulation'):torch.backends.cuda.matmul.allow_fp16_accumulation=False
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False
-    state=dict(runner=None,paths={},dispatch={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic),snapshots=None)
+    state=dict(runner=None,paths={},dispatch={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic,allow_mixed=mixed_prefill),snapshots=None)
     explicit=os.getenv("LIGHTHEAD_EXPLICIT_DIAGNOSTICS")=="1"
     if profile:
         from .profiling import ProfileSamples,install_stock_hooks,profile_stock
@@ -407,7 +409,7 @@ def install(runtime_config=None):
             from lighthead.native.lt_backend.workspace import SharedWorkspace
             scratch=SharedWorkspace(w,max(cfg['batch_sizes']),max(c for cs,_ in startup_shapes.values() for c in cs),budget,dense_scratch=compact)
             h.shared_workspace=scratch
-        paths={};qualification={};hits=[];profiled=[];missing=[];checks={};enabled_by_m={};dispatch_by_m={};shape_memory={};replay_probes={}
+        paths={};qualification={};hits=[];profiled=[];missing=[];checks={};enabled_by_m={};dispatch_by_m={};shape_memory={};replay_probes={};active_rows_checked=[]
         for m in cfg['batch_sizes']:
             if public:
                 memory_start=report_memory(f'M={m} Native restore start')
@@ -466,7 +468,9 @@ def install(runtime_config=None):
                 stock_draft_tokens=stock_draft_tokens, greedy_target=role == 'target',
                 row_fallback=row_fallback,
             ) if dynamic else {}
-            if pad_m and not greedy_logits:path_options['padding']=True
+            if pad_m and not greedy_logits:
+                path_options['padding']=True
+                if skip_padding_rows and m>1 and m-1 not in paths:path_options['skip_padding_rows']=True
             if profile:path_options['profile']=True
             if compact:path_options['compact_memory']=True
             if compact:
@@ -519,6 +523,23 @@ def install(runtime_config=None):
                         if not torch.equal(token,p.sampler.token):raise RuntimeError(f'LightHead dynamic sampler forced fallback token mismatch M={m}')
                 finally:p.force.zero_()
                 if compact:replay_probes[m]=(z.clone(),p.sampler.token.clone())
+                if getattr(p,'active_m',None) is not None:
+                    # Reuse the same qualified Q and RNG inputs on both sides.
+                    # Probe shrink -> grow across normal (and possible rescue)
+                    # routes; no additional graph or full-logit buffer.
+                    real=max(1,m//2);probe=z.clone();probe[real:]=probe[0]
+                    rng=inds.clone();rng[real:]=rng[0]
+                    reference=p.run(probe,rng,rng)[:real].clone()
+                    p.stats_m.fill_(real)
+                    try:
+                        actual=p.run(probe,rng,rng)[:real]
+                        if not torch.equal(actual,reference) or bool(p.state['initial'][real:].any()) or bool(p.state['terminal'][real:].any()):
+                            raise RuntimeError(f'LightHead active-row replay check failed M={real}, Q={m}')
+                    finally:p.stats_m.fill_(m)
+                    if not torch.equal(p.run(probe,rng,rng)[:real],reference):
+                        raise RuntimeError(f'LightHead active-row grow replay check failed Q={m}')
+                    active_rows_checked.append(m)
+                    del probe,rng,reference,actual
             p.reset_stats()
             paths[m]=p
             if compact:
@@ -575,8 +596,9 @@ def install(runtime_config=None):
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         state['dispatch']=dispatch_shapes(paths,padding=pad_m)
         if mode=='speed' and not explicit:state['snapshots']=Snapshots({m:paths[b] for m,b in state['dispatch'].items()})
-        plugin.LOADED['lighthead_runtime'].update(padding_enabled=pad_m,graph_memory=graph_memory,compact_graph_memory=compact,dispatch_m={str(m):b for m,b in state['dispatch'].items()},capture_memory_by_m=shape_memory)
-        if public:print(f'[LightHead] TP1 ready M={sorted(paths)}; mode={execution_mode}; padding={pad_m}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
+        plugin.LOADED['lighthead_runtime'].update(padding_enabled=pad_m,mixed_prefill_enabled=mixed_prefill,skip_padding_rows_enabled=skip_padding_rows,active_rows_checked_ms=active_rows_checked,graph_memory=graph_memory,compact_graph_memory=compact,dispatch_m={str(m):b for m,b in state['dispatch'].items()},capture_memory_by_m=shape_memory)
+        if active_rows_checked:print(f'[LightHead] active-row replay checks passed M={active_rows_checked}',flush=True)
+        if public:print(f'[LightHead] TP1 ready M={sorted(paths)}; mode={execution_mode}; padding={pad_m}; mixed_prefill={mixed_prefill}; skip_padding_rows={skip_padding_rows}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
         plugin.LOADED['lighthead_runtime'].update(ready=True,paths=sorted(paths),fingerprint=key,qualification=qualification,selected_caps={str(m):p.native for m,p in paths.items()},additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,profiler_qualification=bool(profiled) and (not public),isolated_qualification=public,profiled_ms=profiled,cache_hit_ms=hits,missing_cache_ms=missing,fresh_selected_checks=checks,dynamic_capacity=True,lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuned_configs=plans,dispatch_by_m=dispatch_by_m,dispatch_planned_fp64_gumbel=planned_fp64,dispatch_live_fp64_gumbel=bool(fp64),enabled_caps=enabled_by_m,seed_caps={str(m):p.seed_cap for m,p in paths.items()});flush();return None
     @functools.wraps(old_execute)
     def execute(self,*a,**kw):
@@ -600,8 +622,10 @@ def install(runtime_config=None):
         if mode=='stock':
             if profile:return profiled_stock(self,hidden_states,ib,grammar_output,m,'stock' if m else 'stock_non_decode')
             return old_runner(self,hidden_states,ib,grammar_output)
-        if dynamic:
-            m = serving_rows(ib)
+        mixed=m==MIXED_SCHEDULE
+        if dynamic or mixed:
+            # Only vLLM's actual LM-head rows; never use scheduled prefill tokens.
+            m=serving_rows(ib)
         s=self.sampler;bucket=state['dispatch'].get(m);p=state['paths'].get(bucket)
         verification = state['verification']
         if verification is not None:
@@ -639,9 +663,11 @@ def install(runtime_config=None):
         if profile:p.profile_timer.staged()
         p.graph.replay()
         counts[f'lighthead_runtime_m{m}_attempted']+=1
+        if mixed:counts[f'lighthead_runtime_m{m}_mixed_prefill_attempted']+=1
         if bucket!=m:
             counts[f'lighthead_runtime_m{m}_padded_steps']+=1
             counts[f'lighthead_runtime_m{m}_padding_rows']+=bucket-m
+            if getattr(p,'active_m',None) is not None:counts[f'lighthead_runtime_m{m}_skipped_padding_rows']+=bucket-m
         # Only actual requests leave the head; duplicated rows never reach vLLM.
         token=p.sampler.token[:m].clone()
         if mode=='audit' or full_audit:
