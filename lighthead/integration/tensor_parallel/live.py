@@ -93,6 +93,13 @@ def install(runtime_config=None):
     if query_fallback and (not public or mode=='audit' or cfg.get('strategy')!='full_gather_graph' or cfg['variant'] not in ('progressive_int5','progressive_int6','progressive_int7')):
         raise ValueError('query fallback requires public three-stage progressive INT5/6/7 full_gather_graph speed mode')
     state=dict(runner=None,paths={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic),counts=Counter(),shapes={},bad=0,rank=None,meta={})
+    startup_diag=None
+    if public and os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR') and os.getenv('LIGHTHEAD_DEV_STARTUP_DIAGNOSTICS')=='1':
+        from lighthead.integration.startup_diagnostics import RankDiagnostics
+        startup_diag=RankDiagnostics(torch,root)
+    def snapshot(stage,**fields):
+        if startup_diag is not None:
+            startup_diag.snapshot(state['rank'],stage,**fields)
     def save():
         if state['rank'] is None or (public and not os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR')):return
         if profile:
@@ -119,6 +126,8 @@ def install(runtime_config=None):
                 state['shapes'][str(sm)].update(zip(
                     ('rank_local_fused_rows','rank_local_tiled_rows','rank_local_terminal_candidates',
                      'rank_local_terminal_valid_rows','rank_local_head_rows'),metrics))
+        if startup_diag is not None:
+            startup_diag.snapshot(state['rank'],'flush',flush=True,reset=bool(reset))
         save()
         return dict(rank=state['rank'],mode=mode,scope=state['meta'].get('diagnostic_scope','startup'))
     _flush=flush
@@ -134,6 +143,7 @@ def install(runtime_config=None):
         tp=get_tensor_model_parallel_world_size()
         if tp<2 or get_pp_group().world_size!=1:raise RuntimeError('LightHead sharded head requires TP>=2 and PP1')
         state['meta']=dict(ready=False,rank=rank,tp=tp,mode=mode,reference='pytorch_native',variant=cfg['variant'])
+        snapshot('model_loaded')
         if mode=='stock':state['meta']['ready']=True;save();return result
         spec=getattr(self,'speculative_config',None)
         has_spec=spec is not None or getattr(self,'speculator',None) is not None
@@ -270,7 +280,9 @@ def install(runtime_config=None):
             }
         seed_requirements={m:rows*cfg['seed_count'] for m,rows in seed_rows_by_shape.items()}
         if public:
+            snapshot('qualification_start')
             prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],cfg['workspace_mib']*1024**2,cfg['full_algos'],seed_requirements=seed_requirements)
+            snapshot('qualification_end',fresh_ms=sorted(prepared))
         # Screen real rows only. Native descriptors above still qualify against
         # vLLM's original local GEMM width, including physical padding.
         # Bound startup caching pressure before the persistent graph captures.
@@ -287,6 +299,7 @@ def install(runtime_config=None):
             if not public:raise
             head_problem=str(exc)
         del asset
+        snapshot('metadata_ready')
         if public and agree(head_problem is None,w.device)!=tp:
             state['disabled']=True;state['meta']['startup_rejection']=head_problem or 'peer head metadata rejected'
             print(f'[LightHead] TP{tp} Stock only: {state["meta"]["startup_rejection"]}',flush=True);save();return result
@@ -307,6 +320,7 @@ def install(runtime_config=None):
             h.shared_workspace=scratch
         hits=[];profiled=[];missing=[]
         for m in shape_ms:
+            snapshot('shape_start',m=m)
             x=torch.zeros((m,d),device=w.device,dtype=w.dtype)
             if not public:
                 requested=planned.get(str(m),capacity_for_m(m,cfg['capacity'],cfg.get('adaptive_capacity',False),cfg.get('wire_capacity',0) if cfg['strategy'].startswith('support_gather') else 0));cap_request=shared_capacity(grid,requested)
@@ -336,6 +350,11 @@ def install(runtime_config=None):
                 if cap!=cap_request:raise RuntimeError('both ranks require exact common packet capacity; choose another --capacity or retune')
                 if old['cap']!=cap or old['seed_cap']!=seed:raise RuntimeError('rank cached capacity mismatch')
                 b,_=restore(lib,w,m,sorted({seed,cap}),q,cfg['seed_count'],cfg['probes'],stock,cfg['workspace_mib']*1024**2,cfg['full_algos'])
+            if startup_diag is not None:
+                import hashlib
+                descriptor_digest=hashlib.sha256(json.dumps(q,sort_keys=True).encode()).hexdigest()
+                snapshot('native_restore_complete',m=m,cache_hit=(hit if public else None),
+                         qualification_sha256=descriptor_digest,seed_cap=seed,cap=cap)
             # Explicitly qualify local stock callable against actual F.linear before capture.
             projection_ok=True
             for test in (x,torch.randn_like(x)*.125):
@@ -417,6 +436,7 @@ def install(runtime_config=None):
                     else:sampler.run(torch.cat((packet,packet),dim=1),sampler.seeds,sampler.pos)
                     if sampler is not None and int(sampler.route.item())!=3:raise RuntimeError('forced deferred global fallback failed')
                 finally:path.force.zero_()
+            snapshot('shape_ready',m=m,collective_graph=bool(graph_gather and not spec_target))
             path.stats.zero_();paths[m]=path;shapes[str(m)]=dict(cap=cap,packet_cap=path.packet_cap,seed_cap=seed,qualification=q,audited=0,sparse=0,global_fast=0,global_fallback=0,sparse_global_fast=0,both_sparse_global_fast=0,union_sum=0,union_max=0)
         if public and not paths:
             state['disabled']=True;print(f'[LightHead] TP{tp} Stock only: no common Native-qualified shape',flush=True);return result
@@ -459,9 +479,12 @@ def install(runtime_config=None):
         if public:
             state['meta'].update(cache_hit_ms=hits,profiled_ms=profiled,missing_cache_ms=missing,tp2_capacity_policy=cfg.get('tp2_capacity_policy','reference'),tp2_capacity_override=cfg.get('tp2_capacity_override',0),asset_source='legacy_rank_assets' if cfg.get('tp2_assets_override') else 'runtime_weights')
             print(f'[LightHead] TP2 rank={rank} ready M={sorted(paths)}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
+        snapshot('head_ready',qualified_ms=sorted(paths),cache_hit_ms=hits,fresh_ms=profiled)
         save();return result
     @functools.wraps(old_execute)
     def execute(self,*a,**kw):
+        if startup_diag is not None and self is state['runner']:
+            startup_diag.model_execute_calls+=1
         state['m']=state['policy'].update(a[0] if a else kw['scheduler_output']) if (not dynamic or profile) and self is state['runner'] and (mode!='stock' or profile) else 0
         try:return old_execute(self,*a,**kw)
         except BaseException:state['m']=0;raise
@@ -718,3 +741,4 @@ def install(runtime_config=None):
         return result,num_sampled,num_rejected
     GPUModelRunner.load_model=load;GPUModelRunner.execute_model=execute;GPUModelRunner.sample=runner;_installed=True
     print('[LightHead TP2] TP2 hook',mode,flush=True)
+

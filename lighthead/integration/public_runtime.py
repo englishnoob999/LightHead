@@ -60,6 +60,11 @@ def options(tp, max_m=None, *, decode_widths=None):
     from lighthead.core.metadata.split_variant import head_variant
     cfg['variant']=head_variant(tp,progressive_bits,int(split_bits) if split_bits is not None else None,
                                os.getenv('LIGHTHEAD_SPLIT_INT8_MODE','split'),int(os.getenv('LIGHTHEAD_SPLIT_INT8_TILE','32')),speculative=speculative,refinements=refinements)
+    # Diagnostic experiment may isolate ONLY the Native cache, keeping
+    # the shared fitted-asset cache intact. Not a serving-mode override.
+    native_override=os.getenv('LIGHTHEAD_DEV_NATIVE_CACHE_DIR')
+    if diag and native_override:
+        cfg['cache_dir']=str(Path(native_override).expanduser().resolve())
     cfg['serving_dynamic']=not bool(diag)
     cfg['profile']=bool(diag and os.getenv('LIGHTHEAD_DEV_TP_PROFILE')=='1')
     if cfg['profile'] and (speculative or audit):raise ValueError('timed profiling requires ordinary non-audit diagnostic sampling')
@@ -383,3 +388,4 @@ def register():
             install(cfg)
         return GPUModelRunner.load_model(self,*a,**kw)
     GPUModelRunner.load_model=lazy;_registered=True
+

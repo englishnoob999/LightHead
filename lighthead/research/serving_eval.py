@@ -82,6 +82,13 @@ def worker(config):
         if tp!=1 or mode!='speed' or not cfg.get('trace') or not cfg.get('shadow') or cfg.get('timed_benchmark'):
             raise ValueError('full head audit requires untimed TP1 same-state trace')
         os.environ['LIGHTHEAD_DEV_FULL_AUDIT']='1'
+    startup_diag=bool(a.get('startup_diagnostics'))
+    if startup_diag:
+        if tp!=2 or not cfg.get('timed_benchmark') or cfg.get('trace') or a.get('tp_profile'):
+            raise ValueError('startup diagnostics require ordinary TP2 benchmark without --tp-profile')
+        os.environ['LIGHTHEAD_DEV_STARTUP_DIAGNOSTICS']='1'
+        if a.get('native_cache_dir'):
+            os.environ['LIGHTHEAD_DEV_NATIVE_CACHE_DIR']=a['native_cache_dir']
     if a.get('tp_profile'):
         if full_audit or cfg.get('trace') or cfg.get('verification'):raise ValueError('timed profiling cannot be combined with accuracy traces')
         os.environ['LIGHTHEAD_DEV_TP_PROFILE']='1'
@@ -118,15 +125,21 @@ def worker(config):
         if cfg.get('show_progress'):print(f'[generation stage] {mode}: {msg}',flush=True)
     progress('Initializing vLLM engine (model loading and qualification)')
     if cfg.get('stream') and not cfg.get('verification'):raise RuntimeError('streaming is restricted to E2E verification')
+    if startup_diag:
+        from lighthead.integration.startup_diagnostics import phase
+        phase(root,'engine_start',mode=mode)
     write(root/'engine_args.json',kw);llm=LLM(**kw)
+    if startup_diag:phase(root,'engine_ready',mode=mode)
     progress('Engine ready; reading diagnostics')
     def flush(reset=False):
+        flush.index+=1
         if tp==1:
             r=llm.collective_rpc('lighthead_tp1_flush_diagnostics',timeout=120,args=(reset,))
             if len(r)!=1 or r[0].get('mode')!=mode:raise RuntimeError(f'wrong TP1 mode: {r}')
             return json.loads((root/'runtime_diagnostics.json').read_text())
         flush_workers(llm,mode,reset)
         return [json.loads((root/f'rank{r}.json').read_text()) for r in range(tp)]
+    flush.index=-1
     def meta(d):return d['loaded']['lighthead_runtime'] if tp==1 else d[0]['meta']
     d=flush();z=meta(d)
     if not z.get('ready') or z.get('mode')!=mode:
@@ -175,11 +188,14 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
     a=cfg['settings'];root=Path(cfg['root']);mode=cfg['mode'];tp=a['tp']
     bank=json.loads(Path(a['workload']).read_text())['prompts'];rows=[];tokens=[];texts=[]
     verify=bool(cfg.get('verification'))
+    startup_diag=bool(a.get('startup_diagnostics'))
+    if startup_diag:from lighthead.integration.startup_diagnostics import phase
     if (verify or cfg.get('timed_benchmark')) and llm.llm_engine.has_unfinished_requests():raise RuntimeError('engine not idle before case')
     for i in range(a['waves']+1):
         c=a['concurrency'];ls=lengths(c,a['warmup_output_len'] if i==0 else a['output_len'],a['staggered']);start=i*c;ps=bank[start:start+c]
         params=[SamplingParams(n=1,temperature=a['temperature'],top_k=a['sample_k'],top_p=a['top_p'],min_p=0.,repetition_penalty=1.,frequency_penalty=0.,presence_penalty=0.,seed=a['seed']+start+j,max_tokens=ls[j],ignore_eos=True,skip_special_tokens=False) for j in range(c)]
         progress(f'{"Warmup" if i==0 else "Verification generation" if verify else "Measured generation"} {i}/{a["waves"]}: {sum(ls)} output tokens across {c} requests')
+        if startup_diag:phase(stream_root,'wave_start',mode=mode,c=c,wave=i,tokens=sum(ls))
         t=time.perf_counter()
         if cfg.get('stream') and i>0:
             from vllm.sampling_params import RequestOutputKind
@@ -190,6 +206,8 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
         else:
             out=llm.generate([dict(prompt_token_ids=x) for x in ps],params,use_tqdm=False)
         elapsed=time.perf_counter()-t
+        if startup_diag:
+            phase(stream_root,'wave_end',mode=mode,c=c,wave=i,tokens=sum(ls),seconds=elapsed,flush_index=flush.index+1)
         if len(out)!=c or any(len(o.outputs)!=1 or len(o.outputs[0].token_ids)!=n or list(o.prompt_token_ids)!=p for o,p,n in zip(out,ps,ls)):raise RuntimeError('request alignment/length mismatch')
         progress(f'Generation {i} complete; collecting diagnostics')
         d=flush(reset=i==0)
@@ -303,6 +321,8 @@ def parser(verify, same_state=False):
     p.add_argument('--graph-memory',choices=['legacy','compact'],default=os.getenv('LIGHTHEAD_GRAPH_MEMORY'),help='TP1 graph storage layout; default compact in performance, legacy in strict')
     if same_state:p.add_argument('--audit-head',action='store_true',help='TP1 untimed: additionally audit bounds, seed bits, candidates, FP16 logits and filtered logits')
     if not verify and not same_state:
+        p.add_argument('--startup-diagnostics',action='store_true',help='TP2 only: record external GPU telemetry, startup memory snapshots, Python graph replay counts and each wave time')
+        p.add_argument('--native-cache-dir',type=Path,help='With --startup-diagnostics: isolate Native settings only, without clearing the shared asset cache')
         p.add_argument('--per-c-engine',action='store_true',help='Use the legacy separate engine per C rather than one shared engine per mode/repeat')
         p.add_argument('--compare-qrita',action='store_true',help='Add an unmodified vLLM Qrita baseline (TP1 offline, FlashInfer disabled)')
         p.add_argument('--require-match',action='store_true',help='Exit 2 on observed E2E mismatch; throughput remains valid')
@@ -325,6 +345,13 @@ def apply_benchmark_mode(a):
 
 def run(a):
     apply_benchmark_mode(a)
+    startup_diag=bool(getattr(a,'startup_diagnostics',False))
+    native_cache=getattr(a,'native_cache_dir',None)
+    if startup_diag and (a.tp!=2 or a.tp_profile):
+        raise ValueError('--startup-diagnostics requires TP2 and no --tp-profile')
+    if native_cache is not None:
+        if not startup_diag:raise ValueError('--native-cache-dir requires --startup-diagnostics')
+        a.native_cache_dir=native_cache.expanduser().resolve()
     compare_qrita=bool(getattr(a,'compare_qrita',False))
     if compare_qrita and (a.tp!=1 or os.getenv('VLLM_ENABLE_V1_MULTIPROCESSING')!='0' or not 0<a.top_p<1 or a.tp_profile):
         raise ValueError('--compare-qrita requires TP1, VLLM_ENABLE_V1_MULTIPROCESSING=0, active top-p and no profiling')
@@ -357,7 +384,7 @@ def run(a):
     reuse=not (getattr(a,'per_c_engine',False) or (a.tp_profile and a.tp==2))
     jobs=[];rows=[];prepared=[]
     def save(complete=False):
-        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),graph_memory=a.graph_memory,mixed_prefill=getattr(a,'mixed_prefill',True),skip_padding_rows=getattr(a,'skip_padding_rows',True),tp1_query_rescue=getattr(a,'tp1_query_rescue',True),tp1_prune_bounds=getattr(a,'tp1_prune_bounds',True),progressive_base_bits=getattr(a,'progressive_base_bits',5),progressive_refinements=getattr(a,'progressive_refinements',3),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode','legacy'),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
+        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),startup_diagnostics=startup_diag,native_cache_dir=str(a.native_cache_dir) if native_cache is not None else None,combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),graph_memory=a.graph_memory,mixed_prefill=getattr(a,'mixed_prefill',True),skip_padding_rows=getattr(a,'skip_padding_rows',True),tp1_query_rescue=getattr(a,'tp1_query_rescue',True),tp1_prune_bounds=getattr(a,'tp1_prune_bounds',True),progressive_base_bits=getattr(a,'progressive_base_bits',5),progressive_refinements=getattr(a,'progressive_refinements',3),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode','legacy'),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
         fields=list(dict.fromkeys(k for r in rows for k in r))
         csvwrite(out/'speed.csv',[{k:r.get(k) for k in fields} for r in sorted(rows,key=lambda r:(r['c'],r['mode']!='stock',r['repeat']))])
         reports=[r for r in rows if r['mode']=='speed']
@@ -383,7 +410,11 @@ def run(a):
                     write(f,dict(root=str(session),settings=engine,mode=mode,timed_benchmark=True,show_progress=True,cases=paths))
                 else:session=roots[0][1];f=Path(paths[0])
                 print(f'[benchmark] Starting {name}; C={[c for c,_ in roots]}',flush=True)
-                log=session/'worker.log';rc=run_worker(f,log,show_progress=True)
+                log=session/'worker.log'
+                if startup_diag:
+                    from .startup_diagnostics import gpu_monitor
+                    with gpu_monitor(session,True):rc=run_worker(f,log,show_progress=True)
+                else:rc=run_worker(f,log,show_progress=True)
                 if rc:raise RuntimeError(f'{name} failed; see {log}')
                 for c,root in roots:
                     z=json.loads((root/'result.json').read_text());assert z['complete'] and not z.get('diagnostic_only')
@@ -393,6 +424,10 @@ def run(a):
                     jobs.append(dict(c=c,mode=mode,repeat=i,path=str(root.relative_to(out)),engine_log=str(log.relative_to(out))))
                     save()
     save(True)
+    if startup_diag:
+        from .startup_diagnostics import summarize
+        summarize(out)
+        print(f'[startup diagnostics] {out / "startup_waves.csv"}, startup_memory.csv, startup_gpu_waves.csv',flush=True)
     if a.tp_profile and a.tp==1:
         from .tp1_profile_report import collect
         detailed,summary=collect(out)
@@ -513,3 +548,4 @@ def main(verify=False):
 if __name__=='__main__':
     if len(sys.argv)!=3 or sys.argv[1]!='--worker':raise SystemExit('Use scripts/benchmark_speed.py or scripts/verify_tokens.py')
     worker(sys.argv[2])
+
