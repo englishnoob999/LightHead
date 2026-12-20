@@ -93,7 +93,7 @@ def _terminal_packet(Keys, Values, Count, RowBad, K, Packet,
 
 @tr.jit
 def _dense_packet(Indices, Logits, Valid, Rows, Count, K, Packet,
-                  N:tl.constexpr,W:tl.constexpr,RANK:tl.constexpr,B:tl.constexpr):
+                  N:tl.constexpr,W:tl.constexpr,RANK:tl.constexpr,B:tl.constexpr,DT:tl.constexpr=tl.float16):
     slot=tl.program_id(0)
     if (slot<tl.load(Count))&tl.load(Valid+slot):
         r=tl.load(Rows+slot)

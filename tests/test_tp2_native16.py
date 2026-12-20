@@ -1,10 +1,47 @@
 """Native-16-bit wire and Gemma softcap regression tests (GPU cases optional)."""
+import ast
+from pathlib import Path
 import unittest
 
 try:
     import torch
 except ImportError:
     torch=None
+
+
+class KernelSignatureContract(unittest.TestCase):
+    """Check dtype plumbing even in CPU-only CI without importing Triton."""
+    def test_native16_dtype_arguments(self):
+        root=Path(__file__).resolve().parents[1]/'lighthead/integration/tensor_parallel'
+        files=('wire.py','sync_kernels.py','query_fallback.py','query_optimized.py')
+        modules={name:ast.parse((root/name).read_text(encoding='utf-8')) for name in files}
+        kernels={d.name:(name,d) for name,tree in modules.items() for d in tree.body
+                 if isinstance(d,ast.FunctionDef) and any(isinstance(dec,ast.Attribute) and dec.attr=='jit'
+                                                        for dec in d.decorator_list)}
+        launches=0
+        for name,tree in modules.items():
+            for node in ast.walk(tree):
+                if not isinstance(node,ast.Call):continue
+                callee=node.func.value if isinstance(node.func,ast.Subscript) else node.func
+                if not isinstance(callee,ast.Name) or callee.id not in kernels:continue
+                _,target=kernels[callee.id]
+                args=[a.arg for a in target.args.args]
+                keywords={k.arg for k in node.keywords}
+                with self.subTest(file=name,line=node.lineno,kernel=callee.id):
+                    if 'DT' in keywords:
+                        launches+=1
+                        self.assertIn('DT',args)
+                    if not any(isinstance(a,ast.Starred) for a in node.args):
+                        self.assertLessEqual(len(node.args),len(args))
+                    if 'DT' in args:
+                        self.assertTrue('DT' in keywords or len(node.args)>args.index('DT'),
+                                        'native dtype missing at kernel call')
+        self.assertGreaterEqual(launches,10)
+        for name,d in kernels.values():
+            with self.subTest(file=name,kernel=d.name):
+                if any(isinstance(n,ast.Name) and n.id=='DT' and isinstance(n.ctx,ast.Load)
+                       for n in ast.walk(d)):
+                    self.assertIn('DT',[a.arg for a in d.args.args])
 
 
 @unittest.skipIf(torch is None,'PyTorch required')
