@@ -22,15 +22,16 @@ def parse_split_variant(name):
     return int(match[1]),match[2] or 'split',int(match[3] or 32)
 
 
-def head_variant(tp,progressive_bits=5,split_bits=None,mode='split',tile=32,*,speculative=False):
+def head_variant(tp,progressive_bits=5,split_bits=None,mode='split',tile=32,*,speculative=False,refinements=3):
     """Validate the opt-in coarse-width ablations without changing defaults."""
     if progressive_bits not in (5,6,7):
         raise ValueError('progressive base bits must be 5, 6 or 7')
-    if progressive_bits!=5 and (tp!=1 or speculative or split_bits is not None):
-        raise ValueError('progressive INT6/7 requires ordinary TP1 and no split INT8')
+    if refinements not in (1,2,3):raise ValueError('progressive refinements must be 1, 2 or 3')
+    if (progressive_bits!=5 or refinements!=3) and (tp!=1 or speculative or split_bits is not None):
+        raise ValueError('progressive width/depth ablations require ordinary TP1 and no split INT8')
     if split_bits is None:
         if mode!='split' or tile!=32:raise ValueError('split mode/tile requires split INT8 high bits')
-        return f'progressive_int{progressive_bits}'
+        return f'progressive_int{progressive_bits}'+{1:'_one_residual',2:'_two_residuals',3:''}[refinements]
     if tp not in (1,2):raise ValueError('split/direct INT8 requires TP1/TP2')
     return variant_name(split_bits,mode,tile)
 

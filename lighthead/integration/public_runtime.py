@@ -54,11 +54,12 @@ def options(tp, max_m=None, *, decode_widths=None):
 
     split_bits=os.getenv('LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
     progressive_bits=int(os.getenv('LIGHTHEAD_PROGRESSIVE_BASE_BITS','5'))
+    refinements=int(os.getenv('LIGHTHEAD_PROGRESSIVE_REFINEMENTS','3'))
     if split_bits is None and (os.getenv('LIGHTHEAD_SPLIT_INT8_MODE') is not None or os.getenv('LIGHTHEAD_SPLIT_INT8_TILE') is not None):
         raise ValueError('split INT8 mode/tile requires LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
     from lighthead.core.metadata.split_variant import head_variant
     cfg['variant']=head_variant(tp,progressive_bits,int(split_bits) if split_bits is not None else None,
-                               os.getenv('LIGHTHEAD_SPLIT_INT8_MODE','split'),int(os.getenv('LIGHTHEAD_SPLIT_INT8_TILE','32')),speculative=speculative)
+                               os.getenv('LIGHTHEAD_SPLIT_INT8_MODE','split'),int(os.getenv('LIGHTHEAD_SPLIT_INT8_TILE','32')),speculative=speculative,refinements=refinements)
     cfg['serving_dynamic']=not bool(diag)
     cfg['profile']=bool(diag and os.getenv('LIGHTHEAD_DEV_TP_PROFILE')=='1')
     if cfg['profile'] and (speculative or audit):raise ValueError('timed profiling requires ordinary non-audit diagnostic sampling')

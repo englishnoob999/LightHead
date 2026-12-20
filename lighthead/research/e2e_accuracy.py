@@ -223,7 +223,7 @@ def shared_settings(cases):
     """One engine capacity for all C, without altering actual request counts."""
     if not cases:raise ValueError('empty verification workload')
     a=dict(cases[0]);keys=('model','tp','linear_backend','gpu_memory_utilization','kv_cache_memory_bytes',
-        'sample_k','seed_count','top_p','temperature','rescore_backend','workspace','lighthead_mode','tp2_capacity_policy','tp2_capacity','tp2_assets','tp2_query_fallback','tp2_query_mode','tp2_seed_mode','tp2_query_shadow','progressive_base_bits','split_int8_high_bits','split_int8_mode','split_int8_tile')
+        'sample_k','seed_count','top_p','temperature','rescore_backend','workspace','lighthead_mode','tp2_capacity_policy','tp2_capacity','tp2_assets','tp2_query_fallback','tp2_query_mode','tp2_seed_mode','tp2_query_shadow','progressive_base_bits','progressive_refinements','split_int8_high_bits','split_int8_mode','split_int8_tile')
     for b in cases:
         if any(a.get(k)!=b.get(k) for k in keys):raise ValueError('incompatible engine settings across C; use separate verification runs')
     largest=max(b['concurrency'] for b in cases)

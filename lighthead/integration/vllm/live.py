@@ -327,7 +327,7 @@ def install(runtime_config=None):
         gemma_softcap=(hf.model_type in GEMMA4_TYPES and getattr(lp,'soft_cap',None) is not None
                        and public and not greedy_logits and w is not None
                        and w.dtype in (torch.float16,torch.bfloat16)
-                       and cfg['variant'] in ('progressive_int5','progressive_int6','progressive_int7','int8_direct'))
+                       and cfg['variant'] in ('int8_direct',)+tuple(f'progressive_int{b}{suffix}' for b in (5,6,7) for suffix in ('','_one_residual','_two_residuals')))
         if vocab is not None:
             issues.extend(projection_issues(model,hf,lm,lp,shape=(vocab,hidden),vocab=vocab,tp=1,
                 model_dtype=mc.dtype,allowed_dtypes=(torch.float16,torch.bfloat16),

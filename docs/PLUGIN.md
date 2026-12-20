@@ -666,3 +666,53 @@ Retain the default capacity, seed count, and sampling policy for comparison.
 Use ordinary unprofiled benchmarks for tok/s and then the candidate oracle
 separately if needed. These are experimental ablations, not a new default
 or GPU-validated speedup claim.
+
+#### Lightweight TP1 coarse setting pilot (experimental)
+
+The standalone pilot loads one **stock** vLLM engine and collects a few real
+decode hidden-state batches per requested M. It computes native raw logits
+once per batch, includes their exact top-score/softcap cutoff IDs in a census
+stratum, and draws a uniform vocabulary sample from the complement. It fits
+the regular LightHead metadata only on that shared panel, once per width,
+and reads successive screening snapshots from INT5/6/7 (one, two, three
+residual planes) and direct INT8. The pilot uses Torch native-16-bit seed GEMM,
+not production Native Lt qualification. It allocates no production Head graphs.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/select_coarse.py \
+  --model InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 \
+  --dtype bfloat16 --batch-sizes 1 16 --steps-per-shape 4 \
+  --sample-vocab 8192 --assume-rn --out runs/gemma4_pilot
+cat runs/gemma4_pilot/pilot_summary.csv
+cat runs/gemma4_pilot/recommendation.json
+```
+
+`--sample-vocab` is the random complement sample size, not the total panel;
+the exact top-score stratum and at most 127 alignment rows are additional.
+`--seed-panel-k` (default 64) sets the raw top-score stratum per query.
+`--max-forced-vocab` puts a ceiling on the additional stratum. All requested
+shapes must yield the requested real decode batches; no fabricated hidden
+states. Pilot time includes fitting, but is not a throughput measurement.
+Per-batch and per-M reports distinguish actual sampled candidates, estimated
+full-vocabulary union, approximate Wilson upper estimate, heuristic costs and
+validation flags. Union estimation uses a single per-vocabulary-ID indicator,
+not a sum over queries. The projected counts and Wilson limits are NOT runtime
+certificates: a sampled seed selection and fitted residual diagonal differ
+from a full vocabulary fit, and few prompts cannot establish a fallback rate.
+An invalid sampled variant is excluded; the best per M and the equal-M-weight
+global ranking use a byte/traffic cost model with explicit heuristic multipliers
+(`--refine-multiplier`, `--uncertain-penalty`), not calibrated GPU elapsed time.
+The report includes executable benchmark flags. A score >= 1 does not predict
+a head gain in this model. Use the same requested shapes in speed evaluations,
+then same-state verification. For further evidence, increase the number of
+pilot batches/sample rows. Do not enable a new default based only on this pilot.
+
+Progressive depths are now selectable for ordinary TP1 using
+`--progressive-base-bits 5|6|7 --progressive-refinements 1|2|3`
+(individual arguments require one numeric value each). Serving uses
+`LIGHTHEAD_PROGRESSIVE_BASE_BITS` and `LIGHTHEAD_PROGRESSIVE_REFINEMENTS`.
+One residual uses the existing single-plane traversal; two and three use the
+existing fused traversal. Default INT5/3, native qualification, outward
+bounds, and fallback remain unchanged. Only the selected variant need be
+constructed in the actual benchmark/server. The one/two-plane live paths
+and pilot require real GPU validation.

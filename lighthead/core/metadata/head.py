@@ -19,8 +19,8 @@ class ProgressiveResidualHead(DirectedResidualMetadata):
         from lighthead.quantization.ablation import split_variant
         variant,ablation=split_variant(variant)
         bits,method,cta,tile,policy,bg,objective,signed,cap,qg,order,plane_obj,joint,jp,rescue=parse_variant(variant)
-        if (bits not in range(3,8) or method not in ('residual2','residual3') or objective!='weighted_l3' or not signed or joint!='none' or policy!='fused' or tile!=1 or cap or rescue or base_mode!='humming'):
-            raise ValueError('use progressive_int3 through progressive_int7 (with optional _two_residuals suffix)')
+        if (bits not in range(3,8) or method not in ('residual1','residual2','residual3') or objective!='weighted_l3' or not signed or joint!='none' or policy!=('fixed' if method=='residual1' else 'fused') or tile!=1 or cap or rescue or base_mode!='humming'):
+            raise ValueError('use progressive_int3 through progressive_int7 (with optional _one_residual/_two_residuals suffix)')
         d=w.shape[1];dev=w.device
         cfg=SimpleNamespace(group=qg,align=128,grid=grid,iters=iters,batch=512,transform_rows=0,bound_size=group,hot=min(128,max(0,((d+group-1)//group-1)*16)),hot_size=16,ctas=512,warps=warps,first_ctas=ctas or cta,first_tile=tile,sample_k=20,quant_objective=objective,full_signed=signed,plane_objective=plane_obj,joint_mode=joint,joint_power=jp,joint_passes=1,proxy_sigma=None,holder_steps=0,trace_depth=False)
         cfg.memory_guard=memory_guard
@@ -32,7 +32,7 @@ class ProgressiveResidualHead(DirectedResidualMetadata):
         l=layout(asset,'original',order,'norm',0,bits,6,qg,128,'l2',dev)
         super().__init__(cfg,w,l,asset['stats']['original']['norm'].to(dev).double(),method,policy)
         cfg.memory_guard=None # Never retain the startup-only guard on the head.
-        self.seed_backend=seed_backend;self.pipeline=pipeline
+        self.seed_backend=seed_backend;self.pipeline='split' if method=='residual1' else pipeline
         self.base_mode=base_mode;self.direct_q=None
         if len(self.layers)!=1 or self.bias is not None or any(p[4]!=1 or p[5]!=1. for p in self.planes):raise ValueError('unsupported payload')
 

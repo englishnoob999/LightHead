@@ -20,10 +20,9 @@ class QuantizationOptions:
         return {'l2':'norm2','l3':'weighted_l3','l4':'norm4','maxabs':'norm2'}[self.objective]
 
     def variant(self, stages=3):
-        if stages not in (2,3):raise ValueError('unsupported residual stages')
+        if stages not in (1,2,3):raise ValueError('unsupported residual stages')
         base=f'progressive_int{self.base_bits}'
-        if stages == 2:
-            base += '_two_residuals'
+        base += {1:'_one_residual',2:'_two_residuals',3:''}[stages]
         if self == QuantizationOptions(base_bits=self.base_bits):
             return base
         return f'{base}__{self.objective}__{"rmsnorm" if self.activation_weighting else "uniform"}__{"diagonal" if self.diagonal_scaling else "identity"}'
@@ -31,7 +30,7 @@ class QuantizationOptions:
 
 def split_variant(variant):
     parts=variant.split('__')
-    base = re.fullmatch(r'progressive_int([3-7])(?:_two_residuals)?', parts[0])
+    base = re.fullmatch(r'progressive_int([3-7])(?:_one_residual|_two_residuals)?', parts[0])
     if len(parts) == 1:
         options = QuantizationOptions(base_bits=int(base[1])) if base else QuantizationOptions()
         return variant, options
