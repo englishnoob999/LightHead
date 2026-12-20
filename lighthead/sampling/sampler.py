@@ -3,6 +3,8 @@ On any inconclusive row use candidate-only native filtering; a split tie or
 malformed contract falls back to full-stock batch, never a compact approximation.
 """
 import inspect
+import os
+from functools import lru_cache
 import torch
 import triton as tr
 from lighthead.native.precision.guard import fp32
@@ -12,9 +14,29 @@ from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from .sampler_kernels import certify_rows,sample_rows
 from . import kernels as k
 
-def check_native():
-    source=inspect.getsource(apply_top_k_top_p_pytorch)
-    if not all(s in source for s in ('descending=False','logits_sort < top_k_mask','logits_sort.softmax','torch.cumsum','probs_sum <= 1 - p','top_p_mask[:, -1] = False','logits.scatter_')):raise RuntimeError('Native filter contract changed; do not use certificate')
+def check_native(*,strict=None):
+    if strict is None:strict=os.getenv('LIGHTHEAD_MODE','strict')!='performance'
+    _check_native(bool(strict))
+
+
+@lru_cache(maxsize=2)
+def _check_native(strict):
+    if strict:
+        source=inspect.getsource(apply_top_k_top_p_pytorch)
+        if not all(s in source for s in ('descending=False','logits_sort < top_k_mask','logits_sort.softmax','torch.cumsum','probs_sum <= 1 - p','top_p_mask[:, -1] = False','logits.scatter_')):raise RuntimeError('Native filter contract changed; do not use certificate')
+        return
+    # Check native filter behavior once, rather than source spelling for every
+    # graph. Tie retention and top-p-after-top-k must still match.
+    z=torch.tensor([[5,4,3,2,1],[2,2,1,0,-1],[3,2,1,0,-1],
+                    [5,4,3,2,1],[0,0,0,0,0]],dtype=torch.float32)
+    k=torch.tensor([2,1,5,2,3],dtype=torch.int64)
+    p=torch.tensor([1.,1.,.8,.6,1.],dtype=torch.float32)
+    mask=torch.tensor([[1,1,0,0,0],[1,1,0,0,0],[1,1,0,0,0],
+                       [1,0,0,0,0],[1,1,1,1,1]],dtype=torch.bool)
+    expected=z.masked_fill(~mask,-torch.inf)
+    actual=apply_top_k_top_p_pytorch(z.clone(),k,p,allow_cpu_sync=False)
+    if not torch.equal(actual,expected):
+        raise RuntimeError('Native top-k/top-p behavior changed; do not use certificate')
 
 class BatchSampler:
     def __init__(self,m,n,cap,device,topk,p,temp,fp64=False,dynamic=False,dtype=None,filtered_buffer=None):

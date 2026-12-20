@@ -107,6 +107,9 @@ def worker(config):
             if not cfg.get('verification') or cfg.get('timed_benchmark') or cfg.get('trace') or mode!='speed' or not a.get('tp2_query_fallback') or a.get('tp_profile'):
                 raise ValueError('TP2 query shadow must be an untimed speed verification worker')
             os.environ['LIGHTHEAD_DEV_TP2_QUERY_SHADOW']='1'
+    from lighthead.integration.runtime_compat import REFERENCE_EXTENSION,reference_only_run,reference_diagnostics
+    reference_only=reference_only_run(cfg,head_mode)
+    if reference_only:os.environ['LIGHTHEAD_DEV_REFERENCE_ONLY']='1'
     from vllm import LLM,SamplingParams
     from vllm.engine.arg_utils import EngineArgs
     import torch
@@ -114,8 +117,9 @@ def worker(config):
     from lighthead.integration.vllm.offline import engine_args,lengths,EXTENSION_CLASS as tp1_extension
     from lighthead.integration.tensor_parallel.worker_rpc import EXTENSION_CLASS as tp2_extension,flush_workers
     kw=engine_args(a,tp);fields=EngineArgs.__dataclass_fields__
-    if not {'worker_extension_cls','enable_batch_sharded_sampling'}<=fields.keys():raise RuntimeError('unsupported engine API')
-    kw.update(worker_extension_cls=tp1_extension if tp==1 else tp2_extension,enable_batch_sharded_sampling=False)
+    if 'worker_extension_cls' not in fields:raise RuntimeError('vLLM EngineArgs missing worker_extension_cls')
+    kw['worker_extension_cls']=REFERENCE_EXTENSION if reference_only else tp1_extension if tp==1 else tp2_extension
+    if 'enable_batch_sharded_sampling' in fields:kw['enable_batch_sharded_sampling']=False
     if 'enable_flashinfer_autotune' in fields:kw['enable_flashinfer_autotune']=False
     elif 'disable_flashinfer_autotune' in fields:kw['disable_flashinfer_autotune']=True
     if cfg.get('trace'):
@@ -131,8 +135,13 @@ def worker(config):
     write(root/'engine_args.json',kw);llm=LLM(**kw)
     if startup_diag:phase(root,'engine_ready',mode=mode)
     progress('Engine ready; reading diagnostics')
+    if reference_only:
+        replies=llm.collective_rpc('lighthead_stock_reference_ready',timeout=120)
+        if len(replies)!=tp or not all(r.get('reference_installed') for r in replies):
+            raise RuntimeError('native reference sampler not installed on all workers')
     def flush(reset=False):
         flush.index+=1
+        if reference_only:return reference_diagnostics(tp,head_mode,graph_memory)
         if tp==1:
             r=llm.collective_rpc('lighthead_tp1_flush_diagnostics',timeout=120,args=(reset,))
             if len(r)!=1 or r[0].get('mode')!=mode:raise RuntimeError(f'wrong TP1 mode: {r}')
@@ -148,10 +157,10 @@ def worker(config):
         expected_reference='pytorch_native'
         if any(q.get('reference')!=expected_reference or q.get('mode')!=mode or not q.get('ready') for q in ([z] if tp==1 else [r['meta'] for r in d])):
             raise RuntimeError('requested Head reference/mode not confirmed on every rank')
-    if tp==1 and (z.get('rescore_backend','lt')!=backend or bool(z.get('full_head_audit'))!=full_audit or z.get('execution_mode')!=head_mode):raise RuntimeError('requested rescore backend/audit/execution mode not confirmed')
+    if not reference_only and tp==1 and (z.get('rescore_backend','lt')!=backend or bool(z.get('full_head_audit'))!=full_audit or z.get('execution_mode')!=head_mode):raise RuntimeError('requested rescore backend/audit/execution mode not confirmed')
     if tp==1 and mode=='speed' and bool(z.get('padding_enabled'))!=padding_enabled(head_mode,tp):raise RuntimeError('requested M-padding policy not confirmed')
-    if tp==1 and bool(z.get('profile_enabled'))!=bool(a.get('tp_profile')):raise RuntimeError('requested TP1 profiling mode not confirmed')
-    if tp==1 and z.get('graph_memory','legacy')!=graph_memory:raise RuntimeError('requested graph memory mode not confirmed')
+    if not reference_only and tp==1 and bool(z.get('profile_enabled'))!=bool(a.get('tp_profile')):raise RuntimeError('requested TP1 profiling mode not confirmed')
+    if not reference_only and tp==1 and z.get('graph_memory','legacy')!=graph_memory:raise RuntimeError('requested graph memory mode not confirmed')
     if tp==1 and mode=='speed' and graph_memory=='compact' and (not z.get('compact_graph_memory') or sorted(z.get('compact_cross_shape_checked_ms',[]))!=sorted(z.get('paths',[]))):
         raise RuntimeError('compact graph memory startup cross-shape checks not confirmed')
     if mode=='speed' and any(bool(q.get('shared_workspace'))!=(workspace=='shared') for q in ([z] if tp==1 else [r['meta'] for r in d])):
@@ -254,6 +263,7 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
     result=dict(complete=True,benchmark_mode=a.get('benchmark_mode','speed'),rescore_backend='lt',diagnostic_only=bool(cfg.get('trace') or verify),mode=mode,tokens=total,qualified_ms=shapes,compact_fast_tokens=fast,attempted_tokens=attempts,coverage=coverage,profile=bool(a.get('tp_profile')),native_cache_hit_ms=native_hits,native_fresh_ms=native_fresh)
     metas=[d['loaded']['lighthead_runtime']] if tp==1 else [r['meta'] for r in d]
     result['lighthead_mode']=metas[0].get('execution_mode',a.get('lighthead_mode','performance'))
+    result['reference_only']=bool(metas[0].get('reference_only'))
     if mode=='speed':
         from .fallback_report import fallback_report
         report,by_shape=fallback_report(d,tp,shapes,total,attempts,fast,bool(a.get('tp2_query_fallback')))

@@ -320,11 +320,19 @@ def register():
     developer=bool(os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR'))
     if not os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR'):os.environ.pop('LIGHTHEAD_DIAGNOSTICS_FILE',None)
     if os.getenv('VLLM_BATCH_INVARIANT') not in (None,'0') or os.getenv('VLLM_HUMMING_INPUT_QUANT_CONFIG'):
-        print('[LightHead] Stock only: unsupported batch-invariant or input-quant override',flush=True);return
+        from .runtime_compat import reject
+        reject('unsupported batch-invariant or input-quant override');return
     import vllm
-    if not str(vllm.__version__).startswith('0.34.0'):
-        print('[LightHead] unsupported vLLM version; Stock',flush=True);return
+    from .runtime_compat import version_issue,reject,install_stock_reference
     setup_environment(developer)
+    if developer and os.getenv('LIGHTHEAD_DEV_REFERENCE_ONLY')=='1':
+        os.environ['LIGHTHEAD_FORCE_PYTORCH_SAMPLER']='1'
+        install_stock_reference();_registered=True;return
+    policy=execution_mode(os.getenv('LIGHTHEAD_MODE'))
+    reason=version_issue(vllm.__version__,relaxed=policy=='performance' and os.getenv('LIGHTHEAD_DEV_FULL_AUDIT')!='1')
+    if reason:
+        reject(reason);return
+    print(f'[LightHead] vLLM {vllm.__version__}; mode={policy}; checking actual runner ABI',flush=True)
     os.environ.update(LIGHTHEAD_BASE_MODE='stock',LIGHTHEAD_EXPLICIT_DIAGNOSTICS='1')
     if developer:os.environ['LIGHTHEAD_FORCE_PYTORCH_SAMPLER']='1'
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -336,11 +344,15 @@ def register():
         tp=get_tensor_model_parallel_world_size()
         spec = getattr(self, 'speculative_config', None)
         policy=execution_mode(os.getenv('LIGHTHEAD_MODE'))
+        os.environ['LIGHTHEAD_MODE']=policy
+        reason=version_issue(vllm.__version__,relaxed=policy=='performance' and spec is None and os.getenv('LIGHTHEAD_DEV_FULL_AUDIT')!='1')
+        if reason:
+            reject(reason);return original(self,*a,**kw)
         if policy=='strict' and (tp>1 or spec is not None) and not developer:
             print('[LightHead] Stock only: strict mode currently supports ordinary TP1 sampling',flush=True);return original(self,*a,**kw)
         if (tp<1 or get_pp_group().world_size!=1
                 or (tp>2 and (spec is None or developer))):
-            print('[LightHead] Stock only: unsupported TP/PP',flush=True);return original(self,*a,**kw)
+            reject('unsupported TP/PP');return original(self,*a,**kw)
         reason,c=eligible_runner(self,verification=developer,
                                  require_vocab_alignment=not (tp>1 and spec is not None and not developer))
         if tp>1:
@@ -349,7 +361,7 @@ def register():
                 reason=reason or 'BF16 sharded head requires ordinary TP2 query fallback'
             from vllm.distributed import get_tp_group
             if spec is None and dist.get_world_size()!=2:
-                print('[LightHead] Stock only: TP2 needs two world ranks',flush=True);return original(self,*a,**kw)
+                reject('TP2 needs two world ranks');return original(self,*a,**kw)
             flag=torch.tensor([int(reason is None)],device=self.device,dtype=torch.int32)
             dist.all_reduce(flag,group=get_tp_group().device_group)
             if int(flag.item())!=tp:reason=reason or 'peer runner unsupported'
@@ -364,7 +376,7 @@ def register():
                     if draft_reason is None:
                         reason, c = None, draft_limit
         if reason:
-            print('[LightHead] Stock only:',reason,flush=True);return original(self,*a,**kw)
+            reject(reason);return original(self,*a,**kw)
         if spec is not None and not developer:
             width=1+spec.num_speculative_tokens
             query_lens=getattr(getattr(self,'vllm_config',None),'get_decode_cudagraph_query_lens',None)
@@ -377,6 +389,7 @@ def register():
             cfg=options(tp,min(c,maximum))
         # Both original live installers own their runner hook thereafter. No file
         # based runtime config, benchmark process, or worker extension required.
+        cfg['speculative_runtime']=spec is not None
         GPUModelRunner.load_model=original
         if tp==1:
             from .bootstrap.plugin import install as base_install

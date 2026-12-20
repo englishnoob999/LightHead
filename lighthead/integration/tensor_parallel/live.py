@@ -14,7 +14,9 @@ _flush=None
 
 def flush_worker(worker,reset=False):
     """Public vLLM collective_rpc callable. Runs only BETWEEN timed waves."""
-    if _flush is None:raise RuntimeError('LightHead TP2 snapshot hook was not installed in this worker')
+    if _flush is None:
+        from lighthead.integration.runtime_compat import missing_hook_reason
+        raise RuntimeError('LightHead TP2 snapshot hook was not installed: '+missing_hook_reason())
     return _flush(reset)
 
 
@@ -65,17 +67,16 @@ def install(runtime_config=None):
     from .plan import load_rank_plan,shared_capacity,capacity_for_m
     cfg=runtime_config if runtime_config is not None else json.loads(Path(os.environ['LIGHTHEAD_TP_CONFIG']).read_text());public=cfg.get('public_startup',False);mode=cfg['mode'];root=Path(cfg['root']);opt=cfg['sampler'];ms=cfg['batch_sizes']
     dynamic=bool(cfg.get('serving_dynamic'))
-    if mode not in ('stock','audit','speed') or not str(vllm.__version__).startswith('0.34.0') or not cfg['assume_native_rn'] or not cfg['assume_humming_rn']:raise RuntimeError('LightHead TP2 vLLM 0.34.0 and explicit RN assumptions required')
-    check_native();native=fmod.apply_top_k_top_p_pytorch
-    def pytorch_filter(logits,k,p,has_topp_only_rows=True):return native(logits,k,p,allow_cpu_sync=False)
-    if not dynamic:
-        mod.apply_top_k_top_p=pytorch_filter;stmod.apply_top_k_top_p=pytorch_filter;fmod.apply_top_k_top_p=pytorch_filter
+    from lighthead.integration.runtime_compat import relaxed_runtime,version_issue,configure_reference_sampler,runner_api_issue
+    relaxed=relaxed_runtime(cfg)
+    issue=version_issue(vllm.__version__,relaxed=relaxed)
+    if issue:raise RuntimeError(issue)
+    if mode not in ('stock','audit','speed') or not cfg['assume_native_rn'] or not cfg['assume_humming_rn']:raise RuntimeError('LightHead TP2 requires explicit RN assumptions')
+    check_native(strict=not relaxed);native=fmod.apply_top_k_top_p_pytorch
     old_runner=GPUModelRunner.sample;old_sample=mod.Sampler.sample;old_load=GPUModelRunner.load_model;old_execute=GPUModelRunner.execute_model;old_apply=LogitsProcessor._apply_head
-    if tuple(inspect.signature(old_runner).parameters)!=('self','hidden_states','input_batch','grammar_output') or tuple(inspect.signature(old_sample).parameters)!=('self','logits','expanded_idx_mapping','idx_mapping','idx_mapping_np','pos','input_ids','expanded_local_pos','seq_lens_upper_bound_np','return_logprobs') or 'scheduler_output' not in inspect.signature(old_execute).parameters:raise RuntimeError('LightHead TP2 runner API changed')
-    if not dynamic:
-        torch.backends.cuda.matmul.allow_tf32=False;torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction=False
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False
-        if hasattr(torch.backends.cuda.matmul,'allow_fp16_accumulation'):torch.backends.cuda.matmul.allow_fp16_accumulation=False
+    issue=runner_api_issue(GPUModelRunner,mod.Sampler)
+    if issue:raise RuntimeError(f'LightHead incompatible vLLM {vllm.__version__}: {issue}')
+    if not dynamic:configure_reference_sampler()
     representative=cfg.get('strategy')=='representative'
     graph_gather=cfg.get('strategy') in GRAPH
     single_gather=cfg.get('strategy') in SYNC
@@ -108,7 +109,11 @@ def install(runtime_config=None):
         write(root/f'rank{state["rank"]}.json',dict(complete=False,mode=mode,key=state.get('key'),bad=state['bad'],shapes=state['shapes'],counts=dict(state['counts']),meta=state['meta']))
     @torch.inference_mode()
     def flush(reset=False):
-        if state['rank'] is None or not state['meta'].get('ready'):raise RuntimeError('TP2 worker not ready')
+        if state['rank'] is None:raise RuntimeError('TP2 worker model was not loaded')
+        if not state['meta'].get('ready'):
+            if reset:raise RuntimeError('TP2 worker not ready: '+str(state['meta'].get('startup_rejection','inspect worker.log')))
+            save()
+            return dict(rank=state['rank'],mode=mode,scope='startup')
         # All synchronizations and JSON serialization happen outside llm.generate.
         torch.cuda.synchronize()
         if reset:
@@ -154,7 +159,7 @@ def install(runtime_config=None):
             if (has_spec or tp>2) and not spec_target:
                 raise RuntimeError('sharded speculative target requires standard rejection, fixed draft allocation and unsharded sampling')
             model=self.model;hf=self.model_config.hf_config
-            issue=model_class_issue(model,hf,require_vocab_alignment=not spec_target)
+            issue=model_class_issue(model,hf,require_vocab_alignment=not spec_target,performance=relaxed and not spec_target)
             if issue is not None:raise RuntimeError('unsupported sharded model family: '+issue)
             model=head_model(model,hf);lm=model.lm_head;lp=model.logits_processor;w=lm.weight
             if spec_target:
@@ -180,7 +185,7 @@ def install(runtime_config=None):
                 if (not native16 or not query_fallback or seed_mode!='native' or os.getenv('LIGHTHEAD_EXPERIMENTAL_BF16')!='1'
                     or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w)):
                     issues.append('BF16 TP2 requires experimental BF16, native seed, query fallback, bounded temperature and supported weight domain')
-            if not (type(self.model_state) is DefaultModelState if spec_target else model_state_ok(self.model_state,hf)):
+            if not (type(self.model_state) is DefaultModelState if spec_target else model_state_ok(self.model_state,hf,performance=relaxed)):
                 issues.append(f'unsupported model_state={class_name(self.model_state)}')
             if type(self.sampler) is not mod.Sampler:issues.append(f'unsupported sampler={class_name(self.sampler)}')
             if getattr(self,'lora_config',None) is not None:issues.append('LoRA active')
@@ -363,7 +368,7 @@ def install(runtime_config=None):
                 if agree(projection_ok,w.device)!=tp:
                     b.close();missing.append(m);continue
             elif not projection_ok:raise RuntimeError('rank native projection differs from F.linear')
-            if not spec_target and (hf.model_type in GEMMA4_TYPES+QWEN4_TYPES or w.dtype==torch.bfloat16):
+            if not spec_target and (relaxed or hf.model_type in GEMMA4_TYPES+QWEN4_TYPES or w.dtype==torch.bfloat16):
                 # Compare raw local projection (and the exact native softcap)
                 # with the actual full model-state projection on identical rows.
                 gen=torch.Generator(device=w.device).manual_seed(17439+m)
@@ -439,7 +444,7 @@ def install(runtime_config=None):
             snapshot('shape_ready',m=m,collective_graph=bool(graph_gather and not spec_target))
             path.stats.zero_();paths[m]=path;shapes[str(m)]=dict(cap=cap,packet_cap=path.packet_cap,seed_cap=seed,qualification=q,audited=0,sparse=0,global_fast=0,global_fallback=0,sparse_global_fast=0,both_sparse_global_fast=0,union_sum=0,union_max=0)
         if public and not paths:
-            state['disabled']=True;print(f'[LightHead] TP{tp} Stock only: no common Native-qualified shape',flush=True);return result
+            state['disabled']=True;state['meta']['startup_rejection']='no common Native-qualified shape';print(f'[LightHead] TP{tp} Stock only: no common Native-qualified shape',flush=True);save();return result
         if spec_target:
             verification=DistributedGreedyProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,n,stride,tp,self.speculator)
             state.update(verification=verification,paths=paths)

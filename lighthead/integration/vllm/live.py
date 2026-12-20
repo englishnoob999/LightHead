@@ -12,7 +12,9 @@ _installed=False
 _flush_worker=None
 
 def flush_worker(reset=False):
-    if _flush_worker is None:raise RuntimeError("TP1 worker hook not installed")
+    if _flush_worker is None:
+        from lighthead.integration.runtime_compat import missing_hook_reason
+        raise RuntimeError('TP1 worker hook not installed: '+missing_hook_reason())
     return _flush_worker(reset)
 
 def fingerprint(w,weight_hash,config,old_sample,old_runner):
@@ -104,22 +106,20 @@ def install(runtime_config=None):
     prune_bounds=bool(public and mode=='speed' and execution_mode=='performance' and cfg.get('tp1_prune_bounds',True) and not full_audit and not dynamic)
     if full_audit and (not public or dynamic or mode!='speed'):
         raise RuntimeError('full head audit is TP1 diagnostic speed path only')
-    if not str(vllm.__version__).startswith('0.34.0') or os.getenv('LIGHTHEAD_BASE_MODE')!='stock' or mode not in ('stock','audit','speed'):raise RuntimeError('LightHead runtime requires vLLM 0.34.0 V2 stock base')
+    from lighthead.integration.runtime_compat import relaxed_runtime,version_issue,configure_reference_sampler,runner_api_issue
+    relaxed=relaxed_runtime(cfg)
+    issue=version_issue(vllm.__version__,relaxed=relaxed)
+    if issue:raise RuntimeError(issue)
+    if os.getenv('LIGHTHEAD_BASE_MODE')!='stock' or mode not in ('stock','audit','speed'):raise RuntimeError('LightHead runtime requires V2 stock base')
     if not cfg.get('assume_native_rn') or not cfg.get('assume_humming_rn'):raise RuntimeError('read PROOF.md: explicit RN assumptions required')
     if cfg.get('dynamic_capacity') is not True or cfg.get('lt_native') is not True:raise RuntimeError('native rescore config required')
     from lighthead.tuning.runtime import load_plan,startup_check,bind,plan_digest
     if cfg.get('multimodel_support') is not True or cfg.get('humming_native_path') is not True or cfg.get('conditional_dispatch') is not True:raise RuntimeError('conditional dispatch config required')
-    check_native();native=fmod.apply_top_k_top_p_pytorch
-    def pytorch_filter(logits,k,p,has_topp_only_rows=True):return native(logits,k,p,allow_cpu_sync=False)
-    if not dynamic:
-        mod.apply_top_k_top_p=pytorch_filter;stmod.apply_top_k_top_p=pytorch_filter;fmod.apply_top_k_top_p=pytorch_filter
+    check_native(strict=not relaxed);native=fmod.apply_top_k_top_p_pytorch
     old_runner=GPUModelRunner.sample;old_sample=mod.Sampler.sample;old_load=GPUModelRunner.load_model;old_execute=GPUModelRunner.execute_model
-    if tuple(inspect.signature(old_runner).parameters)!=('self','hidden_states','input_batch','grammar_output') or tuple(inspect.signature(old_sample).parameters)!=('self','logits','expanded_idx_mapping','idx_mapping','idx_mapping_np','pos','input_ids','expanded_local_pos','seq_lens_upper_bound_np','return_logprobs'):raise RuntimeError('LightHead runtime runner API changed')
-    if 'scheduler_output' not in inspect.signature(old_execute).parameters:raise RuntimeError('LightHead runtime scheduler API changed')
-    if not dynamic:
-        torch.backends.cuda.matmul.allow_tf32=False;torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction=False
-        if hasattr(torch.backends.cuda.matmul,'allow_fp16_accumulation'):torch.backends.cuda.matmul.allow_fp16_accumulation=False
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False
+    issue=runner_api_issue(GPUModelRunner,mod.Sampler)
+    if issue:raise RuntimeError(f'LightHead incompatible vLLM {vllm.__version__}: {issue}')
+    if not dynamic:configure_reference_sampler()
     state=dict(runner=None,paths={},dispatch={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic,allow_mixed=mixed_prefill),snapshots=None)
     explicit=os.getenv("LIGHTHEAD_EXPLICIT_DIAGNOSTICS")=="1"
     if profile:
@@ -171,7 +171,7 @@ def install(runtime_config=None):
             elif not public:
                 raise RuntimeError('LightHead runtime unsupported speculative configuration; use stock')
             return out
-        if (model_state_ok(self.model_state,self.model_config.hf_config) and type(self.sampler) is mod.Sampler
+        if (model_state_ok(self.model_state,self.model_config.hf_config,performance=relaxed) and type(self.sampler) is mod.Sampler
                 and (not public or dynamic or getattr(self, 'batch_sharder', None) is None)):
             prepare(self, cfg, self.model, self.model_config,
                     self.model_state.compute_sample_logits, self.sampler.use_fp64_gumbel)
@@ -313,7 +313,7 @@ def install(runtime_config=None):
             if not (vocab >= 4096 and vocab % 128 == 0 and hidden >= 256 and hidden % 256 == 0):
                 issues.append(f'unsupported draft geometry vocab={vocab} hidden={hidden}')
         else:
-            problem=model_class_issue(model,hf)
+            problem=model_class_issue(model,hf,performance=relaxed and not greedy_logits)
             if problem is not None:
                 issues.append(problem);vocab=hidden=None
             else:

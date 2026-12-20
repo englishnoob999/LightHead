@@ -53,11 +53,16 @@ def class_name(obj):
     return f'{type(obj).__module__}.{type(obj).__qualname__}'
 
 
-def model_class_issue(model,hf, *, require_vocab_alignment=True):
-    """Return a specific rejection reason, without loosening the class contract."""
+def model_class_issue(model,hf, *, require_vocab_alignment=True, performance=False):
+    """Performance uses loaded head layout and live projection probes, not module names."""
     import importlib
     try:
         validate_config(hf.to_dict(),require_vocab_alignment=require_vocab_alignment)
+        if performance:
+            head=head_model(model,hf)
+            if getattr(head,'lm_head',None) is None or getattr(head,'logits_processor',None) is None:
+                return f'missing LM head/logits processor in {class_name(head)}'
+            return None
         module,name=CLASSES[hf.model_type]
         module_path='vllm.model_executor.models.'+module
         if hf.model_type in QWEN35_TYPES and type(model).__module__==QWEN35_NVIDIA_MODULE:
@@ -121,9 +126,12 @@ def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes
     return issues
 
 
-def model_state_ok(state,hf):
+def model_state_ok(state,hf, *, performance=False):
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
     if type(state) is DefaultModelState:return True
+    if performance:
+        return (getattr(type(state),'compute_sample_logits',None) is DefaultModelState.compute_sample_logits
+                and getattr(state,'num_new_sampled_tokens_per_step',None)==1)
     if hf.model_type in QWEN4_TYPES:
         # PLE context and cache management remain entirely in vLLM.
         # Accept only the reviewed state and unchanged projection method.

@@ -6,7 +6,8 @@ The vLLM plugin registers through `vllm.general_plugins`; the worker determines
 TP and available batch sizes from the loaded runner. The serving paths reuse the existing
 Humming Native INT5 / progressive residual / FP16 recomputation implementation.
 No vLLM source files are patched on disk. This remains an experimental adapter to
-private V2 runner APIs in vLLM 0.34.0, not a generic version-independent plugin.
+private V2 runner APIs originally qualified in vLLM 0.34.0, not a generic version-independent plugin.
+Ordinary performance mode checks the actual runner API instead of requiring an exact version string. Strict, legacy audit, and speculative paths retain the version requirement. A compatible loaded head and actual projection probes are still required. Ordinary stock benchmarks configure the same native PyTorch sampler without installing the Head/runner hook; profiling and traced runs retain full instrumentation.
 
 ## Installation and serving
 
@@ -632,11 +633,12 @@ The Qwen3.8-Flash-Next (`qwen4_exp`) and released Qwen4 MoE
 For these architectures the final hyper-connection mixer has no single
 `model.norm.weight`; use uniform channel-ranking weights instead. Bounds
 still use the real projection and hidden states. Checkpoint preflight
-requires a full floating head, and the live hook checks the concrete
-classes, unchanged sampled-logit method, and native projection.
-Qwen4 MoE requires a vLLM build whose registry recognizes
-`Qwen4MoeForConditionalGeneration`; this does not remove the reviewed
-vLLM 0.34.0 runner/API requirement. A compatible build and real GPU
+requires a full floating head. The performance live hook checks the actual
+head layout, unchanged sampled-logit method, and native projection; strict
+mode also checks the concrete classes. Qwen4 MoE requires a vLLM build whose
+registry recognizes `Qwen4MoeForConditionalGeneration` and whose runner API
+is compatible with LightHead. Performance mode no longer pins the vLLM
+version string. A compatible build and real GPU
 validation are required before claiming runtime support. Ordinary TP2 has a guarded experimental path; speculative acceleration
 for the new Qwen families remains disabled.
 
