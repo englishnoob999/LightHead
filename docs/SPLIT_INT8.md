@@ -1,6 +1,12 @@
-# Experimental split INT8 refinement (TP1/TP2 FP16)
+# Experimental split INT8 refinement
 
-Default LightHead is unchanged. This opt-in Native head replaces the independent
+This optional research path is available on main. The default remains
+progressive INT5 with three one-bit residual refinements. FP16 split low-bit
+variants support ordinary TP1/TP2; direct INT8 also has an experimental BF16
+TP1 path. BF16 split low digits and speculative BF16 direct INT8 are unsupported.
+See [the serving guide](PLUGIN.md) and [development benchmarks](DEVELOPMENT.md).
+
+This opt-in Native head replaces the independent
 INT5 plus three fitted sign planes with one uniform 8-bit code and two packed
 digits. With high bits B=5 and low bits L=3, define F=2^L and O=floor(F/2).
 For each 128 consecutive channels, store a FP16 coarse scale S; the fine step

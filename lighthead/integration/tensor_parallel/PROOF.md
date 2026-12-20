@@ -1,5 +1,10 @@
 # Tensor parallel conditional correctness contract
 
+This document describes the historical communication strategy contracts.
+See [current TP2 runtime defaults and experiments](../../../docs/research/TP2.md)
+for the ordinary query-local paths and relaxed packet policy. The sections
+below retain their original numerical assumptions and strategy names.
+
 Inherits LightHead directed bounds and compact sampler assumptions. Native cuBLASLt descriptor transfer and identical kernel qualification are finite empirical evidence in `qualified` mode, not a proof of opaque vendor arithmetic. `interval` additionally applies existing rounding-cell verification to retained candidates. No new empirical numerical margin is introduced. TP2 stock (same local weight shape, actual gathered logits, original runner sampler) is the reference. Model contract permits untied Qwen3 Dense, Qwen3 MoE, and Llama, FP16, TP2 PP1, unpadded real shard geometry; only approximate Humming weights may be padded. No TP1 asset, tuning or audit cache is reused.
 
 For each rank r, the kth largest seed lower bound is no greater than the kth true local logit. Every omitted true logit is strictly below that local kth value, including all exact ties at the cutoff in the retained set. It follows that every global logit at least as large as the global kth belongs to the union of the two rank candidate sets: otherwise there are at least k strictly greater values on its own rank. Local candidate overflow or invalid state never truncates and commits: both ranks run original full projection and sampler instead. All transmitted finite values are the FP16 result of qualified native rescoring, under inherited arithmetic assumptions.

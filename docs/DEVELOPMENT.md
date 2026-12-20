@@ -1,11 +1,7 @@
-# LightHead development evaluation
+# Development and evaluation
 
-Ordinary `vllm serve` does not require these scripts. The combined benchmark
-uses the public plugin and a developer-only reference mode with the same
-PyTorch sampler and precision contract, but the original FP16 Head. Batch
-Invariance, hidden-state tracing, per-token reference audits and streaming are
-not used in the timed benchmark. Model loading, qualification, graph capture,
-warmup, diagnostic RPCs and artifact serialization are outside timed generation.
+For ordinary vLLM serving, see [PLUGIN.md](PLUGIN.md). The commands below run
+controlled development measurements and correctness checks.
 
 ## Container (optional)
 
@@ -27,62 +23,63 @@ For cache-only evaluation, export `HF_HUB_OFFLINE=1` and
 `LIGHTHEAD_HF_LOCAL_ONLY=1` before starting Compose or inside the container.
 Use `LIGHTHEAD_PULL_POLICY=never` before starting Compose to prohibit image pulls.
 
-## Reference settings
-
-Each evaluation command is independent of the serving Quick Start. Install the
-package in the matching GPU environment and pass `--assume-rn` (or explicitly
-export `USE_LIGHTHEAD=1`). No previous shell exports are
-required. The worker clears inherited LightHead and Batch Invariance overrides
-and applies the following settings before importing vLLM:
-
-- `VLLM_PLUGINS=lighthead`, `LIGHTHEAD_ENABLED=1`, `USE_LIGHTHEAD=1`, `VLLM_USE_FLASHINFER_SAMPLER=0`, `CUBLAS_WORKSPACE_CONFIG=:4096:8`, `VLLM_MARLIN_USE_ATOMIC_ADD=0`, `VLLM_WORKER_MULTIPROC_METHOD=spawn`.
-- FP16, PP1, Marlin by default (`--linear-backend marlin`), native PyTorch sampling, synchronous scheduling (`--no-async-scheduling`), prefix caching (`--disable-prefix-caching`) and batch-sharded sampling (`--disable-batch-sharded-sampling`) disabled, FlashInfer autotune disabled, `generation_config=vllm`, FULL_DECODE_ONLY CUDA graphs. Batch Invariance is disabled.
-- GPU memory utilization 0.60, KV cache 4 GiB, per-engine max sequences and capture sizes determined by requested C; temperature 0.6, top-k 20, top-p 0.95, seed capacity 32 and explicit request seeds. Context length, input/output length, repeats and waves are controlled by CLI arguments.
-- Model IDs are resolved once by the controller to a standard Hugging Face cache snapshot before offline workers start. Local checkpoint paths also work. Missing model files are downloaded if needed; `HF_HUB_OFFLINE=1` or `LIGHTHEAD_HF_LOCAL_ONLY=1` requires a complete cached snapshot. `MODEL_REVISION` optionally selects a revision (default `main`). Runtime weight-statistics `.pt` assets and Native startup records are created automatically under `LIGHTHEAD_CACHE_DIR` (default `~/.cache/lighthead` or `$XDG_CACHE_HOME/lighthead`). No manual asset preparation or prior run is required for the public evaluation scripts.
-
-These settings apply to both Stock and LightHead in Benchmark and Demo, and to
-the Native reference in Same-state verification. The normal serving path does
-not inherit the experimental reproducibility-only settings.
-
-## Combined E2E benchmark
+## Benchmark
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python3 scripts/benchmark_speed.py \
-  --model JunHowie/Qwen3-8B-GPTQ-Int4 --assume-rn --out runs/e2e_tp1 --tp 1 \
+  --model JunHowie/Qwen3-8B-GPTQ-Int4 --out runs/e2e_tp1 --tp 1 \
   --batch-sizes 1 2 4 8 16 --max-model-len 1024 --waves 4 --output-len 512
 
 CUDA_VISIBLE_DEVICES=0,1 python3 scripts/benchmark_speed.py \
-  --model JunHowie/Qwen3-8B-GPTQ-Int4 --assume-rn --out runs/e2e_tp2 --tp 2 \
+  --model JunHowie/Qwen3-8B-GPTQ-Int4 --out runs/e2e_tp2 --tp 2 \
   --batch-sizes 1 2 4 8 16 --max-model-len 1024 --waves 4 --output-len 512
-
-cat runs/e2e_tp1/summary.csv
-cat runs/e2e_tp2/summary.csv
 ```
 
-By default one Stock engine and one LightHead engine are started per TP setting
-and reused across all C values. Each case has its own warmup and counter reset.
-`--per-c-engine` restores separate engines for controlled comparisons, which
-also restores the earlier per-C engine capacity and TP2 capacity policy.
-`--stock-repeats 2` checks observed Stock repeatability. The default workload is
-staggered-length offline generation, not a continuous-arrival HTTP load test.
-Use `--fixed-m` for equal output budgets. Each output directory must be new.
+Model IDs and local checkpoint paths are accepted. The controller resolves the
+model once through the standard Hugging Face cache. Set `MODEL_REVISION` to
+select a model revision, and `HF_HUB_OFFLINE=1` or `LIGHTHEAD_HF_LOCAL_ONLY=1`
+to require a complete cached snapshot.
 
-The generated token IDs and decoded texts from the timed generation are saved
-and compared without running the model again. `summary.csv` combines throughput,
-relative gain, positional token agreement, exact sequence/text agreement, and
-fast-path coverage status. The detailed `speed.csv`, `accuracy.csv`, `status.csv`,
-`token_comparison.json`, per-case diagnostics and engine logs remain available.
-The baseline is the first Stock repeat for each C. An E2E mismatch does not
-invalidate measured throughput or prove a Head error. `--require-match` makes
-an observed mismatch or incomplete fast-path coverage exit with code 2; without
-it, a successfully measured run exits 0 and records the comparison status.
-The final table and `summary.csv` report `MATCH` or `UNMATCH` for each LightHead
-repeat against Stock run 1, based on token IDs and decoded text. The aggregate
-diagnostic status remains in `status.csv` and `summary.csv` (`diagnostic_status`),
-including `MATCH_NO_STOCK_REPEAT` (observed equality without baseline repeats),
-`STOCK_NONDETERMINISTIC`, and `INCOMPLETE`. Strict exit checks are unchanged.
+One Stock and one LightHead engine are reused across concurrency settings by
+default. Use `--per-c-engine` to isolate each case and restore the older
+per-C capacity policy. Default output lengths are staggered, so the workload
+tests shrinking batches. Use `--fixed-m` for equal output lengths and exact
+capture shapes, or `--head-shapes` to specify them explicitly. The default
+`--max-m` is the largest requested concurrency. Choose a fresh output
+directory for each invocation.
+
+### Reference settings
+
+The current benchmark defaults to checkpoint-native FP16/BF16
+(`--dtype auto`), automatic vLLM linear backend (`--linear-backend auto`),
+one measured wave and one repeat per arm. It uses the controlled reference
+profile for both engines: PP1, native PyTorch sampling, synchronous scheduling,
+disabled prefix caching and batch-sharded sampling, disabled Batch Invariance
+and FlashInfer sampling, and FULL_DECODE_ONLY CUDA graphs. Defaults include
+GPU memory utilization 0.60, a 4 GiB KV cache, temperature 0.6, top-k 20,
+top-p 0.95 and explicit request seeds. Use the exact same checkpoint, dtype,
+backend and workload in paired arms.
+
+The controller clears inherited LightHead and reproducibility settings and
+configures both engines. Performance mode accepts the RN assumptions by
+default; strict requires explicit `--assume-rn`. Ordinary serving retains
+its independent sampler/scheduling settings.
+
+The original published benchmark selected FP16 and Marlin explicitly and
+disabled multiprocessing. Startup, warmup, diagnostics, loading and
+qualification are outside measured generation time.
 
 ### Controlled Qrita comparison (TP1)
+
+```bash
+VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 \
+python3 scripts/benchmark_speed.py \
+  --model JunHowie/Qwen3-8B-GPTQ-Int4 --tp 1 --dtype half \
+  --linear-backend marlin --compare-qrita --batch-sizes 1 2 4 8 16 \
+  --input-len 128 --output-len 512 --max-model-len 1024 --waves 4 \
+  --stock-repeats 3 --speed-repeats 3 --assume-rn \
+  --out runs/qrita_tp1
+```
 
 Add `--compare-qrita` to the combined benchmark and set
 `VLLM_ENABLE_V1_MULTIPROCESSING=0` for all three arms. The Qrita arm runs in its
@@ -110,10 +107,11 @@ or thermal drift may affect sequential measurements.
 
 ### Reported TP1 results
 
-The current README reports the three-arm benchmark, with three timed
+The README reports the DGX Spark and L40S three-arm benchmarks, with three timed
 runs per configuration (arithmetic mean throughput). The Qrita-enabled arm
 uses the standard Qrita sampler for this controlled profile, not unrestricted
-default serving settings. The equality reference is vLLM w/o Qrita.
+default serving settings. The equality reference is vLLM w/o Qrita. The table below contains the L40S
+results. See the [README](../README.md#performance-and-correctness) for DGX Spark.
 
 | C | vLLM w/o Qrita (tok/s) | vLLM w/ Qrita (tok/s) | LightHead (tok/s) | Gain vs. Qrita | Gain w/o Qrita | LightHead token agreement | Exact sequences |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -130,136 +128,42 @@ sequences). These are repeated comparisons, not unique prompts. The three-arm
 gains use mean throughput, whereas the per-repeat summary uses Stock run 1.
 Qrita token equality was not evaluated as a correctness criterion.
 
+Earlier per-repeat and shared-workspace results (including observed mismatches
+in older multiprocessing runs) are preserved in
+[TP1 research results](research/TP1.md#historical-tp1-results).
 
-The earlier private-workspace README table reported a TP1 speed-mode experiment with
-`VLLM_ENABLE_V1_MULTIPROCESSING=0` and Batch Invariance disabled. The fast
-cuBLASLt path and dynamic capacity selection are retained. The reported
-command used the same core workload settings, with three requested Vanilla and
-LightHead repeats. All displayed LightHead runs matched Vanilla run 1.
+## Benchmark results
 
-| C | Repeat | Vanilla tok/s | LightHead tok/s | Gain | Token agreement | Exact texts |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 1 | 123.57 | 141.35 | +14.38% | 100.00% | 4/4 |
-| 1 | 2 | 123.57 | 141.56 | +14.55% | 100.00% | 4/4 |
-| 1 | 3 | 123.57 | 141.28 | +14.33% | 100.00% | 4/4 |
-| 2 | 1 | 181.14 | 210.46 | +16.18% | 100.00% | 8/8 |
-| 2 | 2 | 181.14 | 210.94 | +16.45% | 100.00% | 8/8 |
-| 2 | 3 | 181.14 | 210.59 | +16.25% | 100.00% | 8/8 |
-| 4 | 1 | 296.02 | 345.80 | +16.82% | 100.00% | 16/16 |
-| 4 | 2 | 296.02 | 346.40 | +17.02% | 100.00% | 16/16 |
-| 4 | 3 | 296.02 | 345.82 | +16.82% | 100.00% | 16/16 |
-| 8 | 1 | 520.71 | 608.87 | +16.93% | 100.00% | 32/32 |
-| 8 | 2 | 520.71 | 609.98 | +17.14% | 100.00% | 32/32 |
-| 8 | 3 | 520.71 | 609.16 | +16.99% | 100.00% | 32/32 |
-| 16 | 1 | 935.26 | 1094.54 | +17.03% | 100.00% | 64/64 |
-| 16 | 2 | 935.26 | 1095.20 | +17.10% | 100.00% | 64/64 |
-| 16 | 3 | 935.26 | 1093.77 | +16.95% | 100.00% | 64/64 |
+| Artifact | Purpose |
+|---|---|
+| `summary.csv` | Throughput, relative gain, token/sequence agreement and coverage |
+| `speed.csv` | Measured throughput for each repeat |
+| `accuracy.csv`, `token_comparison.json`, `status.csv` | Observed comparisons and diagnostic status |
+| `fallback_summary.csv`, `fallback.json` | Coverage and fallback routes |
+| `fallback_by_shape.csv` | Actual M, capture M, padded steps/rows and route counts |
+| `startup.json`, `result.json`, worker logs | Qualification, memory, per-rank and engine details |
+| `qrita_comparison.csv` | Mean throughput across three-arm repeats when Qrita is enabled |
 
-All 15 displayed comparisons matched, totaling 372/372 exact sequences
-(counting repeated workloads). The earlier README throughput was the arithmetic mean of
-three displayed LightHead rates per C, with gain computed from the mean and
-first Vanilla rate; rounding can differ slightly from the displayed per-run
-gains. The maximum individual reported gain is +17.14%. The supplied table
-does not show the separate Vanilla repeat comparisons, full manifests, or logs.
-This is observed E2E agreement, not a universal determinism guarantee.
+The timed runs save token IDs and decoded text so independent E2E agreement
+can be checked without another model run. The baseline is Stock run 1 for
+each C. Add `--stock-repeats 2` to observe Stock repeatability, and
+`--require-match` to exit 2 on a mismatch or incomplete fast-path coverage.
+An otherwise completed timing run can report a mismatch and still have
+valid throughput. Inspect the diagnostic status (`MATCH_OBSERVED`, `MATCH_NO_STOCK_REPEAT`,
+`STOCK_NONDETERMINISTIC`, `MISMATCH`, `INCOMPLETE`) and
+compare same hidden states to investigate head correctness.
 
-### Default shared-workspace TP1 results
+Coverage counts actual output rows. The historical compact-fast metric
+excludes TP1 native-sampler rescue even though it avoids a dense head.
+`dense_head_pct_of_attempted` counts only rows using a full head, including
+local dense rescue. Unattempted tokens are reported separately; M=0 scheduler
+bypasses count steps. TP1 reports head rejection, split ties and sampler
+rejection separately; TP2 legacy uses a global route. Rank-local candidate
+counters must not be interpreted as independent generated tokens.
+`padding_rows` counts dummy computation; padded rows do not count as outputs.
+A matching run with all fallbacks does not establish acceleration.
 
-Three timed repeats per C under the same dynamic reference settings as above,
-using shared workspace. The previous README reported the mean shared rates.
-All 372/372 sequences matched the first Vanilla run; the private comparison
-also matched 372/372 sequences. These E2E results are separate from the earlier
-private-workspace same-state audit.
-
-| C | Shared Vanilla tok/s | Shared LightHead tok/s (three repeats) | Private LightHead tok/s (three repeats) |
-|---:|---:|---|---|
-| 1 | 123.55 | 141.08, 141.17, 141.27 | 141.30, 141.49, 141.18 |
-| 2 | 181.23 | 210.25, 210.24, 210.27 | 210.47, 210.70, 210.35 |
-| 4 | 295.84 | 346.12, 345.73, 345.65 | 345.65, 346.21, 345.76 |
-| 8 | 517.92 | 609.20, 608.82, 608.72 | 609.10, 609.52, 608.99 |
-| 16 | 930.82 | 1094.88, 1094.28, 1094.06 | 1095.29, 1094.96, 1094.71 |
-
-The reported rates are rounded terminal outputs, not raw CSV values.
-
-A separate fixed-M test (C=1,2,4,8,16,32,64; 128 output tokens, two waves,
-max M=64) matched all 32,512 token positions in each workspace mode.
-Additional allocated bytes: 3,671,598,080 private vs 3,408,617,984 shared;
-additional reserved bytes: 10,653,532,160 vs 9,181,331,456. These are allocator
-measurements for the initialized engine, not measured KV cache savings.
-
-### Earlier experiments with multiprocessing enabled
-
-The previous README table reported single-run speed-mode measurements and
-separate same-state verification of their saved workload. The independently
-generated token/text results from those timed runs were:
-
-| C | Token agreement | Exact texts |
-|---:|---:|---:|
-| 1 | 100.00% | 4/4 |
-| 2 | 100.00% | 8/8 |
-| 4 | 100.00% | 16/16 |
-| 8 | 98.44% | 30/32 |
-| 16 | 100.00% | 64/64 |
-
-A subsequent reported five-repeat speed-mode measurement yielded the following
-results. Each row compares against the same first Vanilla baseline for its C.
-These measurements are separate from the earlier single-run speed results;
-they are not additional same-state verification runs.
-
-| C | Repeat | Vanilla tok/s | LightHead tok/s | Gain | Token agreement | Exact texts |
-|---:|---:|---:|---:|---:|---:|---:|
-| 8 | 1 | 517.41 | 593.74 | +14.75% | 96.72% | 31/32 |
-| 8 | 2 | 517.41 | 592.17 | +14.45% | 99.67% | 31/32 |
-| 8 | 3 | 517.41 | 592.87 | +14.58% | 100.00% | 32/32 |
-| 8 | 4 | 517.41 | 593.45 | +14.69% | 100.00% | 32/32 |
-| 8 | 5 | 517.41 | 591.68 | +14.35% | 100.00% | 32/32 |
-| 16 | 1 | 934.17 | 1070.43 | +14.59% | 96.82% | 59/64 |
-| 16 | 2 | 934.17 | 1068.45 | +14.37% | 98.01% | 61/64 |
-| 16 | 3 | 934.17 | 1069.92 | +14.53% | 98.01% | 61/64 |
-| 16 | 4 | 934.17 | 1070.91 | +14.64% | 98.01% | 61/64 |
-| 16 | 5 | 934.17 | 1068.15 | +14.34% | 97.89% | 62/64 |
-
-Mean reported gain: +14.56% (C=8), +14.49% (C=16). Exact text agreement
-across the five repeats: 158/160 (98.75%) and 304/320 (95.00%), respectively.
-These comparisons share a baseline and are not independent statistical trials.
-The supplied repeat table does not establish Vanilla-to-Vanilla repeatability
-or the cause of any first divergence. Full run manifests and logs were not
-provided with these reported results.
-
-The separate speed-mode same-state run with `--audit-head` reported:
-
-| C | Matched/checked tokens | Fast tokens | Exact sequences | Audit |
-|---:|---:|---:|---:|---|
-| 1 | 2048/2048 | 2041 | 4/4 | PASS |
-| 2 | 3072/3072 | 3058 | 8/8 | PASS |
-| 4 | 5120/5120 | 5083 | 16/16 | PASS |
-| 8 | 9216/9216 | 9111 | 32/32 | PASS |
-| 16 | 17408/17408 | 17204 | 64/64 | PASS |
-| Total | 36864/36864 | 36497 | 124/124 | PASS |
-
-This is observed same-input numerical and sampling evidence, not a guarantee
-of independent E2E text equality. The two evaluations address different properties.
-
-### Benchmark and detailed audit
-
-The benchmark uses the qualified cuBLASLt backend with dynamic candidate capacity.
-Use `--fixed-m` and `--per-c-engine` for fixed-length or isolated-engine tests,
-`--vanilla-repeats` for baseline repeatability and `--require-match` for a strict
-exit status. The default benchmark reports throughput and observed E2E equality
-without requiring E2E equality for a successful timing run.
-
-`--audit-head` on `verify_same_state.py` runs an untimed TP1 audit of bounds,
-seed values, containment, retained FP16 bits, filtered logits and token/route
-checks on attempted steps. It aborts on discrepancy and writes `mismatch.pt`.
-Check `diagnostics.json` for selected capacities, qualification and coverage.
-
-Recompare saved artifacts without GPU execution:
-
-```bash
-python3 scripts/verify_sequences.py --from-run runs/e2e_tp1
-```
-
-## Separate correctness diagnostics
+## Correctness diagnostics
 
 `verify_same_state.py` checks the original Native Head and LightHead on identical
 live hidden states and sampling inputs. This is a diagnostic, not a throughput
@@ -271,7 +175,201 @@ CUDA_VISIBLE_DEVICES=0 python3 scripts/verify_same_state.py \
   --tp 1 --batch-sizes 16 --max-model-len 1024 --waves 4 --output-len 512
 ```
 
-## English streaming demo
+To reuse the exact source benchmark configuration and run same-state checks:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python3 scripts/verify_same_state.py \
+  --from-run runs/e2e_tp1 --out runs/audit_tp1 --assume-rn
+```
+
+Use `--audit-head` for the detailed TP1 audit of bounds, seed values,
+containment, retained native logit bits, filtered logits and token/route checks.
+It automatically selects strict mode, aborts on discrepancy and writes
+`mismatch.pt`. Check `diagnostics.json` for capacities, qualification and coverage. TP2 supports same-state native sampling checks without that flag; the
+[TP2 query shadow](research/TP2.md#same-state-query-shadow) adds route,
+candidate and packet diagnostics. Compare unpadded exact M when testing
+bitwise consistency with stock.
+
+Recompare saved artifacts without GPU execution:
+
+```bash
+python3 scripts/verify_sequences.py --from-run runs/e2e_tp1
+```
+
+Use `scripts/trace_divergence.py --help` for token divergence tracing.
+Separate verification and instrumented profiling from measured throughput.
+
+## Model validation
+
+See [MODELS.md](MODELS.md) for runtime eligibility and current validation status.
+The following are test recipes; new model/GPU combinations need verification.
+
+### Qwen MoE / medium-size MoE
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py --model /models/moe-checkpoint --out runs/moe_tp1 \
+  --tp 1 --dtype half --assume-rn --batch-sizes 1 2 4 8 16 32 64 \
+  --max-m 64 --max-model-len 1024 --waves 2 --stock-repeats 1 --speed-repeats 1
+
+CUDA_VISIBLE_DEVICES=0 python scripts/verify_same_state.py \
+  --from-run runs/moe_tp1 --out runs/moe_tp1_same_state --assume-rn
+```
+
+For TP2, use two GPUs, `--tp 2` and a different output directory. Ordinary
+progressive TP2 benchmarks select `direct_fused_global` by default; use the
+same settings for the separate same-state verification.
+
+### Tied weights, BF16 and large M
+
+Test a tied FP16 checkpoint (and then BF16 on the same checkpoint):
+
+```bash
+for DTYPE in half bfloat16; do
+  VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 \
+  python3 scripts/benchmark_speed.py --model Qwen/Qwen3-0.6B \
+    --dtype "$DTYPE" --assume-rn --tp 1 --batch-sizes 1 2 4 8 16 \
+    --max-model-len 1024 --output-len 128 --waves 1 \
+    --out "runs/tied_${DTYPE}"
+  CUDA_VISIBLE_DEVICES=0 python3 scripts/verify_same_state.py \
+    --from-run "runs/tied_${DTYPE}" --out "runs/audit_tied_${DTYPE}" \
+    --assume-rn --audit-head
+done
+```
+
+Test large exact decode shapes independently of BF16/tied coverage:
+
+```bash
+VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 \
+python3 scripts/benchmark_speed.py --model JunHowie/Qwen3-8B-GPTQ-Int4 \
+  --dtype half --assume-rn --tp 1 --max-m 64 --head-shapes 32 64 \
+  --batch-sizes 32 64 --fixed-m --max-model-len 1024 \
+  --output-len 128 --waves 1 --out runs/large_m_tp1
+CUDA_VISIBLE_DEVICES=0 python3 scripts/verify_same_state.py \
+  --from-run runs/large_m_tp1 --out runs/audit_large_m_tp1 \
+  --assume-rn --audit-head
+```
+
+The fixed-output-length workload is deliberate: it isolates the requested
+exact M. Staggered TP1 performance requests use larger qualified captures;
+strict and TP2 can bypass unlisted shapes. To test exact intermediate shapes,
+include all M you want qualified and budget GPU memory accordingly. For TP2 FP16, use `--tp 2`, two visible GPUs and
+omit `--audit-head` (the TP1-only detailed audit); same-state native sampling
+verification is available without that flag.
+
+### Gemma 4 / Qwen3.8 / Qwen4
+
+For Gemma 4 TP1 BF16 on a 48 GiB GPU:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py \
+  --model InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 \
+  --dtype bfloat16 --tp 1 --batch-sizes 1 16 --max-m 16 \
+  --head-shapes $(seq 1 16) --input-len 128 --output-len 128 \
+  --waves 1 --warmup-output-len 64 --max-model-len 1024 \
+  --stock-repeats 2 --speed-repeats 1 --assume-rn \
+  --out runs/gemma4_tp1_bf16
+
+CUDA_VISIBLE_DEVICES=0 python scripts/verify_same_state.py \
+  --from-run runs/gemma4_tp1_bf16 --out runs/gemma4_tp1_bf16_same_state --assume-rn
+```
+
+For TP2 BF16, use the FP8-dynamic checkpoint (the G64 GPTQ checkpoint
+has a stock Marlin TP2 loading limitation described in [MODELS.md](MODELS.md)):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python scripts/benchmark_speed.py \
+  --model RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic \
+  --linear-backend auto \
+  --tp 2 --dtype bfloat16 --batch-sizes 1 16 --max-m 16 \
+  --head-shapes $(seq 1 16) --progressive-base-bits 7 \
+  --tp2-query-fallback --tp2-query-mode direct_fused_global \
+  --input-len 128 --output-len 128 --waves 1 --max-model-len 1024 \
+  --stock-repeats 1 --speed-repeats 1 --assume-rn \
+  --out runs/gemma4_tp2_bf16
+
+CUDA_VISIBLE_DEVICES=0,1 python scripts/verify_same_state.py \
+  --from-run runs/gemma4_tp2_bf16 --assume-rn \
+  --out runs/gemma4_tp2_bf16_same_state
+```
+
+For Qwen3.8/Qwen4, replace the model ID and choose its supported native dtype.
+Begin with the default coarse INT5 path unless the
+[coarse-setting pilot](research/TP1.md#coarse-screening-pilot) suggests
+testing other options. Add `--trust-remote-code` if required for the
+trusted checkpoint tokenizer. These model-specific commands require real
+GPU validation. Check `fallback_summary.csv`, `accuracy.csv`, and startup logs
+before extending concurrency.
+
+## Diagnostics and profiling
+
+Use `--tp-profile` on a separate run to measure GPU stage timings; the
+instrumentation changes launch and scheduling overhead.
+Use `scripts/summarize_tp1_profile.py` or `scripts/summarize_tp2_profile.py`
+on the result directory. The [TP1](research/TP1.md) and [TP2](research/TP2.md)
+research guides describe candidate, timing and memory diagnostics. The
+ordinary benchmark should be run without timing instrumentation.
+
+### TP2 startup diagnostics
+
+Use this when the first run of a new Native shape is much slower than a
+subsequent run. This is an opt-in diagnostic, not a performance optimization.
+It does not insert GPU events into a Head CUDA Graph, enable stage-count
+kernels, or change screening, rescore, threshold or sampling policy.
+
+Create a fresh Native settings cache, then reuse it verbatim:
+
+```bash
+mkdir -p runs
+BASE=$(mktemp -d runs/gemma4_tp2_startup_XXXXXX)
+for phase in cold warm; do
+  CUDA_VISIBLE_DEVICES=0,1 python scripts/benchmark_speed.py \
+    --model RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic \
+    --linear-backend auto --tp 2 --dtype bfloat16 \
+    --batch-sizes 32 64 --max-m 64 --head-shapes $(seq 1 16) 32 64 \
+    --progressive-base-bits 7 --tp2-query-fallback \
+    --tp2-query-mode direct_fused_global --fixed-m \
+    --input-len 128 --output-len 128 --waves 1 --max-model-len 1024 \
+    --stock-repeats 1 --speed-repeats 1 --assume-rn \
+    --startup-diagnostics --native-cache-dir "$BASE/native" \
+    --out "$BASE/$phase" || break
+done
+python scripts/summarize_startup_diagnostics.py "$BASE/cold" "$BASE/warm"
+```
+
+The isolated directory is for Native qualification records only. The default
+asset cache, model cache and existing Native cache are not deleted. Check the
+actual `native_fresh_ms` and `native_cache_hit_ms` columns, not just the run
+names. Source changes can invalidate previously qualified records.
+
+Outputs per run:
+
+- `speed.csv`, `fallback_summary.csv`: normal E2E measures with the monitor on.
+- `startup_waves.csv`: every warmup and measured wave; per-rank Python-level
+  execute and Graph replay calls.
+- `startup_memory.csv`: per-rank allocator and device memory snapshots, Native
+  record SHA256/capacity, fresh/hit status, and timestamps.
+- `startup_stages.csv`: Native qualification and individual Shape startup
+  durations, memory deltas, allocator retry/OOM deltas.
+- `startup_gpu_waves.csv`: GPU clock, memory clock, temperature, power,
+  utilization and device-memory min/mean/max during each wave.
+- `engines/<mode>/gpu_telemetry.csv` (or the per-C worker directory):
+  raw nvidia-smi samples at nominal 250 ms over the entire run.
+- `startup_phases.jsonl`, `startup_rank*.jsonl`, `graph_log.txt` inside the
+  engine directory: raw driver phases, worker snapshots and relevant vLLM log
+  lines. GPU telemetry errors are recorded separately; the benchmark can still
+  complete if nvidia-smi is missing or unsupported.
+
+Replay counts are successful Python calls grouped by caller module, not GPU
+trace events, and do not see direct C++ or other graph launch mechanisms.
+Zero counts alone cannot establish that vLLM was running eager. Device index
+in nvidia-smi is physical; use UUIDs to associate it with CUDA rank snapshots.
+Telemetry is sampled, not a kernel profiler; short intervals can have no
+samples. Diagnostics add Python bookkeeping and external polling, so repeat
+normal throughput measurements separately if necessary. This experiment
+does not reset driver, OS, compiler or model caches; only Native cache state
+is deliberately varied.
+
+## Demo
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python3 scripts/demo_match.py \
@@ -284,59 +382,11 @@ Generation time is a reference value including streaming overhead and excludes
 startup and warmup. Use `--prompts prompts.json` to supply a JSON list of custom
 prompt strings.
 
-## Historical research audit
+## Research tools
 
-`lighthead evaluate` supports independent quantization ablations:
-
-```bash
-lighthead evaluate MODEL runs/int3-l4 --target head --method lighthead stock \
-  --assume-rn --base-bits 3 --quant-objective l4 --no-activation-weighting
-```
-
-- `--base-bits {3,4,5,6,7}` selects the base bit width. `--residual-stages {2,3}` selects the number of 1-bit refinements.
-- `--quant-objective {l2,l3,l4,maxabs}` selects the base-scale fitting objective. `--no-activation-weighting` uses a uniform fitting proxy in place of RMSNorm weights. `--no-diagonal-scaling` uses the identity diagonal in the screening bound.
-- Runtime screening uses L2. For initial-bound diagnostics, `lighthead ablation joint` accepts `--holder-steps 32 --holder-residual-norms 2 3 4` and reports alternatives with dual activation norms alongside the L2 baseline.
-
-`lighthead evaluate`, `lighthead benchmark`, `lighthead trace`, `lighthead tune`,
-`lighthead dispatch`, and `scripts/evaluate.sh` retain the original native and
-per-step audit/accuracy and dispatch/tuning pipeline. Their strict evidence
-gates are unchanged; they are not called by the public startup. The old
-`configure`, `export-plugin`, and `serve` commands remain for reproducing
-legacy audited profiles. Those commands are no longer the default deployment
-procedure. The old E2E audit checks candidate bounds and same-input FP16/sampler
-agreement, whereas the combined benchmark compares generated sequences across runs. They address different properties.
-
-```bash
-bash scripts/evaluate.sh JunHowie/Qwen3-8B-GPTQ-Int4 runs/research_audit \
-  --tp 1 --target e2e --metric all --method stock lighthead \
-  --dynamic-m --batch-sizes 1 2 4 8 16 --assume-rn
-```
-
-Persistent Native/E2E evidence must be regenerated when the source fingerprint changes; existing compatible model assets can be reused. Public startup stores a separate Native cache and does not
-publish fake E2E audit results.
-
-
-### Explicit shared-workspace A/B test
-
-Install the package, use the same GPU and model cache, and compare the two
-workspace modes with identical workloads and captured shapes. For example:
-
-```bash
-for WORKSPACE in private shared; do
-  VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 \
-  python3 scripts/benchmark_speed.py \
-    --model JunHowie/Qwen3-8B-GPTQ-Int4 --assume-rn --tp 1 \
-    --workspace "$WORKSPACE" --max-m 64 \
-    --batch-sizes 1 2 4 8 16 32 64 --fixed-m \
-    --max-model-len 1024 --input-len 128 --output-len 128 --waves 2 \
-    --out "runs/workspace_${WORKSPACE}"
-done
-```
-
-Compare `summary.csv` for throughput, E2E agreement and additional allocator
-bytes. With a reused engine, the memory figures describe the same initialized
-engine for every C, not a per-C allocation. Per-rank details are in each
-case's `startup.json` and `result.json`. For a new backend or changes to scratch lifetimes, validate within-run M
-changes using a staggered M<=16 workload and `verify_same_state.py --audit-head`. Do not interpret fixed-length tests alone
-as proof that the scratch is safe across shape changes. For TP2, use two
-GPUs and omit the TP1-only `--audit-head` flag.
+Historical quantization, tuning and strict deployment-profile evaluations
+are documented in [TP1 research](research/TP1.md#legacy-research-tools),
+[TP2 research](research/TP2.md) and [split INT8](SPLIT_INT8.md).
+The [technical report](TECHNICAL_REPORT.md) and
+[directed bounds proof](bounds_directed_proof.md) explain the underlying
+numerical assumptions.
