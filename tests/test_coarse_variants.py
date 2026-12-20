@@ -11,12 +11,15 @@ class CoarseVariants(unittest.TestCase):
         self.assertEqual(head_variant(2), 'progressive_int5')
         self.assertEqual(head_variant(1, 6), 'progressive_int6')
         self.assertEqual(head_variant(1, 7), 'progressive_int7')
+        self.assertEqual(head_variant(2, 6), 'progressive_int6')
+        self.assertEqual(head_variant(2, 7), 'progressive_int7')
         self.assertEqual(head_variant(1, split_bits=8), 'int8_direct')
         self.assertEqual(head_variant(2, split_bits=5, mode='fused'), 'split_int8_high5_fused32')
 
     def test_invalid_combinations(self):
         for kw in (
-            dict(tp=2, progressive_bits=7),
+            dict(tp=2, progressive_bits=7, refinements=2),
+            dict(tp=2, progressive_bits=6, speculative=True),
             dict(tp=1, progressive_bits=7, speculative=True),
             dict(tp=1, progressive_bits=6, split_bits=8),
             dict(tp=1, progressive_bits=8),

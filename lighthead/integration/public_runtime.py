@@ -86,7 +86,7 @@ def options(tp, max_m=None, *, decode_widths=None):
     if query_fallback not in ('0','1'):raise ValueError('LIGHTHEAD_TP2_QUERY_FALLBACK must be 0 or 1')
     if query_fallback=='1':
         if tp!=2 or speculative or split_bits is not None:
-            raise ValueError('query fallback currently requires TP2 non-speculative progressive INT5')
+            raise ValueError('query fallback currently requires TP2 non-speculative three-stage progressive INT5/6/7')
         cfg['tp2_query_fallback']=True
     query_mode=os.getenv('LIGHTHEAD_TP2_QUERY_MODE','legacy')
     if query_mode not in ('legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global') or (query_mode!='legacy' and query_fallback!='1'):
@@ -340,7 +340,8 @@ def register():
                                  require_vocab_alignment=not (tp>1 and spec is not None and not developer))
         if tp>1:
             import torch,torch.distributed as dist
-            if getattr(getattr(self,'model_config',None),'dtype',None)==torch.bfloat16:reason=reason or 'BF16 sharded head not supported'
+            if getattr(getattr(self,'model_config',None),'dtype',None)==torch.bfloat16 and (tp!=2 or spec is not None or os.getenv('LIGHTHEAD_TP2_QUERY_FALLBACK')!='1'):
+                reason=reason or 'BF16 sharded head requires ordinary TP2 query fallback'
             from vllm.distributed import get_tp_group
             if spec is None and dist.get_world_size()!=2:
                 print('[LightHead] Stock only: TP2 needs two world ranks',flush=True);return original(self,*a,**kw)

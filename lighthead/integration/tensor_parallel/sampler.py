@@ -13,8 +13,9 @@ from .packet import encode
 from .wire import decode_into
 
 class DeferredSampler(BatchSampler):
-    def __init__(self,m,n,local_cap,device,topk,p,temp,fp64=False,sync_rows=None,graph=True,sync_allow_pad=False,dynamic=False,query_fallback=False,optimized_query=False):
-        super().__init__(m,n,2*local_cap,device,topk,p,temp,fp64,dynamic=dynamic)
+    def __init__(self,m,n,local_cap,device,topk,p,temp,fp64=False,sync_rows=None,graph=True,sync_allow_pad=False,dynamic=False,query_fallback=False,optimized_query=False,dtype=torch.float16,softcap=None):
+        super().__init__(m,n,2*local_cap,device,topk,p,temp,fp64,dynamic=dynamic,dtype=dtype)
+        self.native_dtype=dtype;self.softcap=softcap
         self.query_fallback=query_fallback
         self.optimized_query=optimized_query
         self.row_kind=torch.zeros(m,device=device,dtype=torch.int32) if query_fallback else None
@@ -22,7 +23,7 @@ class DeferredSampler(BatchSampler):
         if sync_rows is not None and (local_cap<topk or (not sync_allow_pad and local_cap!=topk) or sync_rows<m):raise ValueError("sync mode requires valid fixed-width wire")
         # Valid warm-up packet to compile candidate fallback safely (no duplicate IDs).
         ids=torch.arange(local_cap,device=device,dtype=torch.int32).expand(m,-1)
-        vals=torch.zeros((m,local_cap),device=device,dtype=torch.float16)
+        vals=torch.zeros((m,local_cap),device=device,dtype=dtype)
         good=torch.ones((),device=device,dtype=torch.bool)
         a=encode(ids,vals,good,n);b=encode(ids+n//2,vals,good,n)
         if sync_rows is not None:
@@ -39,10 +40,12 @@ class DeferredSampler(BatchSampler):
     def execute_deferred(self,if_body):
         self.keys=torch.empty((self.m,self.cap),device=self.packet.device,dtype=torch.int32)
         if self.sync_rows is None:
-            self.head_good=decode_into(self.packet,self.keys,self.scaled,self.n,self.local_cap)
+            self.head_good=decode_into(self.packet,self.keys,self.scaled,self.n,self.local_cap,dtype=self.native_dtype)
         else:
             from .sync_kernels import decode_sync
-            self.head_good,self.sync_ready=decode_sync(self.packet,self.keys,self.scaled,self.seeds,self.pos,self.n,self.local_cap,rank_major=self.sync_rank_major,topk=self.k,allow_pad=self.sync_allow_pad,params=(self.K,self.P,self.temperature) if self.dynamic else None,row_kind=self.row_kind)
+            self.head_good,self.sync_ready=decode_sync(self.packet,self.keys,self.scaled,self.seeds,self.pos,self.n,self.local_cap,rank_major=self.sync_rank_major,topk=self.k,allow_pad=self.sync_allow_pad,params=(self.K,self.P,self.temperature) if self.dynamic else None,row_kind=self.row_kind,dtype=self.native_dtype)
+        if self.softcap is not None:
+            self.scaled.copy_(self.softcap.compact(self.scaled.to(self.native_dtype),self.keys,self.n))
         self.certify_and_draw(self.keys,self.head_good)
         if self.query_fallback:
             self.finish_query_sampler(if_body)

@@ -159,7 +159,7 @@ for the EAGLE-3 draft adapter have yet to be measured.
 | `LIGHTHEAD_MODE` | `performance` | TP1 ordinary decode: pad missing M to a qualified capture. `strict`: exact-M only; TP>=2 and speculative serving use stock in strict mode. |
 | `LIGHTHEAD_MAX_M` | 16 for ordinary serving; automatic up to 128 for speculative serving | Maximum captured M. Ordinary serving supports up to 64. TP speculative target supports explicit opt-in up to 512 |
 | `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated captured shapes. Ordinary performance and strict use the same memory-conscious default: 1..16 plus 32, 64 and the configured maximum within the engine limit. Extra captures are opt-in. Speculative serving uses vLLM's decode widths |
-| `LIGHTHEAD_EXPERIMENTAL_BF16` | unset | Opt in to experimental BF16 head support (TP1 only) |
+| `LIGHTHEAD_EXPERIMENTAL_BF16` | unset | Opt in to experimental BF16 head support (TP1 / TP2 query fallback) |
 | `LIGHTHEAD_SHARE_WORKSPACE` | automatic (TP1 Lt: 1; TP2: 0) | Set 0 for private scratch or 1 for shared scratch |
 | `LIGHTHEAD_SEED_COUNT` | 32 | Initial certified seed geometry (not a request top-k limit) |
 | `LIGHTHEAD_CACHE_DIR` | `$XDG_CACHE_HOME/lighthead` or `~/.cache/lighthead` | Trusted local weight-statistics and Native startup cache |
@@ -230,7 +230,7 @@ The same quantization, projection and sampler eligibility checks still apply.
 Unsupported model classes/layouts bypass acceleration. TP1 and FP16 TP2 have
 implementation paths; both require GPU validation for tied weights.
 
-### BF16 (TP1 only)
+### Experimental BF16 (TP1 and TP2 query fallback)
 
 Use `--dtype bfloat16` on the benchmark. The worker opts in automatically and
 uses the same BF16 dtype in both engines. The cuBLASLt plans, actual tensor
@@ -248,14 +248,16 @@ subtraction rounding. Native RN/FP32 accumulation and the Humming operand
 contract remain assumptions. This is an experimental extension of the FP16
 proof, not an independently validated proof of arbitrary BF16 arithmetic.
 
-BF16 acceleration is available on the TP1 path. Serving requires
+BF16 acceleration is available on the TP1 path and ordinary TP2 query-fallback path. Serving requires
 `LIGHTHEAD_EXPERIMENTAL_BF16=1` and
 `torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False`
 in the worker. The plugin leaves that PyTorch setting to the serving
 environment. The reference benchmark sets it in both engines.
 
-The LightHead TP2 implementation requires FP16. A BF16 TP=2 engine starts
-with the original vLLM path and receives no LightHead acceleration.
+For BF16 TP2, enable `--tp2-query-fallback` with a three-stage progressive
+INT5/6/7 variant and native seed projection. The same 16-bit wire layout
+carries native BF16 bits rather than converting to FP16. Unsupported paths
+remain stock. See the TP2 example below.
 
 ### Decode batches above 16 rows
 
@@ -598,8 +600,8 @@ unchanged: the cutoff is lowered to the first representable raw logit
 with the same rounded softcap value, then the retained logits and dense
 fallback are transformed exactly as in the reviewed LogitsProcessor.
 The adapter is fingerprinted, and startup verifies the raw and
-transformed projection. Speculative and TP2 softcap acceleration remain
-unsupported. This is not a claim of end-to-end bitwise identity on MoE.
+transformed projection. Ordinary TP2 query fallback also supports this adapter; speculative
+softcap acceleration remains unsupported. This is not a claim of end-to-end bitwise identity on MoE.
 
 An initial BF16 evaluation on one 48 GiB GPU:
 
@@ -625,7 +627,7 @@ Inspect `fallback_summary.csv` and `accuracy.csv` (same hidden state) before
 increasing concurrency. The above model/GPU combination is not yet GPU-tested.
 
 The Qwen3.8-Flash-Next (`qwen4_exp`) and released Qwen4 MoE
-(`qwen4_moe`) configurations have an explicit TP1 adapter for the NVIDIA
+(`qwen4_moe`) configurations have an explicit TP1/TP2 adapter for the NVIDIA
 `Qwen4ExpForConditionalGeneration` / `Qwen4ExpForCausalLM` implementation.
 For these architectures the final hyper-connection mixer has no single
 `model.norm.weight`; use uniform channel-ranking weights instead. Bounds
@@ -635,8 +637,8 @@ classes, unchanged sampled-logit method, and native projection.
 Qwen4 MoE requires a vLLM build whose registry recognizes
 `Qwen4MoeForConditionalGeneration`; this does not remove the reviewed
 vLLM 0.34.0 runner/API requirement. A compatible build and real GPU
-validation are required before claiming runtime support. TP2 and
-speculative acceleration for the new Qwen families are not qualified.
+validation are required before claiming runtime support. Ordinary TP2 has a guarded experimental path; speculative acceleration
+for the new Qwen families remains disabled.
 
 
 To diagnose excessive Gemma 4 (or other TP1) candidate unions, pass
@@ -658,14 +660,53 @@ The candidate oracle found nearly ideal seed selection and negligible softcap
 widening, but many excess candidates from the residual interval. Compare
 `--progressive-base-bits 7` (INT7 with the existing three sign refinements)
 and `--split-int8-high-bits 8` (direct INT8, no residual pass) against default
-INT5. INT6/7 is ordinary TP1 only. BF16 direct INT8 uses BF16 Humming scales,
+INT5. INT6/7 with three residual planes also supports ordinary TP2. BF16 direct INT8 uses BF16 Humming scales,
 both exact and rounded dequantization envelopes, the same BF16 outward
 residual allowance and raw-domain softcap proof; BF16 split low digits,
-TP2, and speculative acceleration are not enabled by this change.
+and speculative direct INT8 are not enabled for BF16.
 Retain the default capacity, seed count, and sampling policy for comparison.
 Use ordinary unprofiled benchmarks for tok/s and then the candidate oracle
 separately if needed. These are experimental ablations, not a new default
 or GPU-validated speedup claim.
+
+
+#### TP2 Gemma 4 / Qwen3.8 / Qwen4 (experimental)
+
+No change to the default three-stage refinement or the TP1 pilot.
+For ordinary TP2, keep the real vocabulary shards, locally qualify native
+GEMMs, agree on dtype/softcap across ranks, and verify the actual model-state
+projection against each rank's native head before capture. For Gemma 4,
+widen the raw seed threshold before the global MAX reduction, send raw native
+16-bit scores, then apply the exact softcap to valid entries after decoding.
+The fixed wire width and the original query-local dense rescue are retained.
+The packet is value-top-k up to relaxed rounding and cutoff ties, not a
+strict identical-token guarantee. Same-state verification and the untimed
+query-shadow audit remain separate from the speed measurement.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python scripts/benchmark_speed.py \
+  --model InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 \
+  --tp 2 --dtype bfloat16 --batch-sizes 1 16 --max-m 16 \
+  --head-shapes $(seq 1 16) --progressive-base-bits 7 \
+  --tp2-query-fallback --tp2-query-mode direct_fused_global \
+  --input-len 128 --output-len 128 --waves 1 --max-model-len 1024 \
+  --stock-repeats 1 --speed-repeats 1 --assume-rn \
+  --out runs/gemma4_tp2_bf16
+
+CUDA_VISIBLE_DEVICES=0,1 python scripts/verify_same_state.py \
+  --from-run runs/gemma4_tp2_bf16 --assume-rn \
+  --out runs/gemma4_tp2_bf16_same_state
+```
+
+For a supported Qwen3.8/Qwen4 checkpoint, replace the model ID and choose
+its native supported dtype; start with the usual INT5 (remove
+`--progressive-base-bits 7`) unless the pilot suggests otherwise. For live
+dynamic serving use `LIGHTHEAD_TP2_QUERY_FALLBACK=1` and
+`LIGHTHEAD_TP2_QUERY_MODE=direct_fused` (global threshold is currently
+fixed-request diagnostic only). BF16 requires the explicit opt-in and
+disabled reduced-precision reduction. TP>=4, speculative decoding for these
+new families, and strict TP2 equivalence are not supported here. GPU
+execution and performance need validation on the target build/GPU.
 
 #### Lightweight TP1 coarse setting pilot (experimental)
 

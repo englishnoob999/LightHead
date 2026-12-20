@@ -10,6 +10,7 @@ import triton as tr
 import triton.language as tl
 
 from lighthead.bounds.screening.kernels import union_compact
+from .wire import wire_dtype
 from .query_fallback import (
     QueryFallbackPath, _emit, _union_packet, _dense_packet, _plan_primary,
     _plan_sparse, buckets,
@@ -50,32 +51,32 @@ def _list_keys(Seed,Terminal,Mask,row,j,count,N:tl.constexpr,S:tl.constexpr):
 @tr.jit
 def _pack_tiled_list(Seed,SeedValues,Terminal,Mask,V,K,Packet,row,count,
                      N:tl.constexpr,S:tl.constexpr,C:tl.constexpr,W:tl.constexpr,
-                     RANK:tl.constexpr,B:tl.constexpr):
+                     RANK:tl.constexpr,B:tl.constexpr,DT:tl.constexpr=tl.float16):
     j=tl.arange(0,B)
     keys,active=_list_keys(Seed,Terminal,Mask,row,j,count,N,S)
     sv=tl.load(SeedValues+row*S+j,j<S,0.)
     z=tl.load(V+row*C+j-S,(j>=S)&(j<S+count),0.)
-    _emit(Packet,row,keys,tl.where(j<S,sv,z),active,tl.load(K+row),2,N,W,RANK,B)
+    _emit(Packet,row,keys,tl.where(j<S,sv,z),active,tl.load(K+row),2,N,W,RANK,B,DT)
 
 
 @tr.jit
 def _tiled_packet(Seed,SeedValues,Terminal,Mask,V,Count,RowBad,K,Packet,
                   N:tl.constexpr,S:tl.constexpr,C:tl.constexpr,W:tl.constexpr,
-                  RANK:tl.constexpr,B:tl.constexpr,SMALL_B:tl.constexpr):
+                  RANK:tl.constexpr,B:tl.constexpr,SMALL_B:tl.constexpr,DT:tl.constexpr=tl.float16):
     row=tl.program_id(0);count=tl.load(Count+row)
     if (tl.load(Packet+row*(W+1))==0)&(tl.load(RowBad+row)==0)&(count>=0)&(count+S<=C):
         # Qwen-style lists are usually around 32..64 including seeds. Avoid
         # sorting 512 slots in the common case; large lists remain complete.
         if count+S<=SMALL_B:
-            _pack_tiled_list(Seed,SeedValues,Terminal,Mask,V,K,Packet,row,count,N,S,C,W,RANK,SMALL_B)
+            _pack_tiled_list(Seed,SeedValues,Terminal,Mask,V,K,Packet,row,count,N,S,C,W,RANK,SMALL_B,DT)
         else:
-            _pack_tiled_list(Seed,SeedValues,Terminal,Mask,V,K,Packet,row,count,N,S,C,W,RANK,B)
+            _pack_tiled_list(Seed,SeedValues,Terminal,Mask,V,K,Packet,row,count,N,S,C,W,RANK,B,DT)
 
 
 @tr.jit
 def _fused_short(X,Weight,Seed,SeedValues,Terminal,Mask,Count,RowBad,K,Force,Packet,
                  N:tl.constexpr,D:tl.constexpr,S:tl.constexpr,C:tl.constexpr,
-                 W:tl.constexpr,RANK:tl.constexpr,BD:tl.constexpr,T:tl.constexpr,B:tl.constexpr):
+                 W:tl.constexpr,RANK:tl.constexpr,BD:tl.constexpr,T:tl.constexpr,B:tl.constexpr,DT:tl.constexpr=tl.float16):
     row=tl.program_id(0);count=tl.load(Count+row)
     if (tl.load(Packet+row*(W+1))==0)&(tl.load(RowBad+row)==0)&(count>=0)&(count<=T)&(count+S<=C)&~tl.load(Force):
         u=tl.arange(0,T);d=tl.arange(0,BD);j=tl.arange(0,B)
@@ -92,7 +93,7 @@ def _fused_short(X,Weight,Seed,SeedValues,Terminal,Mask,Count,RowBad,K,Force,Pac
         # second kernel. Use a selection reduction, not an approximate sum
         # of candidate scores.
         z=tl.sum(tl.where(j[:,None]==(S+u[None,:]),dots[None,:],0.),axis=1)
-        _emit(Packet,row,keys,tl.where(j<S,sv,z),active,tl.load(K+row),4,N,W,RANK,B)
+        _emit(Packet,row,keys,tl.where(j<S,sv,z),active,tl.load(K+row),4,N,W,RANK,B,DT)
 
 
 @tr.jit
@@ -202,7 +203,7 @@ class OptimizedQueryFallbackPath(QueryFallbackPath):
         if not self.direct:
             def primary():
                 z=h.native_linear(x,self.gather(ids,ct,c,ub))
-                _union_packet[(m,)](ids,ct,z,s['mask'],row_bad,ub,k,packet,n,c,w,self.rank,tr.next_power_of_2(c),num_warps=4)
+                _union_packet[(m,)](ids,ct,z,s['mask'],row_bad,ub,k,packet,n,c,w,self.rank,tr.next_power_of_2(c),DT=wire_dtype(x.dtype),num_warps=4)
             flag=torch.empty((),device=dev,dtype=torch.bool)
             _plan_primary[(1,)](ct,ub,self.force,flag,c,num_warps=1)
             if_body(flag,primary)
@@ -214,7 +215,7 @@ class OptimizedQueryFallbackPath(QueryFallbackPath):
             t=self.short_tile
             _fused_short[(m,)](x,h.w,s['seed'],s['seed_values'],s['terminal_ids'],
                 s['mask'],s['terminal'],row_bad,k,self.force,packet,n,self.d,
-                self.seed_count,rc,w,self.rank,bd,t,tr.next_power_of_2(self.seed_count+t),
+                self.seed_count,rc,w,self.rank,bd,t,tr.next_power_of_2(self.seed_count+t),DT=wire_dtype(x.dtype),
                 num_warps=8 if bd*t>=8192 else 4,enable_fp_fusion=False)
 
         def tiled():
@@ -227,7 +228,7 @@ class OptimizedQueryFallbackPath(QueryFallbackPath):
                 num_warps=8 if bd*t>=8192 else 4,enable_fp_fusion=False)
             _tiled_packet[(m,)](s['seed'],s['seed_values'],s['terminal_ids'],s['mask'],
                 vals,s['terminal'],row_bad,k,packet,n,self.seed_count,rc,w,self.rank,
-                tr.next_power_of_2(rc),min(tr.next_power_of_2(rc),max(64,tr.next_power_of_2(self.seed_count+8))),num_warps=4)
+                tr.next_power_of_2(rc),min(tr.next_power_of_2(rc),max(64,tr.next_power_of_2(self.seed_count+8))),DT=wire_dtype(x.dtype),num_warps=4)
         flag=torch.empty((),device=dev,dtype=torch.bool)
         _plan_sparse[(1,)](packet,row_bad,s['counts'],self.force,flag,m,w,rc,mb,num_warps=1)
         if_body(flag,tiled)
@@ -244,7 +245,7 @@ class OptimizedQueryFallbackPath(QueryFallbackPath):
                 z=F.linear(x.index_select(0,rr),h.w)
                 valid=torch.isfinite(z).all(dim=1)
                 vals,idx=z.topk(w,dim=1)
-                _dense_packet[(b,)](idx,vals,valid,rr,count,k,packet,n,w,self.rank,tr.next_power_of_2(w),num_warps=4)
+                _dense_packet[(b,)](idx,vals,valid,rr,count,k,packet,n,w,self.rank,tr.next_power_of_2(w),DT=wire_dtype(x.dtype),num_warps=4)
             if_body(flags[i],dense)
         if self.query_events:self.query_events[3].record()
         _finish_query[(1,)](packet,self.force,ct,s['terminal'],row_bad,self.route,self.stats,m,w,mb,num_warps=1)

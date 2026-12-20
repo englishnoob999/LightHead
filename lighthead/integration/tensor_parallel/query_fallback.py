@@ -11,13 +11,14 @@ import triton as tr
 import triton.language as tl
 from lighthead.bounds.screening.kernels import union_compact
 from .path import LocalPath
+from .wire import wire_dtype
 
 
 @tr.jit
 def _emit(Packet, row, ids, vals, active, required, kind,
-          N:tl.constexpr, W:tl.constexpr, RANK:tl.constexpr, B:tl.constexpr):
+          N:tl.constexpr, W:tl.constexpr, RANK:tl.constexpr, B:tl.constexpr,DT:tl.constexpr=tl.float16):
     j=tl.arange(0,B)
-    v=vals.to(tl.float16)
+    v=vals.to(DT)
     f=v.to(tl.float32)
     valid=active&(ids>=0)&(ids<N)&(tl.abs(f)<float('inf'))
     pad=active&(ids==N)&(f==-float('inf'))
@@ -34,14 +35,14 @@ def _emit(Packet, row, ids, vals, active, required, kind,
         key=N-(order&0xffffffff)+RANK*N
         code=(order>>32).to(tl.int32)
         bits=tl.where((code&32768)!=0,code^32768,code^65535)&65535
-        payload=(tl.where(sent,key,2*N)<<16)|tl.where(sent,bits,64512).to(tl.int64)
+        payload=(tl.where(sent,key,2*N)<<16)|tl.where(sent,bits,65408 if DT==tl.bfloat16 else 64512).to(tl.int64)
         tl.store(Packet+row*(W+1),kind)
         tl.store(Packet+row*(W+1)+1+j,payload,j<W)
 
 
 @tr.jit
 def _union_packet(Ids, Count, Logits, Mask, RowBad, UnionBad, K, Packet,
-                  N:tl.constexpr,C:tl.constexpr,W:tl.constexpr,RANK:tl.constexpr,B:tl.constexpr):
+                  N:tl.constexpr,C:tl.constexpr,W:tl.constexpr,RANK:tl.constexpr,B:tl.constexpr,DT:tl.constexpr=tl.float16):
     r=tl.program_id(0)
     ct=tl.load(Count)
     if (tl.load(RowBad+r)==0)&(tl.load(UnionBad)==0)&(ct>0)&(ct<=C):
@@ -52,7 +53,7 @@ def _union_packet(Ids, Count, Logits, Mask, RowBad, UnionBad, K, Packet,
         # Invalid union IDs are not padding: reject this row.
         keys=tl.where(keep,ids,tl.where(active&~valid,-1,N))
         v=tl.load(Logits+r*C+j,keep,-float('inf'))
-        _emit(Packet,r,keys,v,j<C,tl.load(K+r),1,N,W,RANK,B)
+        _emit(Packet,r,keys,v,j<C,tl.load(K+r),1,N,W,RANK,B,DT)
 
 
 @tr.jit
@@ -81,13 +82,13 @@ def _terminal_rescore(X, Weight, Seed, SeedValues, Terminal, Count, RowBad,
 @tr.jit
 def _terminal_packet(Keys, Values, Count, RowBad, K, Packet,
                      N:tl.constexpr,S:tl.constexpr,C:tl.constexpr,W:tl.constexpr,
-                     RANK:tl.constexpr,B:tl.constexpr):
+                     RANK:tl.constexpr,B:tl.constexpr,DT:tl.constexpr=tl.float16):
     r=tl.program_id(0);count=tl.load(Count+r)
     if (tl.load(Packet+r*(W+1))==0)&(tl.load(RowBad+r)==0)&(count>=0)&(count+S<=C):
         j=tl.arange(0,B);active=(j<C)&(j<count+S)
         ids=tl.load(Keys+r*C+j,active,N)
         vals=tl.load(Values+r*C+j,active,-float('inf'))
-        _emit(Packet,r,ids,vals,active,tl.load(K+r),2,N,W,RANK,B)
+        _emit(Packet,r,ids,vals,active,tl.load(K+r),2,N,W,RANK,B,DT)
 
 
 @tr.jit
@@ -99,7 +100,7 @@ def _dense_packet(Indices, Logits, Valid, Rows, Count, K, Packet,
         j=tl.arange(0,B)
         ids=tl.load(Indices+slot*W+j,j<W,N).to(tl.int32)
         vals=tl.load(Logits+slot*W+j,j<W,-float('inf'))
-        _emit(Packet,r,ids,vals,j<W,tl.load(K+r),3,N,W,RANK,B)
+        _emit(Packet,r,ids,vals,j<W,tl.load(K+r),3,N,W,RANK,B,DT)
 
 
 @tr.jit
@@ -171,7 +172,7 @@ class QueryFallbackPath(LocalPath):
         union_compact[(tr.cdiv(n,vb),)](s['mask'],ids,ct,ub,n,m,mb,c,vb,row_bad,0,num_warps=4)
         def primary():
             z=h.native_linear(x,self.gather(ids,ct,c,ub))
-            _union_packet[(m,)](ids,ct,z,s['mask'],row_bad,ub,k,packet,n,c,w,self.rank,tr.next_power_of_2(c),num_warps=4)
+            _union_packet[(m,)](ids,ct,z,s['mask'],row_bad,ub,k,packet,n,c,w,self.rank,tr.next_power_of_2(c),DT=wire_dtype(x.dtype),num_warps=4)
         if self.query_events:self.query_events[0].record()
         primary_flag=torch.empty((),device=dev,dtype=torch.bool)
         _plan_primary[(1,)](ct,ub,self.force,primary_flag,c,num_warps=1)
@@ -188,7 +189,7 @@ class QueryFallbackPath(LocalPath):
                 x,h.w,s['seed'],s['seed_values'],s['terminal_ids'],s['terminal'],
                 row_bad,s['mask'],packet,keys,values,n,self.d,self.seed_count,rc,w,
                 tr.next_power_of_2(self.d),min(128,rc),num_warps=4,enable_fp_fusion=False)
-            _terminal_packet[(m,)](keys,values,s['terminal'],row_bad,k,packet,n,self.seed_count,rc,w,self.rank,tr.next_power_of_2(rc),num_warps=4)
+            _terminal_packet[(m,)](keys,values,s['terminal'],row_bad,k,packet,n,self.seed_count,rc,w,self.rank,tr.next_power_of_2(rc),DT=wire_dtype(x.dtype),num_warps=4)
         retry_flag=torch.empty((),device=dev,dtype=torch.bool)
         _plan_sparse[(1,)](packet,row_bad,s['counts'],self.force,retry_flag,m,w,rc,mb,num_warps=1)
         if_body(retry_flag,sparse_rescue)
@@ -208,7 +209,7 @@ class QueryFallbackPath(LocalPath):
                 z=F.linear(x.index_select(0,rows),h.w)
                 valid=torch.isfinite(z).all(dim=1)
                 vals,idx=z.topk(w,dim=1)
-                _dense_packet[(b,)](idx,vals,valid,rows,count,k,packet,n,w,self.rank,tr.next_power_of_2(w),num_warps=4)
+                _dense_packet[(b,)](idx,vals,valid,rows,count,k,packet,n,w,self.rank,tr.next_power_of_2(w),DT=wire_dtype(x.dtype),num_warps=4)
             if_body(flags[i],dense)
         if self.query_events:self.query_events[3].record()
         # Explicit force/bypass must never publish a valid status, including

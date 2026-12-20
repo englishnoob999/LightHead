@@ -25,7 +25,7 @@ def attach(Packet, Seeds, Mapping, Positions, Indices, Out, Enabled,
 
 @tr.jit
 def unpack(Packet,Keys,Values,Seeds,Pos,Bad,NotReady,
-           N:tl.constexpr,K:tl.constexpr,M:tl.constexpr,B:tl.constexpr,RANK_MAJOR:tl.constexpr,TOPK:tl.constexpr,ALLOW_PAD:tl.constexpr,DYNAMIC:tl.constexpr=False, RowKind=None, QUERY:tl.constexpr=False):
+           N:tl.constexpr,K:tl.constexpr,M:tl.constexpr,B:tl.constexpr,RANK_MAJOR:tl.constexpr,TOPK:tl.constexpr,ALLOW_PAD:tl.constexpr,DYNAMIC:tl.constexpr=False, RowKind=None, QUERY:tl.constexpr=False,DT:tl.constexpr=tl.float16):
     r=tl.program_id(0);j=tl.arange(0,B);w=K+4+(3 if DYNAMIC else 0)
     if RANK_MAJOR:
         base=Packet+r*w;rank_stride=M*w
@@ -46,7 +46,7 @@ def unpack(Packet,Keys,Values,Seeds,Pos,Bad,NotReady,
     rnk=j//K;slot=j%K;active=j<2*K
     status=tl.load(base+rnk*rank_stride,active,0)
     q=tl.load(base+rnk*rank_stride+slot+1,active,0)
-    key=q>>16;v=(q&65535).to(tl.int16).to(tl.float16,bitcast=True).to(tl.float32)
+    key=q>>16;v=(q&65535).to(tl.int16).to(DT,bitcast=True).to(tl.float32)
     # Full/support wires may contain sentinel padding, but each shard must
     # still contain at least TOPK valid candidates.
     valid=(key>=rnk*(N//2))&(key<(rnk+1)*(N//2))&(tl.abs(v)<float('inf'))
@@ -74,12 +74,13 @@ def attach_metadata(packet,seeds,mapping,positions,indices,out,enabled=None,para
     return out
 
 
-def decode_sync(packet,keys,values,seeds,pos,n,k,rank_major=False,topk=None,allow_pad=False,params=None,row_kind=None):
+def decode_sync(packet,keys,values,seeds,pos,n,k,rank_major=False,topk=None,allow_pad=False,params=None,row_kind=None,dtype=torch.float16):
+    from .wire import wire_dtype
     m=keys.shape[0];w=k+4+(3 if params is not None else 0)
     if rank_major and tuple(packet.shape)!=(2*m,w):raise ValueError('rank-major packet geometry')
     bad=torch.zeros((),device=packet.device,dtype=torch.int32)
     not_ready=torch.zeros_like(bad)
-    unpack[(m,)](packet,keys,values,seeds,pos,bad,not_ready,n,k,m,tr.next_power_of_2(2*k),rank_major,k if topk is None else topk,allow_pad,params is not None,row_kind if row_kind is not None else bad,row_kind is not None,num_warps=4)
+    unpack[(m,)](packet,keys,values,seeds,pos,bad,not_ready,n,k,m,tr.next_power_of_2(2*k),rank_major,k if topk is None else topk,allow_pad,params is not None,row_kind if row_kind is not None else bad,row_kind is not None,DT=wire_dtype(dtype),num_warps=4)
     return bad==0,not_ready==0
 
 

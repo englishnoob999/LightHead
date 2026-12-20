@@ -279,7 +279,8 @@ class NativeRescoreHead(ProgressiveResidualHead):
         if seed_events is not None:seed_events[2].record()
         if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
         if getattr(self,'softcap',None) is not None:
-            if rowwise or threshold_reduce is not None:raise ValueError('softcap requires TP1 screening')
+            # Widen the raw seed cutoff before sharing it. max of safe local
+            # lower bounds remains a safe lower bound for the global cutoff.
             t.copy_(self.softcap.widen(t))
         if threshold_reduce is not None:threshold_reduce(t,bad)
         if head_events is not None:head_events[2].record()

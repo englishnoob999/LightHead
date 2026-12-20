@@ -46,8 +46,7 @@ class MoEContract(unittest.TestCase):
                 self.assertEqual(final_norm(head_model(model,hf),hf),[1]*d)
                 model.language_model=object()
                 self.assertFalse(model_class_ok(model,hf))
-            with self.assertRaisesRegex(ValueError,'TP2 is not qualified'):
-                geometry(c)
+            self.assertEqual(geometry(c),(248320,d,124160))
             c['architectures']=['Qwen3ForCausalLM']
             with self.assertRaisesRegex(ValueError,'unexpected architecture'):
                 validate_config(c)
@@ -87,6 +86,10 @@ class MoEContract(unittest.TestCase):
         lm=SimpleNamespace(weight=w,tp_size=1,quant_method=Unquantized(),bias=None)
         lp=SimpleNamespace(head_dtype='half',org_vocab_size=262144,scale=1.,soft_cap=30.,logits_as_input=False)
         kw=dict(shape=w.shape,vocab=262144,tp=1,model_dtype='half',allowed_dtypes=('half',),quant_methods=(Unquantized,))
+        self.assertTrue(projection_issues(None,hf,lm,lp,**kw))
+        self.assertEqual(projection_issues(None,hf,lm,lp,allow_softcap=True,**kw),[])
+        w.shape=(131072,2816);lm.tp_size=2
+        kw.update(shape=w.shape,tp=2)
         self.assertTrue(projection_issues(None,hf,lm,lp,**kw))
         self.assertEqual(projection_issues(None,hf,lm,lp,allow_softcap=True,**kw),[])
         lp.soft_cap=15.

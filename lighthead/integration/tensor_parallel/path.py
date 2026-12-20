@@ -59,8 +59,8 @@ class LocalPath(BatchPath):
         # A failure sends only a status and sentinel slots; the distributed caller
         # performs the original full projection on BOTH ranks outside this graph.
         if self.greedy_vocab_start is None:
-            self.y=(encode_local_support(self.keys,self.values,self.route,n,self.rank,h.sample_k,self.packet_support) if self.packet_support is not None else encode_local(self.keys,self.values,self.route,n,self.rank) if self.packet_topk is None
-                    else encode_local_topk(self.keys,self.values,self.route,n,self.rank,self.packet_topk))
+            self.y=(encode_local_support(self.keys,self.values,self.route,n,self.rank,h.sample_k,self.packet_support,dtype=x.dtype) if self.packet_support is not None else encode_local(self.keys,self.values,self.route,n,self.rank,dtype=x.dtype) if self.packet_topk is None
+                    else encode_local_topk(self.keys,self.values,self.route,n,self.rank,self.packet_topk,dtype=x.dtype))
         self.stats[0].add_(1);self.stats[1].add_(self.route.to(torch.int64));self.stats[2].add_(ct.reshape(()).to(torch.int64))
         return self.y
 

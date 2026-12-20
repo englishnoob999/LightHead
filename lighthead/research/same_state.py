@@ -185,7 +185,7 @@ def main(argv=None):
         p=evaluation_parser(False,same_state=True); a=p.parse_args(argv)
         if a.model is None or a.out is None:p.error('--model and --out required')
         if not (all(1<=c<=a.max_m<=64 for c in a.batch_sizes) and 1<=a.sample_k<=a.seed_count<=256 and a.seed_count*a.max_m<=2048 and 0<a.top_p<=1 and 0<a.temperature<float('inf') and min(a.waves,a.input_len,a.output_len,a.warmup_output_len)>0 and (a.max_model_len is None or a.max_model_len>=a.input_len+max(a.output_len,a.warmup_output_len))):p.error('invalid settings')
-        if a.dtype=='bfloat16' and (a.tp!=1 or not 2.**-20<=a.temperature<=2.**20):p.error('experimental BF16 requires TP1, Lt and bounded temperature')
+        if a.dtype=='bfloat16' and ((a.tp==2 and (not a.tp2_query_fallback or a.tp2_seed_mode!='native')) or not 2.**-20<=a.temperature<=2.**20):p.error('experimental BF16 requires Lt, bounded temperature and (for TP2) query fallback with native seed')
         if a.head_shapes is not None and (any(not 1<=m<=a.max_m for m in a.head_shapes) or not set(a.batch_sizes)<=set(a.head_shapes)):p.error('head shapes must include each tested concurrency and fit max-m')
         if a.head_shapes is None and a.max_m>16:
             from lighthead.integration.shape_policy import shapes,padding_enabled

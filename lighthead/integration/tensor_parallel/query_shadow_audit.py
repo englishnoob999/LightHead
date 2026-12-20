@@ -32,22 +32,26 @@ FAIL_FIELDS=(
 )
 
 
-def audit_rows(ref,packet,sampler_keys,k,cap,rank,local_state):
+def audit_rows(ref,packet,sampler_keys,k,cap,rank,local_state,*,raw_ref=None,softcap=None):
     """Return (M,len(FIELDS)) float64 counts/errors, independent of sampler."""
     m,n=ref.shape
-    if n%2 or ref.dtype!=torch.float16 or not 1<=k<=cap<=n//2:
+    raw_ref=ref if raw_ref is None else raw_ref
+    if raw_ref.shape!=ref.shape or raw_ref.dtype!=ref.dtype:raise ValueError('raw reference geometry')
+    if n%2 or ref.dtype not in (torch.float16,torch.bfloat16) or not 1<=k<=cap<=n//2:
         raise ValueError('invalid TP2 reference geometry')
     if tuple(packet.shape)!=(m,2*(cap+1)) or packet.dtype!=torch.int64:
         raise ValueError('invalid compact packet geometry')
     p=packet.reshape(m,2,cap+1)
     words=p[:,:,1:].contiguous().reshape(m,2*cap)
     keys=(words>>16)
-    scores=(words&65535).to(torch.int16).contiguous().view(torch.float16)
+    scores=(words&65535).to(torch.int16).contiguous().view(ref.dtype)
     ranks=torch.arange(2,device=ref.device).repeat_interleave(cap)[None,:]
     valid=(keys>=ranks*(n//2))&(keys<(ranks+1)*(n//2))&torch.isfinite(scores)
     pad=(keys==n)&torch.isneginf(scores)
     ids=keys.clamp(0,n-1)
     reference=ref.gather(1,ids)
+    raw_reference=raw_ref.gather(1,ids)
+    capped_scores=softcap.compact(scores,keys,n) if softcap is not None else scores
     sorted_keys=torch.where(valid,keys,n).sort(1).values
     duplicates=((sorted_keys[:,1:]==sorted_keys[:,:-1])&(sorted_keys[:,1:]<n)).any(1)
     packet_bad=(~(valid|pad)).any(1)|duplicates
@@ -72,11 +76,13 @@ def audit_rows(ref,packet,sampler_keys,k,cap,rank,local_state):
     ties_missing=((ref==threshold).sum(1)-tie_packet).clamp_min(0)
     # Re-rank the packet by its *computed* FP16 scores; compare native
     # values of the selected IDs to topv. Cutoff ties are value-equivalent.
-    slots=torch.where(valid,scores,-torch.inf).topk(k,dim=1).indices
+    slots=torch.where(valid,capped_scores,-torch.inf).topk(k,dim=1).indices
     chosen_ref=reference.gather(1,slots).sort(1,descending=True).values
     top_wrong=(chosen_ref!=topv).any(1)|(~valid.gather(1,slots)).any(1)
 
     local_ref=ref[:,rank*(n//2):(rank+1)*(n//2)]
+    raw_threshold=raw_ref.topk(k,dim=1).values[:,-1].float()
+    if softcap is not None:raw_threshold=softcap.widen(raw_threshold)
     mask=local_state['mask'];bad=local_state['bad'];cut=local_state['threshold']
     if mask.shape!=local_ref.shape or bad.shape!=(m,) or cut.shape!=(m,):
         raise ValueError('invalid local screening audit geometry')
@@ -84,11 +90,11 @@ def audit_rows(ref,packet,sampler_keys,k,cap,rank,local_state):
     # dense rescue can legitimately recover an invalid screening result.
     mask_used=(p[:,rank,0]<=2)&(p[:,rank,0]>=1)&(bad==0)
     mask_missing=((local_ref>=threshold)&~mask&mask_used[:,None]).sum(1)
-    threshold_bad=mask_used&((cut>threshold[:,0])|~torch.isfinite(cut))
+    threshold_bad=mask_used&((cut>raw_threshold)|~torch.isfinite(cut))
 
-    numeric=valid&(scores!=reference)
-    bits=valid&(scores.contiguous().view(torch.int16)!=reference.contiguous().view(torch.int16))
-    err=torch.where(valid,(scores.float()-reference.float()).abs(),0.)
+    numeric=valid&(scores!=raw_reference)
+    bits=valid&(scores.contiguous().view(torch.int16)!=raw_reference.contiguous().view(torch.int16))
+    err=torch.where(valid,(scores.float()-raw_reference.float()).abs(),0.)
     err=torch.nan_to_num(err,nan=float('inf'),posinf=float('inf')).amax(1)
     metrics=(torch.ones_like(id_missing),id_missing,id_missing>0,
              strict_missing,strict_missing>0,tie_shortfall,tie_shortfall>0,
@@ -97,8 +103,8 @@ def audit_rows(ref,packet,sampler_keys,k,cap,rank,local_state):
     return torch.stack([v.to(torch.float64) for v in metrics],dim=1)
 
 
-def audit_packet(ref,packet,sampler_keys,k,cap,rank,local_state,group):
-    rows=audit_rows(ref,packet,sampler_keys,k,cap,rank,local_state)
+def audit_packet(ref,packet,sampler_keys,k,cap,rank,local_state,group,*,raw_ref=None,softcap=None):
+    rows=audit_rows(ref,packet,sampler_keys,k,cap,rank,local_state,raw_ref=raw_ref,softcap=softcap)
     peers=[torch.empty_like(rows) for _ in range(2)]
     dist.all_gather(peers,rows,group=group)
     both=torch.maximum(peers[0],peers[1])

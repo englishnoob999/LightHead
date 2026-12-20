@@ -72,7 +72,7 @@ def worker(config):
     os.environ['LIGHTHEAD_TP1_PRUNE_BOUNDS']='1' if a.get('tp1_prune_bounds',True) else '0'
     backend='lt'
     if a.get('dtype','half')=='bfloat16':
-        if a['tp']!=1 or not 2.**-20<=a['temperature']<=2.**20:raise ValueError('experimental BF16 requires TP1, Lt, bounded temperature and no batch invariance')
+        if (a['tp']==2 and (not a.get('tp2_query_fallback') or a.get('tp2_seed_mode','native')!='native')) or not 2.**-20<=a['temperature']<=2.**20:raise ValueError('experimental BF16 requires Lt, bounded temperature and (for TP2) query fallback with native seed')
         os.environ['LIGHTHEAD_EXPERIMENTAL_BF16']='1'
     from lighthead.integration.shape_policy import shapes
     selected=shapes(min(a['max_m'],a['concurrency']),a.get('head_shapes'),padding=padding_enabled(head_mode,tp))
@@ -294,7 +294,7 @@ def parser(verify, same_state=False):
     p.add_argument('--tp2-seed-mode',choices=['native','rowwise','rowwise_splitk'],default='native',help='Experimental per-query seed projection (requires optimized TP2 query mode)')
     p.add_argument('--tp2-query-mode',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global'],default='legacy',help='Query rescore experiment (with --tp2-query-fallback)')
     p.add_argument('--tp2-query-fallback',action='store_true',help='Experimental TP2 progressive INT5 query-local sparse/dense rescue, relaxed ties')
-    p.add_argument('--progressive-base-bits',type=int,choices=(5,6,7),default=5,help='TP1 progressive coarse bit width')
+    p.add_argument('--progressive-base-bits',type=int,choices=(5,6,7),default=5,help='TP1/TP2 progressive coarse bit width')
     p.add_argument('--progressive-refinements',type=int,choices=(1,2,3),default=3,help='TP1 progressive residual stages (default 3)')
     p.add_argument('--split-int8-high-bits',type=int,choices=range(3,9),help='FP16 TP1/TP2: 3..7 split; 8 direct. BF16 TP1: 8 direct only')
     p.add_argument('--split-int8-mode',choices=['split','fused','persistent'],default='split',help='Experimental screening/refinement launch strategy')
@@ -474,7 +474,7 @@ def main(verify=False):
         return 0 if verify_run(a.from_run,a.out) else 2
     if a.model is None or a.out is None:p.error('--model and --out required')
     if a.tp==1 and a.max_model_len is None:a.max_model_len=8192
-    if a.dtype=='bfloat16' and (a.tp!=1 or not 2.**-20<=a.temperature<=2.**20):p.error('experimental BF16 requires TP1, Lt and temperature 2^-20..2^20')
+    if a.dtype=='bfloat16' and ((a.tp==2 and (not a.tp2_query_fallback or a.tp2_seed_mode!='native')) or not 2.**-20<=a.temperature<=2.**20):p.error('experimental BF16 requires Lt, temperature 2^-20..2^20 and (for TP2) query fallback with native seed')
     if a.head_shapes is not None and (any(not 1<=m<=a.max_m for m in a.head_shapes) or not set(a.batch_sizes)<=set(a.head_shapes)):p.error('head shapes must include each tested concurrency and fit max-m')
     if a.head_shapes is None and a.max_m>16:
         from lighthead.integration.shape_policy import shapes
@@ -495,7 +495,7 @@ def main(verify=False):
         head_variant(a.tp,a.progressive_base_bits,a.split_int8_high_bits,a.split_int8_mode,a.split_int8_tile,refinements=a.progressive_refinements)
         validate_variant_dtype(a.tp,a.dtype,a.split_int8_high_bits)
     except ValueError as exc:p.error(str(exc))
-    if a.tp2_query_fallback and (a.tp!=2 or a.split_int8_high_bits is not None):p.error('--tp2-query-fallback requires TP2 progressive INT5')
+    if a.tp2_query_fallback and (a.tp!=2 or a.split_int8_high_bits is not None):p.error('--tp2-query-fallback requires TP2 three-stage progressive INT5/6/7')
     if a.tp!=2 and (a.tp2_assets or a.tp2_capacity or a.tp2_capacity_policy!='reference'):p.error('TP2 options require --tp 2')
     if getattr(a,'tp1_candidate_oracle',False) and (a.tp!=1 or not a.tp_profile):p.error('--tp1-candidate-oracle requires --tp 1 --tp-profile')
     if verify and a.tp_profile:p.error('use benchmark_speed.py for diagnostic profiling')

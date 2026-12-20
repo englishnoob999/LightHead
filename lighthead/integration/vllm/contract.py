@@ -90,8 +90,8 @@ def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes
     every failing requirement so a stock-only diagnostic explains the cause.
     """
     issues=[]
-    if hf.model_type in QWEN4_TYPES and tp!=1:
-        issues.append('Qwen3.8/Qwen4 acceleration is experimental TP1 only')
+    if hf.model_type in QWEN4_TYPES and tp not in (1,2):
+        issues.append('Qwen3.8/Qwen4 acceleration is experimental TP1/TP2 only')
     w=getattr(lm,'weight',None)
     if w is None:issues.append(f'missing LM head weight (lm_head={class_name(lm)})')
     else:
@@ -110,11 +110,11 @@ def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes
         hd=getattr(lp,'head_dtype',None)
         if hd is not None and (w is None or hd!=w.dtype):issues.append(f'logits_processor.head_dtype={hd} != weight dtype={getattr(w,"dtype",None)}')
         if getattr(lp,'soft_cap',None) is not None:
-            # Only the dedicated TP1 native-16-bit Gemma experiment may opt in.
+            # Only the dedicated native-16-bit Gemma experiment may opt in.
             import math
             cap=lp.soft_cap;expected=text_config(hf.to_dict()).get('final_logit_softcapping')
-            if not (allow_softcap and hf.model_type in GEMMA4_TYPES and tp==1 and isinstance(cap,(float,int)) and math.isfinite(cap) and cap>0 and cap==expected):
-                issues.append(f'logits_processor.soft_cap={cap} (requires dedicated TP1 Gemma softcap path)')
+            if not (allow_softcap and hf.model_type in GEMMA4_TYPES and tp in (1,2) and isinstance(cap,(float,int)) and math.isfinite(cap) and cap>0 and cap==expected):
+                issues.append(f'logits_processor.soft_cap={cap} (requires dedicated Gemma softcap path)')
         if getattr(lp,'logits_as_input',False):issues.append('logits_processor.logits_as_input=True')
         if float(getattr(lp,'scale',1.))!=1.:issues.append(f'logits_processor.scale={lp.scale}')
         if getattr(lp,'org_vocab_size',None)!=vocab:issues.append(f'logits_processor.org_vocab_size={getattr(lp,"org_vocab_size",None)} expected={vocab}')
