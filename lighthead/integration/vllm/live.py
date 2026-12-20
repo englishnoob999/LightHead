@@ -312,6 +312,13 @@ def install(runtime_config=None):
             if not public or os.getenv('LIGHTHEAD_EXPERIMENTAL_BF16')!='1' or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w):
                 print('[LightHead] Stock only: unsupported BF16 arithmetic domain/backend',flush=True);return None
         before=torch.cuda.memory_allocated(w.device);reserved=torch.cuda.memory_reserved(w.device);wh=digest(w)
+        def startup_memory():
+            free,total=torch.cuda.mem_get_info(w.device)
+            return dict(allocated_bytes=torch.cuda.memory_allocated(w.device),reserved_bytes=torch.cuda.memory_reserved(w.device),free_bytes=free,total_bytes=total)
+        def report_memory(label):
+            snapshot=startup_memory()
+            print(f'[LightHead] {label}: '+', '.join(f'{k}={v/1024**3:.2f} GiB' for k,v in snapshot.items()),flush=True)
+            return snapshot
         if public:
             from lighthead.integration.public_runtime import asset_for,final_norm,capacities,native_startup,prime_native
             file,asset=asset_for(w,final_norm(model,hf),wh,cfg['asset_cache']);cfg['asset']=str(file)
@@ -344,7 +351,9 @@ def install(runtime_config=None):
         key['precision_env']={k:os.getenv(k) for k in ('CUBLAS_WORKSPACE_CONFIG','VLLM_MARLIN_USE_ATOMIC_ADD','VLLM_BATCH_INVARIANT','VLLM_USE_FLASHINFER_SAMPLER','LIGHTHEAD_FORCE_PYTORCH_SAMPLER','NVIDIA_TF32_OVERRIDE')}
         if public:
             startup_shapes={m:capacities(m,cfg['seed_count'],opt['k'],1,speculative=greedy_logits) for m in cfg['batch_sizes']}
+            report_memory(f'Native qualification start M={sorted(startup_shapes)}')
             prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],budget,algos)
+            report_memory('Native qualification complete')
         try:
             h=NativeRescoreHead(w,asset,cfg['variant'],cfg['bound_group'],9,3,cfg['ctas'],'humming',pipeline=cfg['pipeline'],warps=cfg['warps'],seed_backend=cfg['seed_backend'])
         except ValueError as e:
@@ -369,9 +378,10 @@ def install(runtime_config=None):
             from lighthead.native.lt_backend.workspace import SharedWorkspace
             scratch=SharedWorkspace(w,max(cfg['batch_sizes']),max(c for cs,_ in startup_shapes.values() for c in cs),budget)
             h.shared_workspace=scratch
-        paths={};qualification={};hits=[];profiled=[];missing=[];checks={};enabled_by_m={};dispatch_by_m={}
+        paths={};qualification={};hits=[];profiled=[];missing=[];checks={};enabled_by_m={};dispatch_by_m={};shape_memory={}
         for m in cfg['batch_sizes']:
             if public:
+                memory_start=report_memory(f'M={m} Native restore start')
                 requested,final=startup_shapes[m]
                 backend,q,caps,hit,fresh=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],raw_projection,budget,algos,final,prepared=prepared,scratch=scratch)
                 if not caps:missing.append(m);continue
@@ -425,6 +435,7 @@ def install(runtime_config=None):
                 row_fallback=row_fallback,
             ) if dynamic else {}
             if pad_m and not greedy_logits:path_options['padding']=True
+            if public:memory_capture=report_memory(f'M={m} CUDA Graph capture start')
             p=make_path(dispatch_mode,h,x,caps,cfg['seed_count'],cfg['policy'],'legacy',opt['p'],opt['temperature'],fp64,enabled=enabled,**path_options)
             enabled_by_m[str(m)]=enabled
             dispatch_by_m[str(m)]=dict(mode=dispatch_mode,planned=planned,enabled=enabled,conditional_nodes=node_count(dispatch_mode,enabled))
@@ -471,6 +482,11 @@ def install(runtime_config=None):
                 finally:p.force.zero_()
             p.reset_stats()
             paths[m]=p
+            if public:
+                memory_end=report_memory(f'M={m} CUDA Graph ready')
+                shape_memory[str(m)]=dict(before_native=memory_start,before_capture=memory_capture,after_capture=memory_end,
+                    allocated_delta_bytes=memory_end['allocated_bytes']-memory_start['allocated_bytes'],
+                    reserved_delta_bytes=memory_end['reserved_bytes']-memory_start['reserved_bytes'])
         if not paths:
             if public:
                 reject_startup(f'no Native-qualified shape; requested={cfg["batch_sizes"]}, missing={missing}');return None
@@ -488,7 +504,7 @@ def install(runtime_config=None):
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         state['dispatch']=dispatch_shapes(paths,padding=pad_m)
         if mode=='speed' and not explicit:state['snapshots']=Snapshots({m:paths[b] for m,b in state['dispatch'].items()})
-        plugin.LOADED['lighthead_runtime'].update(padding_enabled=pad_m,dispatch_m={str(m):b for m,b in state['dispatch'].items()})
+        plugin.LOADED['lighthead_runtime'].update(padding_enabled=pad_m,dispatch_m={str(m):b for m,b in state['dispatch'].items()},capture_memory_by_m=shape_memory)
         if public:print(f'[LightHead] TP1 ready M={sorted(paths)}; mode={execution_mode}; padding={pad_m}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
         plugin.LOADED['lighthead_runtime'].update(ready=True,paths=sorted(paths),fingerprint=key,qualification=qualification,selected_caps={str(m):p.native for m,p in paths.items()},additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,profiler_qualification=bool(profiled) and (not public),isolated_qualification=public,profiled_ms=profiled,cache_hit_ms=hits,missing_cache_ms=missing,fresh_selected_checks=checks,dynamic_capacity=True,lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuned_configs=plans,dispatch_by_m=dispatch_by_m,dispatch_planned_fp64_gumbel=planned_fp64,dispatch_live_fp64_gumbel=bool(fp64),enabled_caps=enabled_by_m,seed_caps={str(m):p.seed_cap for m,p in paths.items()});flush();return None
     @functools.wraps(old_execute)

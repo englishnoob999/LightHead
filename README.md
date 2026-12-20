@@ -75,7 +75,9 @@ as independent output-token counts. A fallback-only run with actual
 attempts is reported explicitly rather than claimed as acceleration.
 
 Default `LIGHTHEAD_MODE=performance` pads ordinary TP1 decode rows to the
-smallest qualified capture M that fits. `LIGHTHEAD_MODE=strict` disables padding
+smallest qualified capture M that fits, without adding more default Graphs
+(1..16,32,64 for max M=64). For tighter VRAM, use
+`--head-shapes 1 2 4 8 16 32 64`. `LIGHTHEAD_MODE=strict` disables padding
 and uses the prior exact-shape contract (TP>=2/speculative serving use stock).
 Use `--lighthead-mode strict` for the benchmark, or `--audit-head` for detailed
 same-state verification. Padding can change FP16 rounding vs. an unpadded stock

@@ -18,13 +18,16 @@ def padding_enabled(mode,tp,*,speculative=False,audit=False):
 
 
 def shapes(max_m, explicit=None, *, decode_widths=None, split_seeds=False, padding=False):
+    # Padding changes dispatch only, not the default capture plan. Keep the
+    # padding keyword for callers; extra captures must be explicitly requested.
     limit=MAX_M if decode_widths is None else MAX_TP_SPEC_M if split_seeds else MAX_SPEC_M
     if not 1<=max_m<=limit: raise ValueError(f'max M must be 1..{limit}')
     if explicit is None:
         selected=set(range(1,min(max_m,16)+1))
         if decode_widths is None:
-            buckets=(24,32,40,48,56,64,max_m) if padding else (32,64,max_m)
-            selected.update(m for m in buckets if m<=max_m)
+            # Each CUDA Graph owns large shape-dependent buffers, even with
+            # shared scratch. Reuse the previous memory footprint by default.
+            selected.update(m for m in (32,64,max_m) if m<=max_m)
         else:
             # Keep all small shapes and a bounded number of exact shapes for
             # each decode width vLLM can schedule. Include the largest that fits.

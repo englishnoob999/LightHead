@@ -158,7 +158,7 @@ for the EAGLE-3 draft adapter have yet to be measured.
 | `LIGHTHEAD_ROW_FALLBACK` | `0` | Opt in to row-level fallback for the TP1 greedy target |
 | `LIGHTHEAD_MODE` | `performance` | TP1 ordinary decode: pad missing M to a qualified capture. `strict`: exact-M only; TP>=2 and speculative serving use stock in strict mode. |
 | `LIGHTHEAD_MAX_M` | 16 for ordinary serving; automatic up to 128 for speculative serving | Maximum captured M. Ordinary serving supports up to 64. TP speculative target supports explicit opt-in up to 512 |
-| `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated captured shapes. TP1 ordinary performance selects 1..16 plus 24, 32, 40, 48, 56, 64 and the configured maximum within the engine limit. Strict/TP2 keep the previous exact shapes. Speculative serving uses vLLM's decode widths |
+| `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated captured shapes. Ordinary performance and strict use the same memory-conscious default: 1..16 plus 32, 64 and the configured maximum within the engine limit. Extra captures are opt-in. Speculative serving uses vLLM's decode widths |
 | `LIGHTHEAD_EXPERIMENTAL_BF16` | unset | Opt in to experimental BF16 head support (TP1 only) |
 | `LIGHTHEAD_SHARE_WORKSPACE` | automatic (TP1 Lt: 1; TP2: 0) | Set 0 for private scratch or 1 for shared scratch |
 | `LIGHTHEAD_SEED_COUNT` | 32 | Initial certified seed geometry (not a request top-k limit) |
@@ -266,7 +266,7 @@ verification can project multiple rows per request, including the bonus-token ro
 - For ordinary serving, the default `LIGHTHEAD_MAX_M=16` selects shapes from M=1 up to the lower
   of 16 and the engine limit.
 - For ordinary serving with `--max-num-seqs 64`, set `LIGHTHEAD_MAX_M=64`
-  to select M=1–16 plus M=24, 32, 40, 48, 56 and 64 for TP1 performance qualification.
+  to select M=1–16 plus M=32 and M=64. Performance pads intermediate M without adding captures.
 - Set `LIGHTHEAD_BATCH_SIZES` to select other exact row counts within the limit.
   For example, `LIGHTHEAD_BATCH_SIZES=16,24,32,48,64` selects those shapes
   with `LIGHTHEAD_MAX_M=64` and `--max-num-seqs 64`.
@@ -280,7 +280,7 @@ M=1–16, 32, 64 and 128. An explicit `LIGHTHEAD_MAX_M` or
 
 In default `LIGHTHEAD_MODE=performance`, ordinary TP1 sampling uses the
 smallest independently Native-qualified capture Q >= actual M. For example,
-M=21 uses Q=24 when qualified. The existing staging kernel copies real rows
+M=21 uses Q=32 by default when qualified (Q=24 only if explicitly captured). The existing staging kernel copies real rows
 and duplicates one valid row (including seed, position and sampling parameters)
 for the Q-M dummy rows. All existing candidate bounds, capacity checks and
 dense/sampler fallback routes remain active for the captured shape. Only the
@@ -300,10 +300,16 @@ TP2 performance and speculative performance retain their existing shape policy.
 
 `--max-num-seqs` still controls scheduler capacity independently. If no
 qualified capture >= M exists, or request/shape checks fail, use stock.
-Each qualified shape needs a graph and scratch space; the extra intermediate
-captures can increase startup time and VRAM. To limit memory, explicitly use
-the previous 1..16,32,64 shape list in performance mode, or lower
-`LIGHTHEAD_MAX_M`. Qualification can further limit which shapes become available.
+Each qualified shape needs a graph and scratch space. Performance does not
+implicitly add intermediate captures. For tighter memory budgets, try
+`LIGHTHEAD_BATCH_SIZES=1,2,4,8,16,32,64` (benchmark: `--head-shapes 1 2 4 8 16 32 64`)
+with `LIGHTHEAD_MAX_M=64`; intermediate real M still use padded dispatch.
+Extra captures such as 24, 40, 48 and 56 are opt-in and may increase startup time
+and VRAM. Qualification can further limit which shapes become available.
+TP1 public startup logs GPU memory before Native qualification and before/after
+individual captures; `startup.json` contains `capture_memory_by_m` for successful
+ordinary Head startup. These are allocator/device snapshots, not guaranteed
+peak memory or a promise that every engine configuration fits.
 
 Benchmark `fallback_by_shape.csv` reports real M, capture_m, padded_steps,
 padded_actual_tokens and padding_rows (extra computed rows). Route counts,

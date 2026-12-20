@@ -20,10 +20,12 @@ class PaddingPolicy(unittest.TestCase):
         self.assertFalse(padding_enabled('performance', 2))
         self.assertFalse(padding_enabled('performance', 1, speculative=True))
         self.assertFalse(padding_enabled('performance', 1, audit=True))
-        self.assertEqual(shapes(64, padding=True), list(range(1,17))+[24,32,40,48,56,64])
+        # Padding must not allocate more graphs than the original exact-M plan.
+        self.assertEqual(shapes(64, padding=True), list(range(1,17))+[32,64])
         self.assertEqual(shapes(64), list(range(1,17))+[32,64])
         self.assertEqual(shapes(21, padding=True), list(range(1,17))+[21])
         self.assertEqual(shapes(64,[8,32,64],padding=True), [8,32,64])
+        self.assertEqual(shapes(64,[1,2,4,8,16,24,32,40,48,56,64],padding=True),[1,2,4,8,16,24,32,40,48,56,64])
         self.assertEqual(shapes(16,padding=True), list(range(1,17)))
 
     def test_public_options(self):
@@ -33,7 +35,9 @@ class PaddingPolicy(unittest.TestCase):
             cfg=options(1,64)
             self.assertEqual(cfg['execution_mode'],'performance')
             self.assertTrue(cfg['pad_m'])
-            self.assertEqual(cfg['batch_sizes'],shapes(64,padding=True))
+            self.assertEqual(cfg['batch_sizes'],shapes(64))
+            self.assertEqual(dispatch_shapes(cfg['batch_sizes'],padding=True)[17],32)
+            self.assertEqual(dispatch_shapes(cfg['batch_sizes'],padding=True)[33],64)
             self.assertFalse(options(2,64)['pad_m'])
             os.environ['LIGHTHEAD_MODE']='strict'
             cfg=options(1,64)
