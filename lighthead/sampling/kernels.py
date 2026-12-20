@@ -137,15 +137,25 @@ def legacy_keys(Ids,Count,Values,Mask,Keys,Out,N:tl.constexpr,CAP:tl.constexpr,B
     v=tl.load(Values+t*CAP+j,keep,-float('inf'));tl.store(Keys+t*CAP+j,tl.where(keep,r,N),j<CAP);tl.store(Out+t*CAP+j,v,j<CAP)
 
 @tr.jit
-def stage_inputs(H,I,Seeds,Mapping,Positions,X,S,P,D:tl.constexpr,B:tl.constexpr):
-    t=tl.program_id(0);j=tl.arange(0,B);i=tl.load(I+t).to(tl.int64);req=tl.load(Mapping+t).to(tl.int64)
+def stage_inputs(H,I,Seeds,Mapping,Positions,X,S,P,D:tl.constexpr,B:tl.constexpr,real_m=0,ActualM=None):
+    t=tl.program_id(0);j=tl.arange(0,B);r=t
+    if ActualM is not None:
+        # Duplicate a valid row, including its RNG metadata; never read padding
+        # from vLLM's buffers. The runner discards the duplicate outputs.
+        r=tl.where(t<real_m,t,0)
+        tl.store(ActualM,real_m,t==0)
+    i=tl.load(I+r).to(tl.int64);req=tl.load(Mapping+r).to(tl.int64)
     tl.store(X+t*D+j,tl.load(H+i*D+j,j<D,0),j<D)
     tl.store(S+t,tl.load(Seeds+req).to(tl.int64));tl.store(P+t,tl.load(Positions+i).to(tl.int64))
 
 
 @tr.jit
-def stage_inputs_dynamic(H,I,Seeds,Mapping,Positions,TopK,TopP,Temp,X,S,P,KOut,POut,TOut,D:tl.constexpr,B:tl.constexpr):
-    t=tl.program_id(0);j=tl.arange(0,B);i=tl.load(I+t).to(tl.int64);req=tl.load(Mapping+t).to(tl.int64)
+def stage_inputs_dynamic(H,I,Seeds,Mapping,Positions,TopK,TopP,Temp,X,S,P,KOut,POut,TOut,D:tl.constexpr,B:tl.constexpr,real_m=0,ActualM=None):
+    t=tl.program_id(0);j=tl.arange(0,B);r=t
+    if ActualM is not None:
+        r=tl.where(t<real_m,t,0)
+        tl.store(ActualM,real_m,t==0)
+    i=tl.load(I+r).to(tl.int64);req=tl.load(Mapping+r).to(tl.int64)
     tl.store(X+t*D+j,tl.load(H+i*D+j,j<D,0),j<D)
     tl.store(S+t,tl.load(Seeds+req).to(tl.int64));tl.store(P+t,tl.load(Positions+i).to(tl.int64))
     temp=tl.load(Temp+req).to(tl.float32)
@@ -156,7 +166,7 @@ def stage_inputs_dynamic(H,I,Seeds,Mapping,Positions,TopK,TopP,Temp,X,S,P,KOut,P
     tl.store(TOut+t,temp)
 
 
-def stage_request(hidden,indices,seeds,mapping,positions,x,out_seeds,out_pos,sampler,states):
+def stage_request(hidden,indices,seeds,mapping,positions,x,out_seeds,out_pos,sampler,states,actual_m=None):
     """No host-device copies or graph recapture for changes in sampling parameters."""
     m,d=x.shape
-    stage_inputs_dynamic[(m,)](hidden,indices,seeds,mapping,positions,states.top_k.gpu,states.top_p.gpu,states.temperature.gpu,x,out_seeds,out_pos,sampler.K,sampler.P,sampler.temperature,d,tr.next_power_of_2(d),num_warps=4)
+    stage_inputs_dynamic[(m,)](hidden,indices,seeds,mapping,positions,states.top_k.gpu,states.top_p.gpu,states.temperature.gpu,x,out_seeds,out_pos,sampler.K,sampler.P,sampler.temperature,d,tr.next_power_of_2(d),indices.numel(),actual_m,num_warps=4)

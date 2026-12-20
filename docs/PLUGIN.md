@@ -156,8 +156,9 @@ for the EAGLE-3 draft adapter have yet to be measured.
 | `VLLM_PLUGINS` | unset | Include `lighthead` if using a vLLM plugin allowlist |
 | `LIGHTHEAD_SPEC_DRAFT` | unset | Opt in to supported TP1 greedy draft LM heads |
 | `LIGHTHEAD_ROW_FALLBACK` | `0` | Opt in to row-level fallback for the TP1 greedy target |
-| `LIGHTHEAD_MAX_M` | 16 for ordinary serving; automatic up to 128 for speculative serving | Maximum exact M. Ordinary serving supports up to 64. TP speculative target supports explicit opt-in up to 512 |
-| `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated exact shapes. Ordinary serving selects 1..16 plus 32, 64 and the configured maximum within the engine limit. Speculative serving also uses vLLM's decode widths |
+| `LIGHTHEAD_MODE` | `performance` | TP1 ordinary decode: pad missing M to a qualified capture. `strict`: exact-M only; TP>=2 and speculative serving use stock in strict mode. |
+| `LIGHTHEAD_MAX_M` | 16 for ordinary serving; automatic up to 128 for speculative serving | Maximum captured M. Ordinary serving supports up to 64. TP speculative target supports explicit opt-in up to 512 |
+| `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated captured shapes. TP1 ordinary performance selects 1..16 plus 24, 32, 40, 48, 56, 64 and the configured maximum within the engine limit. Strict/TP2 keep the previous exact shapes. Speculative serving uses vLLM's decode widths |
 | `LIGHTHEAD_EXPERIMENTAL_BF16` | unset | Opt in to experimental BF16 head support (TP1 only) |
 | `LIGHTHEAD_SHARE_WORKSPACE` | automatic (TP1 Lt: 1; TP2: 0) | Set 0 for private scratch or 1 for shared scratch |
 | `LIGHTHEAD_SEED_COUNT` | 32 | Initial certified seed geometry (not a request top-k limit) |
@@ -265,7 +266,7 @@ verification can project multiple rows per request, including the bonus-token ro
 - For ordinary serving, the default `LIGHTHEAD_MAX_M=16` selects shapes from M=1 up to the lower
   of 16 and the engine limit.
 - For ordinary serving with `--max-num-seqs 64`, set `LIGHTHEAD_MAX_M=64`
-  to select M=1–16 plus M=32 and M=64 for qualification.
+  to select M=1–16 plus M=24, 32, 40, 48, 56 and 64 for TP1 performance qualification.
 - Set `LIGHTHEAD_BATCH_SIZES` to select other exact row counts within the limit.
   For example, `LIGHTHEAD_BATCH_SIZES=16,24,32,48,64` selects those shapes
   with `LIGHTHEAD_MAX_M=64` and `--max-num-seqs 64`.
@@ -277,10 +278,37 @@ that fits each width. For example, 32 requests and three draft tokens select
 M=1–16, 32, 64 and 128. An explicit `LIGHTHEAD_MAX_M` or
 `LIGHTHEAD_BATCH_SIZES` can limit startup work and graph memory.
 
-Serving uses the original vLLM head whenever the exact row count is absent
-or fails startup qualification. `--max-num-seqs` still controls scheduler
-capacity independently. Each qualified shape needs a graph and scratch space.
-Driver and kernel qualification can further limit which shapes become available.
+In default `LIGHTHEAD_MODE=performance`, ordinary TP1 sampling uses the
+smallest independently Native-qualified capture Q >= actual M. For example,
+M=21 uses Q=24 when qualified. The existing staging kernel copies real rows
+and duplicates one valid row (including seed, position and sampling parameters)
+for the Q-M dummy rows. All existing candidate bounds, capacity checks and
+dense/sampler fallback routes remain active for the captured shape. Only the
+first M sampled tokens are returned. No dummy requests are added to vLLM's
+scheduler or KV cache. FP16/BF16 GEMM results for a different M can differ in
+rounding from the original M-row stock projection: this mode does not claim
+bitwise equivalence to the unpadded stock run.
+
+Set `LIGHTHEAD_MODE=strict` (benchmark: `--lighthead-mode strict`) to
+disable M padding. Only an independently qualified exact shape is eligible;
+otherwise use the original vLLM path. Strict retains the prior exact-shape
+arithmetic and fallback contract, not a blanket guarantee of end-to-end
+determinism (including vLLM sampling/transformer kernels). Detailed
+`verify_same_state.py --audit-head` automatically uses strict. For TP>=2
+and speculative serving, strict uses stock rather than a relaxed fast route.
+TP2 performance and speculative performance retain their existing shape policy.
+
+`--max-num-seqs` still controls scheduler capacity independently. If no
+qualified capture >= M exists, or request/shape checks fail, use stock.
+Each qualified shape needs a graph and scratch space; the extra intermediate
+captures can increase startup time and VRAM. To limit memory, explicitly use
+the previous 1..16,32,64 shape list in performance mode, or lower
+`LIGHTHEAD_MAX_M`. Qualification can further limit which shapes become available.
+
+Benchmark `fallback_by_shape.csv` reports real M, capture_m, padded_steps,
+padded_actual_tokens and padding_rows (extra computed rows). Route counts,
+attempted coverage and fallback percentages count only actual output rows.
+The candidate union is the physical capture's union, attributed to the real M.
 
 With the default 32 seeds, M=64 reaches the ordinary 2,048-entry seed-union
 limit. Speculative targets use a separate 4,096-entry limit for up to M=128.
@@ -322,9 +350,9 @@ CUDA_VISIBLE_DEVICES=0 python3 scripts/verify_same_state.py \
 ```
 
 The fixed-output-length workload is deliberate: it isolates the requested
-exact M. Staggered requests can reach intermediate, unlisted shapes and bypass
-acceleration. To test all dynamic shapes, include all M you want qualified and
-budget GPU memory accordingly. For TP2 FP16, use `--tp 2`, two visible GPUs and
+exact M. Staggered TP1 performance requests use larger qualified captures;
+strict and TP2 can bypass unlisted shapes. To test exact intermediate shapes,
+include all M you want qualified and budget GPU memory accordingly. For TP2 FP16, use `--tp 2`, two visible GPUs and
 omit `--audit-head` (the TP1-only detailed audit); same-state native sampling
 verification is available without that flag.
 

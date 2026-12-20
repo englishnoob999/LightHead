@@ -74,6 +74,15 @@ inventing per-query causes. TP2 rank-local candidate counters are not summed
 as independent output-token counts. A fallback-only run with actual
 attempts is reported explicitly rather than claimed as acceleration.
 
+Default `LIGHTHEAD_MODE=performance` pads ordinary TP1 decode rows to the
+smallest qualified capture M that fits. `LIGHTHEAD_MODE=strict` disables padding
+and uses the prior exact-shape contract (TP>=2/speculative serving use stock).
+Use `--lighthead-mode strict` for the benchmark, or `--audit-head` for detailed
+same-state verification. Padding can change FP16 rounding vs. an unpadded stock
+projection. `fallback_by_shape.csv` separates actual rows, captured M and extra
+padding rows; coverage never counts dummy tokens. See [serving guide](docs/PLUGIN.md)
+for capture-memory tradeoffs.
+
 ## How it works
 
 1. Use Humming Native INT5 for a fast approximate projection over the full vocabulary.

@@ -91,6 +91,7 @@ def summarize(folder, c, repeat):
                   accounting_or_api_bad=accounting_bad)
     result['rescore_backend']=z.get('rescore_backend','lt')
     result['workspace']=z.get('workspace','private')
+    result['lighthead_mode']=z.get('lighthead_mode','performance')
     if a.get('audit_head'):
         if z.get('head_audited_tokens')!=z['attempted_tokens'] or z.get('head_audit_bad')!=0 or not z['attempted_tokens']:
             raise ValueError('full head audit not completed')
@@ -167,12 +168,14 @@ def main(argv=None):
         p.add_argument('--from-run',type=Path,required=True); p.add_argument('--out',type=Path,required=True)
         p.add_argument('--batch-sizes',type=int,nargs='+'); p.add_argument('--speed-repeats',type=int,default=1); p.add_argument('--assume-rn',action='store_true'); p.add_argument('--audit-head',action='store_true',help='Additionally audit accelerated Head internals (TP1)')
         p.add_argument('--workspace',choices=['private','shared'],default=None,help='Override workspace mode; default inherits source benchmark')
+        p.add_argument('--lighthead-mode',choices=['performance','strict'],default=None,help='Override source execution mode; --audit-head always uses strict')
         a=p.parse_args(argv)
         workloads=source_workloads(a.from_run,a.batch_sizes)
-        if a.audit_head or a.workspace is not None:
+        if a.audit_head or a.workspace is not None or a.lighthead_mode is not None:
             overrides={}
             if a.audit_head:overrides['audit_head']=True
             if a.workspace is not None:overrides['workspace']=a.workspace
+            if a.lighthead_mode is not None:overrides['lighthead_mode']=a.lighthead_mode
             workloads=((dict(settings,**overrides),bank) for settings,bank in workloads)
     else:
         p=evaluation_parser(False,same_state=True); a=p.parse_args(argv)
@@ -181,8 +184,8 @@ def main(argv=None):
         if a.dtype=='bfloat16' and (a.tp!=1 or not 2.**-20<=a.temperature<=2.**20):p.error('experimental BF16 requires TP1, Lt and bounded temperature')
         if a.head_shapes is not None and (any(not 1<=m<=a.max_m for m in a.head_shapes) or not set(a.batch_sizes)<=set(a.head_shapes)):p.error('head shapes must include each tested concurrency and fit max-m')
         if a.head_shapes is None and a.max_m>16:
-            from lighthead.integration.shape_policy import shapes
-            a.head_shapes=sorted(set(shapes(a.max_m))|set(a.batch_sizes))
+            from lighthead.integration.shape_policy import shapes,padding_enabled
+            a.head_shapes=sorted(set(shapes(a.max_m,padding=padding_enabled(a.lighthead_mode,a.tp,audit=a.audit_head)))|set(a.batch_sizes))
         if a.tp!=1 and a.audit_head:p.error('Detailed head audit requires --tp 1')
         if a.tp!=2 and (a.tp2_assets or a.tp2_capacity or a.tp2_capacity_policy!='reference'):p.error('TP2 options require --tp 2')
         if a.tp2_assets and not (a.tp2_assets/'manifest.json').is_file():p.error('missing rank assets manifest')

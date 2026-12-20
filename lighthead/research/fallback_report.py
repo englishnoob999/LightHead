@@ -2,6 +2,7 @@
 Existing compact-fast coverage is retained separately from dense LM Head use.
 """
 import re
+from lighthead.integration.shape_policy import attempted_shapes
 
 
 def pct(n,d):
@@ -12,15 +13,20 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
     shapes=[]
     if tp==1:
         counts=diagnostics['counts']
-        ms=set(qualified)
+        ms=set(attempted_shapes(counts,qualified))
         ms.update(int(match[1]) for key in counts if (match:=re.fullmatch(r'lighthead_runtime_bypass_m(\d+)',key)))
+        dispatch=diagnostics.get('loaded',{}).get('lighthead_runtime',{}).get('dispatch_m',{})
         for m in sorted(ms):
             prefix=f'lighthead_runtime_m{m}_'
             routes=[int(counts.get(prefix+f'route{i}',0))*m for i in range(5)]
             a=int(counts.get(prefix+'attempted',0))*m
             # Routes 0 and 1 both avoid the full head. Route 1 invokes the
             # native sampler on the retained logits, not the dense projection.
-            row=dict(m=m,attempted_tokens=a,compact_fast_tokens=routes[0],
+            padded_steps=int(counts.get(prefix+'padded_steps',0))
+            row=dict(m=m,capture_m=dispatch.get(str(m),m if m in qualified else None),
+                     padded_steps=padded_steps,padded_actual_tokens=m*padded_steps,
+                     padding_rows=int(counts.get(prefix+'padding_rows',0)),
+                     attempted_tokens=a,compact_fast_tokens=routes[0],
                      compact_sampler_rescue_rows=routes[1],full_stock_rows=sum(routes[2:]),
                      dense_fallback_rows=0,stock_split_tie_rows=routes[2],
                      stock_head_reject_rows=routes[3],stock_sampler_reject_rows=routes[4],
@@ -82,4 +88,9 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
                  stock_split_tie_rows=sum(r['stock_split_tie_rows'] for r in shapes) if tp==1 else None,
                  stock_head_reject_rows=sum(r['stock_head_reject_rows'] for r in shapes) if tp==1 else None,
                  stock_sampler_reject_rows=sum(r['stock_sampler_reject_rows'] for r in shapes) if tp==1 else None)
+    if tp==1:
+        summary.update(padded_steps=sum(r['padded_steps'] for r in shapes),
+                       padded_actual_tokens=sum(r['padded_actual_tokens'] for r in shapes),
+                       padding_rows=sum(r['padding_rows'] for r in shapes))
+        summary['padded_pct_of_attempted']=pct(summary['padded_actual_tokens'],attempted)
     return summary,shapes

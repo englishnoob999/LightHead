@@ -33,6 +33,10 @@ def worker(config):
     if mode=='qrita':
         from .qrita_offline import worker as qrita_worker
         return qrita_worker(cfg)
+    from lighthead.integration.shape_policy import execution_mode,padding_enabled
+    head_mode=execution_mode(a.get('lighthead_mode') or os.getenv('LIGHTHEAD_MODE'))
+    if a.get('audit_head'):head_mode='strict'
+    if tp>1 and head_mode=='strict':raise ValueError('strict LightHead acceleration requires --tp 1; use stock for strict TP>=2')
     cases=cfg.get('cases')
     if cases is not None and (not cases or not (cfg.get('verification') or cfg.get('timed_benchmark')) or cfg.get('trace')):
         raise ValueError('engine reuse requires non-traced evaluation cases')
@@ -40,7 +44,7 @@ def worker(config):
         if k.startswith(('LIGHTHEAD_','HS')) or k in ('VLLM_BATCH_INVARIANT','VLLM_USE_V2_MODEL_RUNNER','VLLM_HUMMING_INPUT_QUANT_CONFIG'):
             if k not in ('LIGHTHEAD_CACHE_DIR',):os.environ.pop(k,None)
     from lighthead.integration.public_runtime import VERIFICATION_ENV
-    os.environ.update(VERIFICATION_ENV, LIGHTHEAD_ROW_FALLBACK='0')
+    os.environ.update(VERIFICATION_ENV, LIGHTHEAD_ROW_FALLBACK='0',LIGHTHEAD_MODE=head_mode)
     os.environ.update(VLLM_PLUGINS='lighthead',LIGHTHEAD_ENABLED='1',USE_LIGHTHEAD='1',LIGHTHEAD_DEV_DIAGNOSTICS_DIR=str(root),LIGHTHEAD_DEV_REFERENCE='1' if mode=='stock' else '0',LIGHTHEAD_MAX_M=str(a['max_m']),LIGHTHEAD_TOP_K=str(a['sample_k']),LIGHTHEAD_SEED_COUNT=str(a['seed_count']),LIGHTHEAD_TOP_P=str(a['top_p']),LIGHTHEAD_TEMPERATURE=str(a['temperature']),VLLM_WORKER_MULTIPROC_METHOD='spawn',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1')
     if cfg.get('batch_invariant') or a.get('rescore_backend','lt') not in (None,'lt') or a.get('benchmark_mode','speed')!='speed':
         raise ValueError('source uses a removed diagnostic; run a new benchmark')
@@ -63,7 +67,7 @@ def worker(config):
         if a['tp']!=1 or not 2.**-20<=a['temperature']<=2.**20:raise ValueError('experimental BF16 requires TP1, Lt, bounded temperature and no batch invariance')
         os.environ['LIGHTHEAD_EXPERIMENTAL_BF16']='1'
     from lighthead.integration.shape_policy import shapes
-    selected=shapes(min(a['max_m'],a['concurrency']),a.get('head_shapes'))
+    selected=shapes(min(a['max_m'],a['concurrency']),a.get('head_shapes'),padding=padding_enabled(head_mode,tp))
     os.environ['LIGHTHEAD_BATCH_SIZES']=','.join(map(str,selected))
     full_audit=bool(a.get('audit_head',False))
     if full_audit:
@@ -118,7 +122,8 @@ def worker(config):
         expected_reference='pytorch_native'
         if any(q.get('reference')!=expected_reference or q.get('mode')!=mode or not q.get('ready') for q in ([z] if tp==1 else [r['meta'] for r in d])):
             raise RuntimeError('requested Head reference/mode not confirmed on every rank')
-    if tp==1 and (z.get('rescore_backend','lt')!=backend or bool(z.get('full_head_audit'))!=full_audit):raise RuntimeError('requested rescore backend/audit not confirmed')
+    if tp==1 and (z.get('rescore_backend','lt')!=backend or bool(z.get('full_head_audit'))!=full_audit or z.get('execution_mode')!=head_mode):raise RuntimeError('requested rescore backend/audit/execution mode not confirmed')
+    if tp==1 and mode=='speed' and bool(z.get('padding_enabled'))!=padding_enabled(head_mode,tp):raise RuntimeError('requested M-padding policy not confirmed')
     if mode=='speed' and any(bool(q.get('shared_workspace'))!=(workspace=='shared') for q in ([z] if tp==1 else [r['meta'] for r in d])):
         raise RuntimeError('requested workspace mode not confirmed on every rank')
     shapes=z.get('paths',[]) if tp==1 else z.get('collective_graph_shapes',[])
@@ -185,8 +190,10 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
         rows.append(row);csvwrite(root/'waves.csv',rows);write(root/'tokens.json',tokens)
         print('[diagnostic generation]' if (cfg.get('trace') or verify) else '[public plugin evaluation]',mode,c,i,row.get('tok_s',row['tokens']),flush=True)
     if tp==1:
-        counts=d['counts'];fast=sum(m*counts.get(f'lighthead_runtime_m{m}_route0',0) for m in shapes);attempts=sum(m*counts.get(f'lighthead_runtime_m{m}_attempted',0) for m in shapes)
-        coverage={str(m):dict(attempted=counts.get(f'lighthead_runtime_m{m}_attempted',0),compact_fast=counts.get(f'lighthead_runtime_m{m}_route0',0)) for m in shapes}
+        from lighthead.integration.shape_policy import attempted_shapes
+        counts=d['counts'];actual_ms=attempted_shapes(counts,shapes)
+        fast=sum(m*counts.get(f'lighthead_runtime_m{m}_route0',0) for m in actual_ms);attempts=sum(m*counts.get(f'lighthead_runtime_m{m}_attempted',0) for m in actual_ms)
+        coverage={str(m):dict(attempted=counts.get(f'lighthead_runtime_m{m}_attempted',0),compact_fast=counts.get(f'lighthead_runtime_m{m}_route0',0)) for m in actual_ms}
     else:
         z=d[0]['shapes'];fast=sum(m*z[str(m)].get('global_fast',0) for m in shapes);attempts=sum(m*(z[str(m)].get('global_fast',0)+z[str(m)].get('global_fallback',0)) for m in shapes)
         coverage={str(m):dict(attempted=z[str(m)].get('global_fast',0)+z[str(m)].get('global_fallback',0),compact_fast=z[str(m)].get('global_fast',0)) for m in shapes}
@@ -204,6 +211,7 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
     total=sum(x['tokens'] for x in rows)
     result=dict(complete=True,benchmark_mode=a.get('benchmark_mode','speed'),rescore_backend='lt',diagnostic_only=bool(cfg.get('trace') or verify),mode=mode,tokens=total,qualified_ms=shapes,compact_fast_tokens=fast,attempted_tokens=attempts,coverage=coverage,profile=bool(a.get('tp_profile')),native_cache_hit_ms=native_hits,native_fresh_ms=native_fresh)
     metas=[d['loaded']['lighthead_runtime']] if tp==1 else [r['meta'] for r in d]
+    result['lighthead_mode']=metas[0].get('execution_mode',a.get('lighthead_mode','performance'))
     if mode=='speed':
         from .fallback_report import fallback_report
         report,by_shape=fallback_report(d,tp,shapes,total,attempts,fast,bool(a.get('tp2_query_fallback')))
@@ -245,7 +253,8 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
 def parser(verify, same_state=False):
     p=argparse.ArgumentParser(allow_abbrev=False,description=('Verify Native and LightHead token IDs on identical hidden states (no timing)' if same_state else 'Compare generated token IDs, including Stock repeat' if verify else 'Measure public LightHead throughput and compare the same generated token IDs and texts'), epilog=('To reuse a workload: verify_same_state.py --from-run RUN --out NEW_RUN [--batch-sizes ...]' if same_state else None))
     if verify:p.add_argument('--from-run',type=Path,help='Compare existing complete benchmark run without GPUs')
-    p.add_argument('--model',help='Hugging Face model ID or local checkpoint directory');p.add_argument('--out',type=Path);p.add_argument('--tp',type=int,choices=[1,2],default=1);p.add_argument('--batch-sizes',type=int,nargs='+',default=[1,2,4,8,16]);p.add_argument('--max-m',type=int,choices=range(1,65),default=16);p.add_argument('--head-shapes',type=int,nargs='+',help='exact M shapes to qualify/capture; unspecified shapes use Vanilla');p.add_argument('--dtype',choices=['half','bfloat16'],default='half');p.add_argument('--waves',type=int,default=4);p.add_argument('--input-len',type=int,default=128);p.add_argument('--output-len',type=int,default=512);p.add_argument('--warmup-output-len',type=int,default=64);p.add_argument('--max-model-len',type=int,default=None,help='default: TP1 8192; TP2 smallest legacy-comparable limit >=1024');p.add_argument('--seed',type=int,default=1270000);p.add_argument('--sample-k',type=int,default=20);p.add_argument('--seed-count',type=int,default=32);p.add_argument('--top-p',type=float,default=.95);p.add_argument('--temperature',type=float,default=.6);p.add_argument('--gpu-memory-utilization',type=float,default=.6);p.add_argument('--kv-cache-memory-bytes',type=int,default=4294967296);p.add_argument('--linear-backend',choices=['marlin','humming'],default='marlin');p.add_argument('--stock-repeats','--vanilla-repeats',dest='stock_repeats',type=int,default=2 if verify else 1) if not same_state else p.set_defaults(stock_repeats=1);p.add_argument('--speed-repeats',type=int,default=1);p.add_argument('--prompts',type=Path);p.add_argument('--random-input',action='store_true');p.add_argument('--fixed-m',action='store_true');p.add_argument('--assume-rn',action='store_true')
+    p.add_argument('--model',help='Hugging Face model ID or local checkpoint directory');p.add_argument('--out',type=Path);p.add_argument('--tp',type=int,choices=[1,2],default=1);p.add_argument('--batch-sizes',type=int,nargs='+',default=[1,2,4,8,16]);p.add_argument('--max-m',type=int,choices=range(1,65),default=16);p.add_argument('--head-shapes',type=int,nargs='+',help='exact M shapes to qualify/capture; TP1 performance can pad intermediate M');p.add_argument('--dtype',choices=['half','bfloat16'],default='half');p.add_argument('--waves',type=int,default=4);p.add_argument('--input-len',type=int,default=128);p.add_argument('--output-len',type=int,default=512);p.add_argument('--warmup-output-len',type=int,default=64);p.add_argument('--max-model-len',type=int,default=None,help='default: TP1 8192; TP2 smallest legacy-comparable limit >=1024');p.add_argument('--seed',type=int,default=1270000);p.add_argument('--sample-k',type=int,default=20);p.add_argument('--seed-count',type=int,default=32);p.add_argument('--top-p',type=float,default=.95);p.add_argument('--temperature',type=float,default=.6);p.add_argument('--gpu-memory-utilization',type=float,default=.6);p.add_argument('--kv-cache-memory-bytes',type=int,default=4294967296);p.add_argument('--linear-backend',choices=['marlin','humming'],default='marlin');p.add_argument('--stock-repeats','--vanilla-repeats',dest='stock_repeats',type=int,default=2 if verify else 1) if not same_state else p.set_defaults(stock_repeats=1);p.add_argument('--speed-repeats',type=int,default=1);p.add_argument('--prompts',type=Path);p.add_argument('--random-input',action='store_true');p.add_argument('--fixed-m',action='store_true');p.add_argument('--assume-rn',action='store_true')
+    p.add_argument('--lighthead-mode',choices=['performance','strict'],default=os.getenv('LIGHTHEAD_MODE','performance'),help='TP1 performance pads missing M; strict uses qualified exact M only')
     p.add_argument('--tp2-capacity-policy',choices=['reference','adaptive'],default='reference');p.add_argument('--tp2-capacity',type=int,choices=[0,64,96,128,192,256,384,512,768,1024,1536,2048],default=0);p.add_argument('--tp2-assets',type=Path,help='developer-only: reuse exact prior rank assets');p.add_argument('--tp-profile',action='store_true',help='TP2 diagnostic CUDA event timing; not a normal throughput benchmark') if not same_state else p.set_defaults(tp_profile=False)
     p.add_argument('--tp2-seed-mode',choices=['native','rowwise','rowwise_splitk'],default='native',help='Experimental per-query seed projection (requires optimized TP2 query mode)')
     p.add_argument('--tp2-query-mode',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global'],default='legacy',help='Query rescore experiment (with --tp2-query-fallback)')
@@ -267,6 +276,9 @@ def apply_benchmark_mode(a):
     """Resolve the single supported backend and workspace defaults."""
     a.benchmark_mode='speed'
     a.rescore_backend='lt'
+    from lighthead.integration.shape_policy import execution_mode
+    a.lighthead_mode=execution_mode(getattr(a,'lighthead_mode',None) or os.getenv('LIGHTHEAD_MODE'))
+    if a.tp>1 and a.lighthead_mode=='strict':raise ValueError('strict LightHead acceleration requires --tp 1; use stock for strict TP>=2')
     from lighthead.native.lt_backend.workspace import resolve_workspace
     a.workspace=resolve_workspace(getattr(a,'workspace',None),a.tp)
     return a
@@ -304,7 +316,7 @@ def run(a):
     reuse=not (getattr(a,'per_c_engine',False) or a.tp_profile)
     jobs=[];rows=[];prepared=[]
     def save(complete=False):
-        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),combined_e2e=True,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode','legacy'),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
+        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode','legacy'),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
         fields=list(dict.fromkeys(k for r in rows for k in r))
         csvwrite(out/'speed.csv',[{k:r.get(k) for k in fields} for r in sorted(rows,key=lambda r:(r['c'],r['mode']!='stock',r['repeat']))])
         reports=[r for r in rows if r['mode']=='speed']
@@ -336,7 +348,7 @@ def run(a):
                     z=json.loads((root/'result.json').read_text());assert z['complete'] and not z.get('diagnostic_only')
                     if mode=='stock' and i==1:bases[c]=z['tok_s']
                     if mode=='qrita' and z.get('qrita_dispatch_confirmed') is not True:raise RuntimeError('unconfirmed Qrita result')
-                    row=dict(c=c,mode=mode,repeat=i,tok_s=z['tok_s'],speedup_vs_stock1=z['tok_s']/bases[c],compact_fast_tokens=z['compact_fast_tokens'],attempted_tokens=z['attempted_tokens'],total_tokens=z['tokens'],profile=z.get('profile',False),native_cache_hit_ms=';'.join(map(str,z.get('native_cache_hit_ms',[]))),native_fresh_ms=';'.join(map(str,z.get('native_fresh_ms',[]))));row.update(z.get('fallback',{}));rows.append(row);print(row,flush=True)
+                    row=dict(c=c,mode=mode,repeat=i,tok_s=z['tok_s'],speedup_vs_stock1=z['tok_s']/bases[c],compact_fast_tokens=z['compact_fast_tokens'],attempted_tokens=z['attempted_tokens'],total_tokens=z['tokens'],profile=z.get('profile',False),lighthead_mode=z.get('lighthead_mode',a.lighthead_mode),native_cache_hit_ms=';'.join(map(str,z.get('native_cache_hit_ms',[]))),native_fresh_ms=';'.join(map(str,z.get('native_fresh_ms',[]))));row.update(z.get('fallback',{}));rows.append(row);print(row,flush=True)
                     jobs.append(dict(c=c,mode=mode,repeat=i,path=str(root.relative_to(out)),engine_log=str(log.relative_to(out))))
                     save()
     save(True);return out
@@ -394,7 +406,7 @@ def verify_run(root,out=None):
                 matching_token_positions=r['matching_token_positions'],total_tokens=r['total_tokens'],token_match_pct=r['token_match_pct'],
                 exact_sequences=r['exact_sequences'],total_sequences=n,sequence_match_pct=100*r['exact_sequences']/n,
                 exact_text_sequences=r['exact_text_sequences'],text_match_pct=100*r['exact_text_sequences']/n,
-                compact_fast_tokens=speed['compact_fast_tokens'],attempted_tokens=speed['attempted_tokens'],workspace=speed.get('workspace','private'),lighthead_additional_allocated_bytes=max(speed.get('additional_allocated_bytes_per_rank',[0])),lighthead_additional_reserved_bytes=max(speed.get('additional_reserved_bytes_per_rank',[0])),lighthead_shared_workspace_bytes=max(speed.get('shared_workspace_bytes_per_rank',[0])),status='MATCH' if r['exact'] and r['text_exact'] is not False else 'UNMATCH',diagnostic_status=status['status'],missing_fast_ms=status['missing_fast_ms'],**speed.get('fallback',{})))
+                compact_fast_tokens=speed['compact_fast_tokens'],attempted_tokens=speed['attempted_tokens'],workspace=speed.get('workspace','private'),lighthead_mode=speed.get('lighthead_mode',man.get('lighthead_mode','legacy_exact')),lighthead_additional_allocated_bytes=max(speed.get('additional_allocated_bytes_per_rank',[0])),lighthead_additional_reserved_bytes=max(speed.get('additional_reserved_bytes_per_rank',[0])),lighthead_shared_workspace_bytes=max(speed.get('shared_workspace_bytes_per_rank',[0])),status='MATCH' if r['exact'] and r['text_exact'] is not False else 'UNMATCH',diagnostic_status=status['status'],missing_fast_ms=status['missing_fast_ms'],**speed.get('fallback',{})))
         csvwrite(dst/'summary.csv',report)
         print('\nC   vLLM w/o Qrita tok/s   LightHead tok/s    Gain    Token match    Exact texts    Status',flush=True)
         for r in report:
@@ -415,13 +427,14 @@ def main(verify=False):
     if a.head_shapes is not None and (any(not 1<=m<=a.max_m for m in a.head_shapes) or not set(a.batch_sizes)<=set(a.head_shapes)):p.error('head shapes must include each tested concurrency and fit max-m')
     if a.head_shapes is None and a.max_m>16:
         from lighthead.integration.shape_policy import shapes
-        a.head_shapes=sorted(set(shapes(a.max_m))|set(a.batch_sizes))
+        from lighthead.integration.shape_policy import padding_enabled
+        a.head_shapes=sorted(set(shapes(a.max_m,padding=padding_enabled(a.lighthead_mode,a.tp)))|set(a.batch_sizes))
     if not(a.assume_rn or rn_assumptions_accepted()):p.error('explicit conditional RN assumptions required')
     if not (all(1<=m<=a.max_m<=64 for m in a.batch_sizes) and 1<=a.sample_k<=a.seed_count<=256 and a.seed_count*a.max_m<=2048 and 0<a.top_p<=1 and 0<a.temperature<float('inf') and min(a.waves,a.input_len,a.output_len,a.warmup_output_len,a.stock_repeats,a.speed_repeats)>0 and (a.max_model_len is None or a.max_model_len>=a.input_len+max(a.output_len,a.warmup_output_len))):p.error('invalid settings')
     if not verify:
         try:apply_benchmark_mode(a)
         except ValueError as exc:p.error(str(exc))
-        print(f'[benchmark] mode={a.benchmark_mode} rescore={a.rescore_backend} workspace={a.workspace} fixed_output_lengths={a.fixed_m} per_c_engine={a.per_c_engine} vanilla_repeats={a.stock_repeats}',flush=True)
+        print(f'[benchmark] mode={a.benchmark_mode} lighthead_mode={a.lighthead_mode} rescore={a.rescore_backend} workspace={a.workspace} fixed_output_lengths={a.fixed_m} per_c_engine={a.per_c_engine} vanilla_repeats={a.stock_repeats}',flush=True)
     if getattr(a,'compare_qrita',False) and (a.tp!=1 or os.getenv('VLLM_ENABLE_V1_MULTIPROCESSING')!='0' or not 0<a.top_p<1 or a.tp_profile):p.error('--compare-qrita requires TP1, VLLM_ENABLE_V1_MULTIPROCESSING=0, active top-p and no profiling')
     if a.tp2_seed_mode!='native' and (not a.tp2_query_fallback or a.tp2_query_mode=='legacy'):p.error('rowwise seed requires optimized TP2 query mode')
     if a.tp2_query_mode=='direct_fused_global' and a.tp2_seed_mode!='native':p.error('global threshold requires native seed')

@@ -33,7 +33,7 @@ def candidate_argmax(Keys, Values, Targets, Tokens, Bad, N:tl.constexpr,
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False):
         if not dynamic:raise ValueError("dynamic serving only")
         self.policy=policy;self.layout=layout;self.dynamic=True
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
@@ -65,10 +65,7 @@ class DynamicServingPath(DynamicCapacityPath):
                     setattr(s,name,getattr(self.sampler,name))
             self.sampler.materialize=lambda keys:self._materializers[self.audit_capacity()](keys)
         self.enabled=torch.ones(len(self.active_caps),device=dev,dtype=torch.bool)
-        self.route_counts=torch.zeros(5,device=dev,dtype=torch.int64)
-        self.capacity_counts=torch.zeros(len(caps)+1,device=dev,dtype=torch.int64)
-        self.capacity_fast_counts=torch.zeros_like(self.capacity_counts)
-        self.candidate_sum=torch.zeros(1,device=dev,dtype=torch.int64);self.candidate_max=torch.zeros_like(self.candidate_sum)
+        self.init_stats(x,caps,padding)
         BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph,keep_logits=not greedy_target)
         self.reset_stats()
 
@@ -159,5 +156,5 @@ class DynamicServingPath(DynamicCapacityPath):
         # The ordinary serving plan has one final capacity and a fixed key buffer.
         candidate_keys = self._keys[self.capmax] if len(self.active_caps) == 1 else None
         samp.finish_dynamic(head_good,full_fallback,if_body,keys=candidate_keys)
-        account[(1,)](samp.route,self.used_capacity,uc,self.route_counts,self.capacity_counts,self.capacity_fast_counts,self.candidate_sum,self.candidate_max,tuple(self.native),num_warps=1)
+        self.account_route(samp,uc)
         return samp.token

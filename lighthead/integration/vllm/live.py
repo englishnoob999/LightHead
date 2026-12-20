@@ -4,6 +4,7 @@ Experimental neutral FP16 TP1 model-family extension; all original live guards r
 import functools,inspect,json,os
 from pathlib import Path
 from lighthead.sampling.policy import Policy,allowed,f32,serving_rows
+from lighthead.integration.shape_policy import dispatch_shapes
 from lighthead.native.lt_backend.gate import validated_caps
 from lighthead.native.lt_backend.cache import identity_config,read_entry,revoke
 from lighthead.utils.common import sha
@@ -29,6 +30,12 @@ def fingerprint(w,weight_hash,config,old_sample,old_runner):
     props=torch.cuda.get_device_properties(w.device)
     return dict(weight=weight_hash,asset=sha(config['asset']),settings={k:v for k,v in config.items() if k not in ('mode','audit_file','root')},gpu=dict(name=props.name,uuid=str(getattr(props,'uuid','unknown')),sm=list(torch.cuda.get_device_capability(w.device))),torch=str(torch.__version__),torch_git=str(torch.version.git_version),cuda=str(torch.version.cuda),vllm=str(vllm.__version__),triton=str(triton.__version__),humming=str(getattr(humming,'__version__','unknown')),libs=loaded_cuda_libs(),sources=files)
 
+def stats_views(p,m):
+    if hasattr(p,'stats_views'):return p.stats_views(m)
+    # Historical non-public dispatch paths have exact-M counters only.
+    return p.route_counts,p.capacity_counts,p.capacity_fast_counts,p.candidate_sum,p.candidate_max
+
+
 class Snapshots:
     def __init__(self,paths):
         import torch
@@ -45,7 +52,8 @@ class Snapshots:
                 self.items[m][2]=False
             if not self.items[m][2]:
                 p=self.paths[m];l=len(p.native)+1
-                buf[:5].copy_(p.route_counts,non_blocking=True);buf[5:5+l].copy_(p.capacity_counts,non_blocking=True);buf[5+l:5+2*l].copy_(p.capacity_fast_counts,non_blocking=True);buf[-2:-1].copy_(p.candidate_sum,non_blocking=True);buf[-1:].copy_(p.candidate_max,non_blocking=True);event.record();self.items[m][2]=True
+                routes,selected,fast,candidate_sum,candidate_max=stats_views(p,m)
+                buf[:5].copy_(routes,non_blocking=True);buf[5:5+l].copy_(selected,non_blocking=True);buf[5+l:5+2*l].copy_(fast,non_blocking=True);buf[-2:-1].copy_(candidate_sum,non_blocking=True);buf[-1:].copy_(candidate_max,non_blocking=True);event.record();self.items[m][2]=True
 
 def install(runtime_config=None):
     global _installed,_flush_worker
@@ -75,6 +83,8 @@ def install(runtime_config=None):
     cfg=runtime_config if runtime_config is not None else json.loads(Path(os.environ['LIGHTHEAD_RUNTIME_CONFIG']).read_text());public=cfg.get('public_startup',False);mode=cfg['mode'];opt=cfg['sampler'];counts=plugin.COUNTS
     dynamic=bool(cfg.get('serving_dynamic'))
     full_audit=bool(cfg.get('dev_full_audit'))
+    execution_mode=cfg.get('execution_mode','strict')
+    pad_m=bool(public and mode=='speed' and cfg.get('pad_m') and execution_mode=='performance' and not full_audit)
     if full_audit and (not public or dynamic or mode!='speed'):
         raise RuntimeError('full head audit is TP1 diagnostic speed path only')
     if not str(vllm.__version__).startswith('0.34.0') or os.getenv('LIGHTHEAD_BASE_MODE')!='stock' or mode not in ('stock','audit','speed'):raise RuntimeError('LightHead runtime requires vLLM 0.34.0 V2 stock base')
@@ -93,7 +103,7 @@ def install(runtime_config=None):
         torch.backends.cuda.matmul.allow_tf32=False;torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction=False
         if hasattr(torch.backends.cuda.matmul,'allow_fp16_accumulation'):torch.backends.cuda.matmul.allow_fp16_accumulation=False
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False
-    state=dict(runner=None,paths={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic),snapshots=None)
+    state=dict(runner=None,paths={},dispatch={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic),snapshots=None)
     explicit=os.getenv("LIGHTHEAD_EXPLICIT_DIAGNOSTICS")=="1"
     prev_flush=plugin.flush
     def flush():
@@ -109,12 +119,14 @@ def install(runtime_config=None):
             for p in state['paths'].values():p.reset_stats()
             torch.cuda.synchronize()
         elif mode=='speed':
-            for m,p in state['paths'].items():
-                for i,v in enumerate(p.route_counts.tolist()):counts[f'lighthead_runtime_m{m}_route{i}']=v
+            for m,bucket in state['dispatch'].items():
+                p=state['paths'][bucket]
+                routes,selected,fast,candidate_sum,candidate_max=stats_views(p,m)
+                for i,v in enumerate(routes.tolist()):counts[f'lighthead_runtime_m{m}_route{i}']=v
                 for i,c in enumerate([0]+p.native):
-                    counts[f'lighthead_runtime_m{m}_cap{c}_selected']=p.capacity_counts[i].item()
-                    counts[f'lighthead_runtime_m{m}_cap{c}_fast']=p.capacity_fast_counts[i].item()
-                counts[f'lighthead_runtime_m{m}_candidate_sum']=p.candidate_sum.item();counts[f'lighthead_runtime_m{m}_candidate_max']=p.candidate_max.item()
+                    counts[f'lighthead_runtime_m{m}_cap{c}_selected']=selected[i].item()
+                    counts[f'lighthead_runtime_m{m}_cap{c}_fast']=fast[i].item()
+                counts[f'lighthead_runtime_m{m}_candidate_sum']=candidate_sum.item();counts[f'lighthead_runtime_m{m}_candidate_max']=candidate_max.item()
         prev_flush()
         return dict(mode=mode,scope='timed_waves')
     _flush_worker=flush_rpc
@@ -122,9 +134,9 @@ def install(runtime_config=None):
     @torch.inference_mode()
     def load(self,*a,**kw):
         out=old_load(self,*a,**kw);state['runner']=self
-        state.update(paths={}, m=0, verification=None, snapshots=None, scratch=None)
+        state.update(paths={}, dispatch={}, m=0, verification=None, snapshots=None, scratch=None)
         state['policy'].requests.clear()
-        plugin.LOADED['lighthead_runtime']=dict(ready=mode=='stock',mode=mode,paths=[],reference='pytorch_native',lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True);flush()
+        plugin.LOADED['lighthead_runtime']=dict(ready=mode=='stock',mode=mode,execution_mode=execution_mode,padding_enabled=False,paths=[],reference='pytorch_native',lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True);flush()
         if mode=='stock':return out
         spec = getattr(self, 'speculative_config', None)
         if spec is not None or getattr(self, 'speculator', None) is not None:
@@ -412,6 +424,7 @@ def install(runtime_config=None):
                 stock_draft_tokens=stock_draft_tokens, greedy_target=role == 'target',
                 row_fallback=row_fallback,
             ) if dynamic else {}
+            if pad_m and not greedy_logits:path_options['padding']=True
             p=make_path(dispatch_mode,h,x,caps,cfg['seed_count'],cfg['policy'],'legacy',opt['p'],opt['temperature'],fp64,enabled=enabled,**path_options)
             enabled_by_m[str(m)]=enabled
             dispatch_by_m[str(m)]=dict(mode=dispatch_mode,planned=planned,enabled=enabled,conditional_nodes=node_count(dispatch_mode,enabled))
@@ -445,7 +458,7 @@ def install(runtime_config=None):
                     raise RuntimeError(f'LightHead {role} greedy projection mismatch M={m}')
             else:
                 # Warm fused input gather before the first real decode; no CPU flag reads in replay.
-                inds=torch.arange(m,device=w.device,dtype=torch.int64);stage_inputs[(m,)](x,inds,inds,inds,inds,p.x,p.sampler.seeds,p.sampler.pos,p.d,tr.next_power_of_2(p.d),num_warps=4)
+                inds=torch.arange(m,device=w.device,dtype=torch.int64);stage_inputs[(m,)](x,inds,inds,inds,inds,p.x,p.sampler.seeds,p.sampler.pos,p.d,tr.next_power_of_2(p.d),m,getattr(p,'stats_m',None),num_warps=4)
                 # Startup-only forced fallback on the exact captured graph.
                 p.force.fill_(True)
                 try:
@@ -473,8 +486,10 @@ def install(runtime_config=None):
         state['softcap']=softcap;state['raw_projection']=raw_projection
         plugin.LOADED['lighthead_runtime']['softcap']=softcap.cap if softcap is not None else None
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
-        if mode=='speed' and not explicit:state['snapshots']=Snapshots(paths)
-        if public:print(f'[LightHead] TP1 ready M={sorted(paths)}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
+        state['dispatch']=dispatch_shapes(paths,padding=pad_m)
+        if mode=='speed' and not explicit:state['snapshots']=Snapshots({m:paths[b] for m,b in state['dispatch'].items()})
+        plugin.LOADED['lighthead_runtime'].update(padding_enabled=pad_m,dispatch_m={str(m):b for m,b in state['dispatch'].items()})
+        if public:print(f'[LightHead] TP1 ready M={sorted(paths)}; mode={execution_mode}; padding={pad_m}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
         plugin.LOADED['lighthead_runtime'].update(ready=True,paths=sorted(paths),fingerprint=key,qualification=qualification,selected_caps={str(m):p.native for m,p in paths.items()},additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,profiler_qualification=bool(profiled) and (not public),isolated_qualification=public,profiled_ms=profiled,cache_hit_ms=hits,missing_cache_ms=missing,fresh_selected_checks=checks,dynamic_capacity=True,lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuned_configs=plans,dispatch_by_m=dispatch_by_m,dispatch_planned_fp64_gumbel=planned_fp64,dispatch_live_fp64_gumbel=bool(fp64),enabled_caps=enabled_by_m,seed_caps={str(m):p.seed_cap for m,p in paths.items()});flush();return None
     @functools.wraps(old_execute)
     def execute(self,*a,**kw):
@@ -494,7 +509,7 @@ def install(runtime_config=None):
         if mode=='stock' or self is not state['runner'] or torch.cuda.is_current_stream_capturing():return old_runner(self,hidden_states,ib,grammar_output)
         if dynamic:
             m = serving_rows(ib)
-        s=self.sampler;p=state['paths'].get(m)
+        s=self.sampler;bucket=state['dispatch'].get(m);p=state['paths'].get(bucket)
         verification = state['verification']
         if verification is not None:
             if verification_allowed(self, s, ib, grammar_output, m, verification.paths):
@@ -519,13 +534,18 @@ def install(runtime_config=None):
             counts['lighthead_runtime_workspace_stream_bypass']+=1
             counts[f'lighthead_runtime_bypass_workspace_stream_m{m}']+=1
             return old_runner(self,hidden_states,ib,grammar_output)
+        stats_m=getattr(p,'stats_m',None)
         if dynamic:
             from lighthead.sampling.kernels import stage_request
-            stage_request(h,inds,seeds,mapping,positions,p.x,p.sampler.seeds,p.sampler.pos,p.sampler,s.sampling_states)
-        else:stage_inputs[(m,)](h,inds,seeds,mapping,positions,p.x,p.sampler.seeds,p.sampler.pos,p.d,tr.next_power_of_2(p.d),num_warps=4)
+            stage_request(h,inds,seeds,mapping,positions,p.x,p.sampler.seeds,p.sampler.pos,p.sampler,s.sampling_states,stats_m)
+        else:stage_inputs[(bucket,)](h,inds,seeds,mapping,positions,p.x,p.sampler.seeds,p.sampler.pos,p.d,tr.next_power_of_2(p.d),m,stats_m,num_warps=4)
         p.graph.replay()
         counts[f'lighthead_runtime_m{m}_attempted']+=1
-        token=p.sampler.token.clone()
+        if bucket!=m:
+            counts[f'lighthead_runtime_m{m}_padded_steps']+=1
+            counts[f'lighthead_runtime_m{m}_padding_rows']+=bucket-m
+        # Only actual requests leave the head; duplicated rows never reach vLLM.
+        token=p.sampler.token[:m].clone()
         if mode=='audit' or full_audit:
             ref_logits=self.model_state.compute_sample_logits(p.x);ref_token,ref=old_sample(s,ref_logits.clone(),ib.expanded_idx_mapping,ib.idx_mapping,ib.idx_mapping_np,positions[inds],ib.input_ids[inds],ib.expanded_local_pos,ib.seq_lens_cpu_upper_bound.numpy(),return_logprobs=False)
             actual=p.sampler.materialize(p.keys);bad=int((actual.contiguous().view(torch.int32)!=ref.contiguous().view(torch.int32)).sum().item());tb=int((token.reshape(-1)!=ref_token.reshape(-1)).sum().item());route=int(p.sampler.route.item())

@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 from lighthead.sampling.policy import f32
 from lighthead.integration.bootstrap import rn_assumptions_accepted
-from lighthead.integration.shape_policy import MAX_M,MAX_SPEC_M,MAX_TP_SPEC_M,MAX_SPEC_SEED_UNION,shapes,geometry_ok
+from lighthead.integration.shape_policy import MAX_M,MAX_SPEC_M,MAX_TP_SPEC_M,MAX_SPEC_SEED_UNION,shapes,geometry_ok,execution_mode,padding_enabled
 
 _registered=False
 
@@ -39,8 +39,12 @@ def options(tp, max_m=None, *, decode_widths=None):
         if configured_max is None and max_m is None:
             m=min(m,MAX_SPEC_SEED_UNION//s)
     if not geometry_ok(m,s,speculative=speculative,split_seeds=split_seeds):raise ValueError('LightHead seed geometry exceeds the startup capacity limit')
+    policy=execution_mode(os.getenv('LIGHTHEAD_MODE'))
+    audit=os.getenv('LIGHTHEAD_DEV_FULL_AUDIT')=='1'
+    if audit:policy='strict'
+    padding=padding_enabled(policy,tp,speculative=speculative,audit=audit)
     requested=os.getenv('LIGHTHEAD_BATCH_SIZES')
-    selected=shapes(m,[int(v) for v in requested.split(',')] if requested else None,decode_widths=decode_widths,split_seeds=split_seeds)
+    selected=shapes(m,[int(v) for v in requested.split(',')] if requested else None,decode_widths=decode_widths,split_seeds=split_seeds,padding=padding)
     cache=Path(os.getenv('LIGHTHEAD_CACHE_DIR',str(Path(os.getenv('XDG_CACHE_HOME',str(Path.home()/'.cache')))/'lighthead'))).expanduser().resolve()
     cache.mkdir(parents=True,exist_ok=True)
     diag=os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR');root=Path(diag or tempfile.mkdtemp(prefix='runtime-',dir=cache)).resolve();root.mkdir(parents=True,exist_ok=True)
@@ -57,6 +61,10 @@ def options(tp, max_m=None, *, decode_widths=None):
     elif os.getenv('LIGHTHEAD_SPLIT_INT8_MODE') is not None or os.getenv('LIGHTHEAD_SPLIT_INT8_TILE') is not None:
         raise ValueError('split INT8 mode/tile requires LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
     cfg['serving_dynamic']=not bool(diag)
+    cfg['execution_mode']=policy
+    cfg['pad_m']=padding
+    if policy=='strict' and tp>1 and mode!='stock':
+        raise ValueError('strict LightHead acceleration currently requires TP=1; use stock vLLM for strict TP>=2')
     if split_seeds:cfg['split_speculative_seeds']=True
     workspace=os.getenv('LIGHTHEAD_SHARE_WORKSPACE')
     if workspace not in (None,'0','1'):raise ValueError('LIGHTHEAD_SHARE_WORKSPACE must be 0 or 1')
@@ -107,7 +115,7 @@ def options(tp, max_m=None, *, decode_widths=None):
 
 
 def capacities(m,seed_count,k,tp,*,hint=None,speculative=False):
-    # Performance hints only. No padding M. Overflow goes to exact fallback.
+    # Capacity hints for the qualified capture M; overflow goes to dense fallback.
     from lighthead.native.lt_backend.gate import geometry
     grid=geometry(4096,k,seed_count,m,limit=4096 if speculative or (tp==1 and m>16) else 2048,speculative=speculative)
     if hint is None:hint=(192 if m==1 else 256 if m==2 else 384 if m<=6 else 512 if m<=8 else 1024 if m<=16 else 2048 if m<=32 else 4096) if tp==1 else (256 if m<=2 else 512 if m<=8 else 1024 if m<=16 else 2048)
@@ -308,6 +316,9 @@ def register():
         from vllm.distributed import get_tensor_model_parallel_world_size,get_pp_group
         tp=get_tensor_model_parallel_world_size()
         spec = getattr(self, 'speculative_config', None)
+        policy=execution_mode(os.getenv('LIGHTHEAD_MODE'))
+        if policy=='strict' and (tp>1 or spec is not None) and not developer:
+            print('[LightHead] Stock only: strict mode currently supports ordinary TP1 sampling',flush=True);return original(self,*a,**kw)
         if (tp<1 or get_pp_group().world_size!=1
                 or (tp>2 and (spec is None or developer))):
             print('[LightHead] Stock only: unsupported TP/PP',flush=True);return original(self,*a,**kw)

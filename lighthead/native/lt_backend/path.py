@@ -27,7 +27,12 @@ def plan(Count,OK,Force,Bad,Enabled,Flags,N:tl.constexpr,CAPS:tl.constexpr):
         tl.store(Flags+i,take);claimed=claimed|take
 
 @tr.jit
-def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS:tl.constexpr):
+def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS:tl.constexpr,ActualM=None,STRIDE:tl.constexpr=0):
+    if ActualM is not None:
+        # The capture is fixed, but the stats row is selected by the staged real M.
+        offset=tl.load(ActualM)*STRIDE
+        Routes=Routes+offset;Selected=Selected+offset;Fast=Fast+offset
+        CandidateSum=CandidateSum+offset;CandidateMax=CandidateMax+offset
     r=tl.load(Route);c=tl.load(Used);n=tl.load(Count).to(tl.int64)
     tl.atomic_add(Routes+r,1,sem='relaxed')
     # slot 0 = no sparse head selected; remaining slots correspond to caps.
@@ -41,7 +46,7 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
 
 
 class DynamicCapacityPath(ProgressiveSamplingPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False):
         self.policy=policy;self.layout=layout
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
@@ -60,15 +65,31 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
                 setattr(s,name,getattr(self.sampler,name))
         self.sampler.materialize=lambda keys:self._materializers[self.audit_capacity()](keys)
         self.enabled=torch.ones(len(self.active_caps),device=dev,dtype=torch.bool)
-        self.route_counts=torch.zeros(5,device=dev,dtype=torch.int64)
-        self.capacity_counts=torch.zeros(len(caps)+1,device=dev,dtype=torch.int64)
-        self.capacity_fast_counts=torch.zeros_like(self.capacity_counts)
-        self.candidate_sum=torch.zeros(1,device=dev,dtype=torch.int64);self.candidate_max=torch.zeros_like(self.candidate_sum)
+        self.init_stats(x,caps,padding)
         BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph)
         self.reset_stats()
 
+    def init_stats(self,x,caps,padding):
+        self.stats_width=5+2*(len(caps)+1)+2
+        self.stats_cap_slots=len(caps)+1
+        m=x.shape[0]
+        self.stats_m=torch.full((),m,device=x.device,dtype=torch.int32) if padding else None
+        self.stats_buffer=torch.zeros((m+1 if padding else 1,self.stats_width),device=x.device,dtype=torch.int64)
+        (self.route_counts,self.capacity_counts,self.capacity_fast_counts,
+         self.candidate_sum,self.candidate_max)=self.stats_views(m)
+
+    def stats_views(self,m):
+        row=self.stats_buffer[m if self.stats_m is not None else 0]
+        l=self.stats_cap_slots
+        return row[:5],row[5:5+l],row[5+l:5+2*l],row[-2:-1],row[-1:]
+
+    def account_route(self,samp,uc):
+        views=self.stats_views(0)
+        account[(1,)](samp.route,self.used_capacity,uc,*views,tuple(self.native),
+                      self.stats_m,self.stats_width,num_warps=1)
+
     def reset_stats(self):
-        for t in (self.route_counts,self.capacity_counts,self.capacity_fast_counts,self.candidate_sum,self.candidate_max):t.zero_()
+        self.stats_buffer.zero_()
 
     def audit_capacity(self):
         # Only used by host-side audit / mismatch dump, NEVER by replay.
@@ -136,7 +157,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
                 samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body)
             else:
                 samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,transform_full=softcap.transform)
-            account[(1,)](samp.route,self.used_capacity,uc,self.route_counts,self.capacity_counts,self.capacity_fast_counts,self.candidate_sum,self.candidate_max,tuple(self.native),num_warps=1)
+            self.account_route(samp,uc)
             return samp.token
         candidate=head_good&(samp.reason==1).any()&(samp.reason!=4).all()
         # Scatter only the active branch; one common full-width native filter.
@@ -158,5 +179,5 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         def full_recompute():samp.native(stock_logits());samp.route.copy_(torch.where(samp.route==2,2,4))
         if_body(~head_good,full_head)
         if_body(head_good&((samp.reason==4).any()|(samp.route==2)),full_recompute)
-        account[(1,)](samp.route,self.used_capacity,uc,self.route_counts,self.capacity_counts,self.capacity_fast_counts,self.candidate_sum,self.candidate_max,tuple(self.native),num_warps=1)
+        self.account_route(samp,uc)
         return samp.token
