@@ -151,6 +151,11 @@ def checkpoint_tensor(model,c,name):
             candidates=[name,'language_model.'+name,'model.language_model.'+name]
     for key in candidates:
         if key in keys:return model/keys[key],key
+    prefixes=tuple(key.removesuffix('.weight')+'.' for key in candidates)
+    quant_suffixes=('qweight','qzeros','scales','g_idx','weight_packed','weight_scale','weight_zero_point','weight_shape','weight_scale_inv')
+    quantized=sorted(key for key in keys if key.startswith(prefixes) and key.rsplit('.',1)[-1] in quant_suffixes)
+    if quantized:
+        raise ValueError(f'quantized checkpoint tensor {name} is unsupported by LightHead; found {quantized[:8]}; use a floating LM Head/embedding checkpoint')
     raise ValueError(f'missing floating checkpoint tensor {name}; checked {candidates}')
 
 

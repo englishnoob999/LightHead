@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 from lighthead.data.model_cache import resolve_model, validate_snapshot, cached_revision
+from lighthead.integration.vllm.contract import checkpoint_tensor, checkpoint_head_name
 
 
 def fixture(root):
@@ -82,10 +83,71 @@ class ModelCacheTests(unittest.TestCase):
             (path / 'norm.safetensors').touch()
             self.assertEqual(validate_snapshot(path), path)
 
+    def test_wrapped_moe_sharded_cache_hit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = fixture(tmp)
+            (path / 'model.safetensors').unlink()
+            cfg = {'model_type': 'qwen3_5_moe', 'tie_word_embeddings': False,
+                   'text_config': {'model_type': 'qwen3_5_moe_text'}}
+            weights = {'lm_head.weight': 'head.safetensors',
+                       'model.language_model.norm.weight': 'norm.safetensors'}
+            (path / 'config.json').write_text(json.dumps(cfg))
+            (path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': weights}))
+            for shard in weights.values():
+                (path / shard).touch()
+            download = Mock(return_value=str(path))
+            self.assertEqual(resolve_model('org/model', download=download), path)
+            download.assert_called_once_with(repo_id='org/model', revision='main', local_files_only=True)
+            self.assertEqual(checkpoint_tensor(path, cfg, 'model.norm.weight'),
+                             (path / 'norm.safetensors', 'model.language_model.norm.weight'))
+            self.assertEqual(checkpoint_head_name(cfg), 'lm_head.weight')
+
+    def test_tied_gemma_shards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = fixture(tmp)
+            (path / 'model.safetensors').unlink()
+            cfg = {'model_type': 'gemma4',
+                   'text_config': {'model_type': 'gemma4_text', 'tie_word_embeddings': True}}
+            weights = {'model.language_model.embed_tokens.weight': 'emb.safetensors',
+                       'model.language_model.norm.weight': 'norm.safetensors'}
+            (path / 'config.json').write_text(json.dumps(cfg))
+            (path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': weights}))
+            for shard in weights.values():
+                (path / shard).touch()
+            self.assertEqual(validate_snapshot(path), path)
+            self.assertEqual(checkpoint_tensor(path, cfg, checkpoint_head_name(cfg)),
+                             (path / 'emb.safetensors', 'model.language_model.embed_tokens.weight'))
+
+    def test_quantized_head_is_complete_but_preflight_rejects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = fixture(tmp)
+            (path / 'model.safetensors').unlink()
+            cfg = {'model_type': 'qwen3_5_moe', 'tie_word_embeddings': False,
+                   'text_config': {'model_type': 'qwen3_5_moe_text'}}
+            weights = {'lm_head.qweight': 'head.safetensors',
+                       'lm_head.scales': 'head.safetensors',
+                       'model.language_model.norm.weight': 'norm.safetensors'}
+            (path / 'config.json').write_text(json.dumps(cfg))
+            (path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': weights}))
+            for shard in weights.values():
+                (path / shard).touch()
+            self.assertEqual(validate_snapshot(path), path)
+            with self.assertRaisesRegex(ValueError, 'quantized checkpoint tensor lm_head.weight.*lm_head.qweight'):
+                checkpoint_tensor(path, cfg, checkpoint_head_name(cfg))
+
+    def test_empty_weight_map(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = fixture(tmp)
+            (path / 'model.safetensors').unlink()
+            (path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': {}}))
+            with self.assertRaisesRegex(ValueError, 'invalid checkpoint weight_map'):
+                validate_snapshot(path)
+
     def test_missing_local_path(self):
         download = Mock()
-        with self.assertRaisesRegex(ValueError, 'Checkpoint directory not found'):
-            resolve_model('/nonexistent/model', download=download)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, 'Checkpoint directory not found'):
+                resolve_model(str(Path(tmp) / 'nonexistent' / 'model'), download=download)
         download.assert_not_called()
 
     def test_conflicting_modes(self):

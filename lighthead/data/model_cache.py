@@ -15,7 +15,11 @@ def enabled(name):
 
 
 def validate_snapshot(path):
-    """Check the files required by this development pipeline (not tensor contents)."""
+    """Validate snapshot file completeness, independent of LM Head architecture.
+
+    Model-specific tensor/layout validation belongs in the consumer preflight.
+    A complete but unsupported checkpoint must not cause another download.
+    """
     path = Path(path).expanduser().resolve()
     if not path.is_dir():
         raise ValueError(f'Checkpoint directory not found: {path}')
@@ -24,8 +28,8 @@ def validate_snapshot(path):
     index = path / 'model.safetensors.index.json'
     if index.is_file():
         weight_map = json.loads(index.read_text())['weight_map']
-        if not {'lm_head.weight', 'model.norm.weight'} <= weight_map.keys():
-            raise ValueError('Expected untied lm_head.weight and model.norm.weight')
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError('Empty or invalid checkpoint weight_map')
         for name in set(weight_map.values()):
             if not (path / name).is_file():
                 raise ValueError(f'Missing checkpoint shard: {name}')
