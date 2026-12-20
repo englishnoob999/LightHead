@@ -14,7 +14,7 @@ import sys
 from lighthead.utils.common import read, write, csvwrite
 from lighthead.integration.bootstrap import rn_assumptions_accepted
 from .divergence import load_trace
-from .serving_eval import parser as evaluation_parser
+from .serving_eval import parser as evaluation_parser,resolve_benchmark_defaults,resolve_checkpoint_dtype
 
 
 def requests_for(settings, tokens):
@@ -154,7 +154,7 @@ def direct_workloads(a):
     from lighthead.integration.vllm.contract import resolve_evaluation_model
     a.model,config=resolve_evaluation_model(a.model,performance=a.lighthead_mode=='performance' and not a.audit_head)
     if a.tp2_assets:a.tp2_assets=a.tp2_assets.resolve()
-    if a.tp==1 and a.max_model_len is None:a.max_model_len=8192
+    resolve_checkpoint_dtype(a,config)
     for c in sorted(set(a.batch_sizes)):
         settings={k:str(v) if isinstance(v,Path) else v for k,v in vars(a).items()}
         settings.update(concurrency=c, staggered=not a.fixed_m)
@@ -184,6 +184,7 @@ def main(argv=None):
     else:
         p=evaluation_parser(False,same_state=True); a=p.parse_args(argv)
         if a.model is None or a.out is None:p.error('--model and --out required')
+        resolve_benchmark_defaults(a)
         if not (all(1<=c<=a.max_m<=64 for c in a.batch_sizes) and 1<=a.sample_k<=a.seed_count<=256 and a.seed_count*a.max_m<=2048 and 0<a.top_p<=1 and 0<a.temperature<float('inf') and min(a.waves,a.input_len,a.output_len,a.warmup_output_len)>0 and (a.max_model_len is None or a.max_model_len>=a.input_len+max(a.output_len,a.warmup_output_len))):p.error('invalid settings')
         if a.dtype=='bfloat16' and ((a.tp==2 and (not a.tp2_query_fallback or a.tp2_seed_mode!='native')) or not 2.**-20<=a.temperature<=2.**20):p.error('experimental BF16 requires Lt, bounded temperature and (for TP2) query fallback with native seed')
         if a.head_shapes is not None and (any(not 1<=m<=a.max_m for m in a.head_shapes) or not set(a.batch_sizes)<=set(a.head_shapes)):p.error('head shapes must include each tested concurrency and fit max-m')
@@ -201,6 +202,13 @@ def main(argv=None):
         except ValueError as exc:p.error(str(exc))
         workloads=direct_workloads(a)
     if a.speed_repeats<1:p.error('positive --speed-repeats required')
-    if not(a.assume_rn or rn_assumptions_accepted()):p.error('explicit conditional RN assumptions required')
+    if not(a.assume_rn or rn_assumptions_accepted()):
+        # Running an ordinary same-state verification explicitly opts in.
+        def check_strict(items):
+            for settings,bank in items:
+                if settings.get('audit_head') or settings.get('lighthead_mode')=='strict':
+                    raise ValueError('strict mode requires --assume-rn or USE_LIGHTHEAD=1')
+                yield settings,bank
+        workloads=check_strict(workloads)
     return execute(a.out,workloads,a.speed_repeats)
 

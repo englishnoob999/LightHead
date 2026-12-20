@@ -317,21 +317,21 @@ def install(runtime_config=None):
             if problem is not None:
                 issues.append(problem);vocab=hidden=None
             else:
-                vocab,hidden=validate_config(hf.to_dict(),performance=relaxed and not greedy_logits);model=head_model(model,hf)
+                vocab,hidden=validate_config(hf.to_dict(),performance=relaxed and not greedy_logits);model=head_model(model,hf,performance=relaxed and not greedy_logits)
         if get_tensor_model_parallel_world_size()!=1 or get_pp_group().world_size!=1:
             issues.append('expected TP1/PP1')
         if getattr(runner,'lora_config',None) is not None:issues.append('LoRA active')
         if hf.model_type in QWEN4_TYPES and greedy_logits:
             issues.append('Qwen3.8/Qwen4 speculative acceleration is not qualified')
         lm=getattr(model,'lm_head',None);lp=getattr(model,'logits_processor',None);w=getattr(lm,'weight',None)
-        gemma_softcap=(hf.model_type in GEMMA4_TYPES and getattr(lp,'soft_cap',None) is not None
+        gemma_softcap=((relaxed or hf.model_type in GEMMA4_TYPES) and getattr(lp,'soft_cap',None) is not None
                        and public and not greedy_logits and w is not None
                        and w.dtype in (torch.float16,torch.bfloat16)
                        and cfg['variant'] in ('int8_direct',)+tuple(f'progressive_int{b}{suffix}' for b in (5,6,7) for suffix in ('','_one_residual','_two_residuals')))
         if vocab is not None:
             issues.extend(projection_issues(model,hf,lm,lp,shape=(vocab,hidden),vocab=vocab,tp=1,
                 model_dtype=mc.dtype,allowed_dtypes=(torch.float16,torch.bfloat16),
-                quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),require_tied=not mapped_draft,allow_softcap=gemma_softcap))
+                quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),require_tied=not mapped_draft,allow_softcap=gemma_softcap,performance=relaxed and not greedy_logits))
         if issues:
             reason=f'unsupported {role or "target"} model/head layout: '+'; '.join(issues)
             if public:
@@ -344,8 +344,9 @@ def install(runtime_config=None):
             except ValueError as e:
                 reject_startup(str(e));return None
             from lighthead.bounds.bf16 import weight_domain_ok
-            if not public or os.getenv('LIGHTHEAD_EXPERIMENTAL_BF16')!='1' or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w):
-                print('[LightHead] Stock only: unsupported BF16 arithmetic domain/backend',flush=True);return None
+            from lighthead.integration.runtime_compat import bf16_enabled
+            if not public or not bf16_enabled(performance=relaxed and not greedy_logits) or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w):
+                reject_startup('unsupported BF16 arithmetic domain/backend');return None
         before=torch.cuda.memory_allocated(w.device);reserved=torch.cuda.memory_reserved(w.device);wh=digest(w)
         def startup_memory():
             free,total=torch.cuda.mem_get_info(w.device)
@@ -356,7 +357,7 @@ def install(runtime_config=None):
             return snapshot
         if public:
             from lighthead.integration.public_runtime import asset_for,final_norm,capacities,native_startup,prime_native
-            file,asset=asset_for(w,final_norm(model,hf),wh,cfg['asset_cache']);cfg['asset']=str(file)
+            file,asset=asset_for(w,final_norm(model,hf,performance=relaxed and not greedy_logits),wh,cfg['asset_cache']);cfg['asset']=str(file)
         else:asset=torch.load(cfg['asset'],map_location='cpu',weights_only=True)
         if not asset.get('data_free') or any(asset['meta'].get(k)!=v for k,v in dict(n=w.shape[0],k=w.shape[1],vocab=w.shape[0],sha256_fp16=wh).items()):raise RuntimeError('asset mismatch')
         projection=F.linear
@@ -365,7 +366,7 @@ def install(runtime_config=None):
         if gemma_softcap:
             from vllm.model_executor.layers.logits_processor import LogitsProcessor
             from .softcap import Softcap16
-            if type(lp) is not LogitsProcessor:
+            if not (isinstance(lp,LogitsProcessor) if relaxed else type(lp) is LogitsProcessor):
                 reject_startup('Gemma softcap requires the exact reviewed LogitsProcessor');return None
             softcap=Softcap16(lp.soft_cap,w.device,w.dtype)
             raw_projection=lambda z: lp._get_logits(z,lm,None)

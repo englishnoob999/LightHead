@@ -1,5 +1,6 @@
 """Ordinary performance compatibility and lightweight Native reference setup."""
 import inspect
+import os
 _reference_installed=False
 _rejection=None
 REFERENCE_EXTENSION='lighthead.integration.runtime_compat.StockReferenceWorkerExtension'
@@ -9,6 +10,23 @@ def relaxed_runtime(cfg):
     return bool(cfg.get('public_startup') and cfg.get('execution_mode')=='performance'
                 and cfg.get('mode') in ('stock','speed')
                 and not cfg.get('dev_full_audit') and not cfg.get('speculative_runtime'))
+
+
+def bf16_enabled(*,performance=False):
+    return os.getenv('LIGHTHEAD_EXPERIMENTAL_BF16','1' if performance else '0')=='1'
+
+
+def prepare_serving_precision(torch,dtype,*,performance):
+    """Only the opted-in ordinary BF16 path requires this worker setting.
+
+    Do not silently change any other precision or sampler option. Users
+    wanting stock matmul precision may opt out and the Head stays stock.
+    """
+    if (performance and dtype==torch.bfloat16 and bf16_enabled(performance=True)
+            and os.getenv('LIGHTHEAD_PRESERVE_MATMUL_PRECISION')!='1'
+            and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction):
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False
+        print('[LightHead] BF16: disabled reduced-precision matmul reduction in this worker (LIGHTHEAD_PRESERVE_MATMUL_PRECISION=1 to preserve stock settings)',flush=True)
 
 
 def version_issue(version, *, relaxed):

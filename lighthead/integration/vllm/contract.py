@@ -31,7 +31,13 @@ QWEN4_NVIDIA_MODULE='vllm.models.qwen4_exp.nvidia.model'
 QWEN35_NVIDIA_MODULE='vllm.models.qwen3_5.nvidia.model'
 
 
-def text_config(c):
+def text_config(c, *, performance=False):
+    if performance:
+        # HF multimodal wrappers need not share a model_type naming scheme.
+        for key in ('text_config','language_config','llm_config','language_model_config'):
+            t=c.get(key)
+            if isinstance(t,dict) and 'vocab_size' in t and 'hidden_size' in t:return t
+        return c
     if c.get('model_type') in WRAPPERS:
         t=c.get('text_config')
         if not isinstance(t,dict) or t.get('model_type') not in (None,WRAPPERS[c['model_type']]):
@@ -41,15 +47,15 @@ def text_config(c):
 
 
 def validate_config(c, *, require_vocab_alignment=True, performance=False):
-    """Validate supported family/geometry; architecture names are strict-only.
+    """Validate geometry; family and architecture names are strict-only.
 
     vLLM can normalize a checkpoint architecture to a different registry name.
     The ordinary performance path qualifies the actual loaded projection.
     """
-    if c.get('model_type') not in CLASSES:raise ValueError('unsupported model type')
-    t=text_config(c)
+    if not performance and c.get('model_type') not in CLASSES:raise ValueError('unsupported model type')
+    t=text_config(c,performance=performance)
     n,d=int(t['vocab_size']),int(t['hidden_size'])
-    if (require_vocab_alignment and n%128) or d%256 or n<4096 or d<256:raise ValueError('unsupported aligned head geometry')
+    if (require_vocab_alignment and n%128) or d%256 or n<4096 or d<256:raise ValueError(f'unsupported aligned head geometry: vocab={n}, hidden={d}; requires vocab >=4096 aligned to 128 (ordinary path), hidden >=256 aligned to 256')
     if not performance and c.get('architectures'):
         expected=[ARCHITECTURES.get(c['model_type'],CLASSES[c['model_type']][1])]
         if c['architectures']!=expected:
@@ -67,9 +73,7 @@ def model_class_issue(model,hf, *, require_vocab_alignment=True, performance=Fal
     try:
         validate_config(hf.to_dict(),require_vocab_alignment=require_vocab_alignment,performance=performance)
         if performance:
-            head=head_model(model,hf)
-            if getattr(head,'lm_head',None) is None or getattr(head,'logits_processor',None) is None:
-                return f'missing LM head/logits processor in {class_name(head)}'
+            head_model(model,hf,performance=True)
             return None
         module,name=CLASSES[hf.model_type]
         module_path='vllm.model_executor.models.'+module
@@ -96,7 +100,7 @@ def model_class_ok(model,hf, *, require_vocab_alignment=True):
     return model_class_issue(model,hf,require_vocab_alignment=require_vocab_alignment) is None
 
 
-def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes,quant_methods,require_tied=True,allow_softcap=False):
+def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes,quant_methods,require_tied=True,allow_softcap=False,performance=False):
     """Evaluate precisely the existing neutral FP16/BF16 head contract.
 
     These checks run only at startup. Return actual and expected values for
@@ -112,25 +116,25 @@ def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes
         if model_dtype!=w.dtype:issues.append(f'model dtype={model_dtype} != weight dtype={w.dtype}')
         if not w.is_contiguous():issues.append(f'noncontiguous weight stride={tuple(w.stride())}')
         if tuple(w.shape)!=tuple(shape):issues.append(f'weight shape={tuple(w.shape)} expected={tuple(shape)}')
-        if require_tied and not tied_storage_ok(model,hf,lm):
+        if not performance and require_tied and not tied_storage_ok(model,hf,lm):
             issues.append('tied embedding and LM head do not share identical storage')
-    if getattr(lm,'tp_size',None)!=tp:issues.append(f'lm_head.tp_size={getattr(lm,"tp_size",None)} expected={tp}')
+    if getattr(lm,'tp_size',tp if performance else None)!=tp:issues.append(f'lm_head.tp_size={getattr(lm,"tp_size",None)} expected={tp}')
     method=getattr(lm,'quant_method',None)
-    if not isinstance(method,quant_methods):issues.append(f'LM head quant_method={class_name(method)} not reviewed unquantized method')
+    if not performance and not isinstance(method,quant_methods):issues.append(f'LM head quant_method={class_name(method)} not reviewed unquantized method')
     if getattr(lm,'bias',None) is not None:issues.append('LM head bias present')
     if lp is None:issues.append('missing logits_processor')
     else:
         hd=getattr(lp,'head_dtype',None)
         if hd is not None and (w is None or hd!=w.dtype):issues.append(f'logits_processor.head_dtype={hd} != weight dtype={getattr(w,"dtype",None)}')
         if getattr(lp,'soft_cap',None) is not None:
-            # Only the dedicated native-16-bit Gemma experiment may opt in.
+            # The existing softcap adapter can qualify other positive caps in performance mode.
             import math
-            cap=lp.soft_cap;expected=text_config(hf.to_dict()).get('final_logit_softcapping')
-            if not (allow_softcap and hf.model_type in GEMMA4_TYPES and tp in (1,2) and isinstance(cap,(float,int)) and math.isfinite(cap) and cap>0 and cap==expected):
-                issues.append(f'logits_processor.soft_cap={cap} (requires dedicated Gemma softcap path)')
+            cap=lp.soft_cap;expected=text_config(hf.to_dict(),performance=performance).get('final_logit_softcapping')
+            if not (allow_softcap and (performance or (hf.model_type in GEMMA4_TYPES and cap==expected)) and tp in (1,2) and isinstance(cap,(float,int)) and math.isfinite(cap) and cap>0):
+                issues.append(f'logits_processor.soft_cap={cap} (requires compatible native-16-bit softcap path)')
         if getattr(lp,'logits_as_input',False):issues.append('logits_processor.logits_as_input=True')
         if float(getattr(lp,'scale',1.))!=1.:issues.append(f'logits_processor.scale={lp.scale}')
-        if getattr(lp,'org_vocab_size',None)!=vocab:issues.append(f'logits_processor.org_vocab_size={getattr(lp,"org_vocab_size",None)} expected={vocab}')
+        if getattr(lp,'org_vocab_size',vocab if performance else None)!=vocab:issues.append(f'logits_processor.org_vocab_size={getattr(lp,"org_vocab_size",None)} expected={vocab}')
     return issues
 
 
@@ -138,7 +142,7 @@ def model_state_ok(state,hf, *, performance=False):
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
     if type(state) is DefaultModelState:return True
     if performance:
-        return (getattr(type(state),'compute_sample_logits',None) is DefaultModelState.compute_sample_logits
+        return (callable(getattr(state,'compute_sample_logits',None))
                 and getattr(state,'num_new_sampled_tokens_per_step',None)==1)
     if hf.model_type in QWEN4_TYPES:
         # PLE context and cache management remain entirely in vLLM.
@@ -160,9 +164,19 @@ def model_state_ok(state,hf, *, performance=False):
             and state.num_new_sampled_tokens_per_step==1)
 
 
-def head_model(model,hf):
-    """Resolve the known family layout after model_class_issue succeeds."""
-    return model.language_model if hf.model_type in WRAPPERS else model
+def head_model(model,hf, *, performance=False):
+    """Resolve a loaded projection rather than requiring wrapper class names."""
+    if not performance:
+        return model.language_model if hf.model_type in WRAPPERS else model
+    # Prefer the actual wrapper projection if it exposes both objects.
+    # The full model-state projection is qualified before acceleration.
+    inner=getattr(model,'model',None)
+    for candidate in (model,getattr(model,'language_model',None),
+                      getattr(inner,'language_model',None),inner):
+        if (getattr(candidate,'lm_head',None) is not None
+                and getattr(candidate,'logits_processor',None) is not None):
+            return candidate
+    raise ValueError(f'missing LM head/logits processor in {class_name(model)}')
 
 
 def tied_storage_ok(model,hf,lm):
@@ -208,8 +222,13 @@ def checkpoint_head_name(c):
 def preflight(model, *, performance=False):
     import json
     from pathlib import Path
+    p=Path(model);cfg=json.loads((p/'config.json').read_text(encoding='utf-8'))
+    # Snapshot completeness is checked by model_cache. In performance mode
+    # vLLM resolves tensor aliases, ties and quantization. Validate the real
+    # loaded floating head, not guessed checkpoint tensor names.
+    if performance:return cfg
     from safetensors import safe_open
-    p=Path(model);cfg=json.loads((p/'config.json').read_text());n,d=validate_config(cfg,performance=performance)
+    n,d=validate_config(cfg)
     tensors=[(checkpoint_head_name(cfg),(n,d))]
     # The hyper-connection mixer has branch-specific norms, not model.norm.
     if cfg['model_type'] not in QWEN4_TYPES:

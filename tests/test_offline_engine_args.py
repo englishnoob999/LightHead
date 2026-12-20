@@ -26,7 +26,7 @@ class OfflineEngineArgs(unittest.TestCase):
     def test_auto_backend_for_fp8(self):
         from lighthead.research.serving_eval import parser
         self.assertEqual(parser(False).parse_args(['--linear-backend','auto']).linear_backend,'auto')
-        self.assertEqual(parser(False).parse_args([]).linear_backend,'marlin')
+        self.assertEqual(parser(False).parse_args([]).linear_backend,'auto')
         args=engine_args(dict(model='org/model',concurrency=1,input_len=128,
             output_len=128,linear_backend='auto',gpu_memory_utilization=.6,
             kv_cache_memory_bytes=4294967296))

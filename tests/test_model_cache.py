@@ -61,11 +61,12 @@ class ModelCacheTests(unittest.TestCase):
             download = Mock(return_value=str(path))
             self.assertEqual(resolve_model('org/model', download=download), path)
             download.assert_called_once_with(repo_id='org/model', revision='main', local_files_only=True)
-            for name in ('tokenizer_config.json', 'tokenization_qwen4.py', 'encoding_qwen4.py'):
+            for name in ('tokenization_qwen4.py', 'encoding_qwen4.py'):
                 (path / name).unlink()
-                with self.assertRaisesRegex(ValueError, name):
-                    validate_snapshot(path)
-                (path / name).touch()
+                self.assertEqual(validate_snapshot(path),path)
+            (path / 'tokenizer_config.json').unlink()
+            with self.assertRaisesRegex(ValueError,'tokenizer_config.json'):
+                validate_snapshot(path)
 
     def test_cache_miss(self):
         with tempfile.TemporaryDirectory() as tmp:

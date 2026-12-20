@@ -7,7 +7,7 @@ TP and available batch sizes from the loaded runner. The serving paths reuse the
 Humming Native INT5 / progressive residual / FP16 recomputation implementation.
 No vLLM source files are patched on disk. This remains an experimental adapter to
 private V2 runner APIs originally qualified in vLLM 0.34.0, not a generic version-independent plugin.
-Ordinary performance mode checks the actual runner API instead of requiring an exact version string. Within supported model families, architecture/class names are not a performance gate (including vLLM registry aliases); the actual head geometry and projection are checked. Strict, legacy audit, and speculative paths retain the version requirement. A compatible loaded head and actual projection probes are still required. Ordinary stock benchmarks configure the same native PyTorch sampler without installing the Head/runner hook; profiling and traced runs retain full instrumentation.
+Ordinary performance mode checks the actual runner API instead of requiring an exact version string. Ordinary performance mode does not require a model-family, architecture, class-name or checkpoint tensor-name allowlist. It uses the actual loaded floating head, checks geometry and the projection, and uses uniform channel-ranking weights if no compatible final norm exists. Strict, legacy audit, and speculative paths retain the version requirement. A compatible loaded head and actual projection probes are still required. Ordinary stock benchmarks configure the same native PyTorch sampler without installing the Head/runner hook; profiling and traced runs retain full instrumentation.
 
 ## Installation and serving
 
@@ -17,12 +17,21 @@ CUDA headers, a C++ compiler and conditional CUDA graph support are required.
 ```bash
 pip install --no-deps -e .
 export USE_LIGHTHEAD=1
-vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --max-num-seqs 16
+vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --max-num-seqs 16
 ```
 
 For TP2 expose two matching GPUs (`CUDA_VISIBLE_DEVICES=0,1`) and add
 `--tensor-parallel-size 2`. Hugging Face model IDs use the standard model cache;
-local checkpoint paths also work. No manual assets or benchmark profiles are needed.
+local checkpoint paths also work. No manual assets or benchmark profiles are needed. Use vLLM's default dtype and linear backend unless the checkpoint needs a specific override. Remote checkpoint Python code still requires explicit `--trust-remote-code`.
+
+For a fixed-M text benchmark the equivalent minimal invocation is:
+
+```bash
+python scripts/benchmark_speed.py --model MODEL_ID --tp 2 \
+  --batch-sizes 1 16 --fixed-m --output-len 128 --out runs/test
+```
+
+INT5 / three residual refinements, native checkpoint FP16/BF16 dtype, automatic linear backend, one measured wave and one repeat per arm are defaults. With `--fixed-m`, only the requested M shapes are captured unless `--head-shapes` is specified. `--max-m` defaults to the largest requested concurrency and context length defaults to at least 1024, adjusted for the workload. The optimized TP2 query-local route defaults to `direct_fused_global` for fixed-request diagnostics/benchmarks and `direct_fused` for live serving. Explicit `--no-tp2-query-fallback`, `--tp2-query-mode legacy`, and the split-INT8 options preserve historical ablations. The old boolean-only `--tp2-query-fallback` selects the legacy query route; omit both query options for the optimized default. The benchmark accepts the RN assumptions by default in performance mode; strict still requires explicit acceptance.
 `USE_LIGHTHEAD=1` enables the plugin and accepts the arithmetic assumptions
 behind candidate screening. If you already set `VLLM_PLUGINS`, include `lighthead`
 in that list. Existing `LIGHTHEAD_ENABLED` and `LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS`
@@ -31,7 +40,7 @@ settings still work when `USE_LIGHTHEAD` is unset.
 ### Serving compatibility, not a reproducibility profile
 
 Ordinary serving does not globally change vLLM's sampler selection (Qrita or FlashInfer),
-scheduler, prefix caching, batch sharding, or global PyTorch precision flags.
+scheduler, prefix caching, or batch sharding. For BF16 performance serving only, the worker disables PyTorch reduced-precision BF16 matmul reduction to meet the arithmetic assumptions; this may also affect model-body matmuls. Set `LIGHTHEAD_PRESERVE_MATMUL_PRECISION=1` to keep the existing worker setting (incompatible BF16 paths then use stock). Other global PyTorch precision flags remain unchanged.
 Eligible decode batches use LightHead's compact sampler. TP1 handles failed
 candidate or sampler certificates with a full FP16 projection and local native
 PyTorch sampling inside the same CUDA graph, with no host predicate read.
@@ -160,7 +169,12 @@ for the EAGLE-3 draft adapter have yet to be measured.
 | `LIGHTHEAD_MODE` | `performance` | TP1 ordinary decode: pad missing M to a qualified capture. `strict`: exact-M only; TP>=2 and speculative serving use stock in strict mode. |
 | `LIGHTHEAD_MAX_M` | 16 for ordinary serving; automatic up to 128 for speculative serving | Maximum captured M. Ordinary serving supports up to 64. TP speculative target supports explicit opt-in up to 512 |
 | `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated captured shapes. Ordinary performance and strict use the same memory-conscious default: 1..16 plus 32, 64 and the configured maximum within the engine limit. Extra captures are opt-in. Speculative serving uses vLLM's decode widths |
-| `LIGHTHEAD_EXPERIMENTAL_BF16` | unset | Opt in to experimental BF16 head support (TP1 / TP2 query fallback) |
+| `LIGHTHEAD_EXPERIMENTAL_BF16` | 1 in ordinary performance mode | Set 0 to disable experimental BF16 head support; strict still requires opt-in |
+| `LIGHTHEAD_PRESERVE_MATMUL_PRECISION` | 0 | Set 1 to preserve existing BF16 reduction precision and bypass incompatible Head paths |
+| `LIGHTHEAD_PROGRESSIVE_BASE_BITS` | 5 | Coarse quantization width |
+| `LIGHTHEAD_PROGRESSIVE_REFINEMENTS` | 3 | Number of residual stages |
+| `LIGHTHEAD_TP2_QUERY_FALLBACK` | automatic | Enable query-local fallback for ordinary progressive TP2; set 0 for original batch fallback |
+| `LIGHTHEAD_TP2_QUERY_MODE` | `direct_fused` (live serving) | Explicitly choose an experimental query route; legacy boolean-only opt-in retains legacy mode |
 | `LIGHTHEAD_SHARE_WORKSPACE` | automatic (TP1 Lt: 1; TP2: 0) | Set 0 for private scratch or 1 for shared scratch |
 | `LIGHTHEAD_SEED_COUNT` | 32 | Initial certified seed geometry (not a request top-k limit) |
 | `LIGHTHEAD_CACHE_DIR` | `$XDG_CACHE_HOME/lighthead` or `~/.cache/lighthead` | Trusted local weight-statistics and Native startup cache |
@@ -205,9 +219,7 @@ qualification is finite empirical evidence, not a proof that every input will
 match every GPU implementation. RN/accumulation assumptions remain conditional.
 The combined benchmark observes cross-run agreement; identical
 results on a finite sample do not prove unconditional sequence identity.
-The reviewed model families are Qwen3, Qwen3-MoE and Llama with supported
-head layout. Tied embeddings, BF16 and M>16 are new experimental coverage, not
-validated by the published FP16 benchmark. TP>2 is experimental and supports
+Ordinary performance mode accepts previously unseen model families if their loaded Head satisfies the same geometry, projection, sampler and arithmetic contracts. This is not universal model support; GPU validation is still necessary. Strict/speculative paths retain reviewed-family restrictions. Tied embeddings, BF16 and M>16 are experimental coverage outside the original published FP16 benchmark. TP>2 is experimental and supports
 the greedy speculative target path. Explicit scratch sharing defaults to on for
 TP1 Lt and is opt-in for multi-GPU paths.
 The dynamic serving path leaves scheduling and caching options intact; their
@@ -223,12 +235,10 @@ ordinary server.
 ### Tied embeddings
 
 A tied checkpoint may contain `model.embed_tokens.weight` without a separate
-`lm_head.weight`. Preflight accepts that layout; the live adapter requires
-that the loaded head and token embeddings actually alias the same contiguous
-weight (matching pointer, dtype, shape, stride and device). The original shared
+`lm_head.weight`. Performance preflight leaves alias resolution to vLLM and qualifies the actual loaded head. Strict mode retains the check that the loaded head and token embeddings alias the same contiguous weight (matching pointer, dtype, shape, stride and device). The original shared
 parameter is read-only, and no separate FP16/BF16 checkpoint weight is created.
 The same quantization, projection and sampler eligibility checks still apply.
-Unsupported model classes/layouts bypass acceleration. TP1 and FP16 TP2 have
+Unsupported Head/projection layouts bypass acceleration. TP1 and FP16 TP2 have
 implementation paths; both require GPU validation for tied weights.
 
 ### Experimental BF16 (TP1 and TP2 query fallback)
@@ -249,14 +259,9 @@ subtraction rounding. Native RN/FP32 accumulation and the Humming operand
 contract remain assumptions. This is an experimental extension of the FP16
 proof, not an independently validated proof of arbitrary BF16 arithmetic.
 
-BF16 acceleration is available on the TP1 path and ordinary TP2 query-fallback path. Serving requires
-`LIGHTHEAD_EXPERIMENTAL_BF16=1` and
-`torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False`
-in the worker. The plugin leaves that PyTorch setting to the serving
-environment. The reference benchmark sets it in both engines.
+BF16 acceleration is enabled by default on the ordinary TP1 and TP2 query-fallback performance paths. The reference benchmark disables reduced-precision BF16 reduction in both engines. Live BF16 performance serving also disables that worker flag unless `LIGHTHEAD_PRESERVE_MATMUL_PRECISION=1` is set. Strict retains explicit BF16 opt-in.
 
-For BF16 TP2, enable `--tp2-query-fallback` with a three-stage progressive
-INT5/6/7 variant and native seed projection. The same 16-bit wire layout
+BF16 TP2 defaults to query fallback with three-stage progressive INT5 and native seed projection; INT6/7 can be explicitly selected. The same 16-bit wire layout
 carries native BF16 bits rather than converting to FP16. Unsupported paths
 remain stock. See the TP2 example below.
 
@@ -632,10 +637,7 @@ The Qwen3.8-Flash-Next (`qwen4_exp`) and released Qwen4 MoE
 `Qwen4ExpForConditionalGeneration` / `Qwen4ExpForCausalLM` implementation.
 For these architectures the final hyper-connection mixer has no single
 `model.norm.weight`; use uniform channel-ranking weights instead. Bounds
-still use the real projection and hidden states. Checkpoint preflight
-requires a full floating head. The performance live hook checks the actual
-head layout, unchanged sampled-logit method, and native projection; strict
-mode also checks the concrete classes. Qwen4 MoE requires a vLLM build whose
+still use the real projection and hidden states. The loaded Head must be floating. Performance preflight defers tensor-name and alias resolution to vLLM; the live hook checks the actual Head layout, compatible model-state projection and native projection. Strict mode also checks checkpoint names and concrete classes. Qwen4 MoE requires a vLLM build whose
 registry recognizes `Qwen4MoeForConditionalGeneration` and whose runner API
 is compatible with LightHead. Performance mode no longer pins the vLLM
 version string. A compatible build and real GPU
@@ -712,11 +714,7 @@ if memory permits. Keep the same checkpoint/backend for stock and speed.
 
 For a supported Qwen3.8/Qwen4 checkpoint, replace the model ID and choose
 its native supported dtype; start with the usual INT5 (remove
-`--progressive-base-bits 7`) unless the pilot suggests otherwise. For live
-dynamic serving use `LIGHTHEAD_TP2_QUERY_FALLBACK=1` and
-`LIGHTHEAD_TP2_QUERY_MODE=direct_fused` (global threshold is currently
-fixed-request diagnostic only). BF16 requires the explicit opt-in and
-disabled reduced-precision reduction. TP>=4, speculative decoding for these
+`--progressive-base-bits 7`) unless the pilot suggests otherwise. For live dynamic serving the `direct_fused` query-local route is selected automatically (global threshold is currently fixed-request diagnostic only). BF16 is automatically enabled in ordinary performance mode, subject to the arithmetic domain and precision requirements. TP>=4, speculative decoding for these
 new families, and strict TP2 equivalence are not supported here. GPU
 execution and performance need validation on the target build/GPU.
 

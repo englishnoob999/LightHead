@@ -174,19 +174,19 @@ def evaluate(runner,batches,a):
     with torch.inference_mode():
         started=time.perf_counter()
         mc=runner.model_config;hf=mc.hf_config
-        issue=model_class_issue(runner.model,hf)
-        if issue or not model_state_ok(runner.model_state,hf):
+        issue=model_class_issue(runner.model,hf,performance=True)
+        if issue or not model_state_ok(runner.model_state,hf,performance=True):
             raise RuntimeError('unsupported pilot model/state: '+str(issue))
-        model=head_model(runner.model,hf);n,d=validate_config(hf.to_dict())
+        model=head_model(runner.model,hf,performance=True);n,d=validate_config(hf.to_dict(),performance=True)
         lm=model.lm_head;lp=model.logits_processor;w=lm.weight
         softcap=None;raw_projection=runner.model_state.compute_sample_logits
         if getattr(lp,'soft_cap',None) is not None:
-            if hf.model_type not in GEMMA4_TYPES or type(lp) is not LogitsProcessor:raise RuntimeError('unsupported pilot softcap')
+            if not isinstance(lp,LogitsProcessor):raise RuntimeError('unsupported pilot softcap')
             softcap=Softcap16(lp.soft_cap,w.device,w.dtype)
             raw_projection=lambda x:lp._get_logits(x,lm,None)
         issues=projection_issues(model,hf,lm,lp,shape=(n,d),vocab=n,tp=1,model_dtype=mc.dtype,
             allowed_dtypes=(torch.float16,torch.bfloat16),quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),
-            allow_softcap=softcap is not None)
+            allow_softcap=softcap is not None,performance=True)
         if issues:raise RuntimeError('unsupported pilot head: '+'; '.join(issues))
         if w.dtype==torch.bfloat16 and not weight_domain_ok(w):
             raise RuntimeError('pilot BF16 weight outside arithmetic domain')
@@ -200,6 +200,14 @@ def evaluate(runner,batches,a):
                 if raw.shape!=(m,n) or raw.dtype!=w.dtype or not bool(torch.isfinite(raw).all()):
                     raise RuntimeError('pilot raw projection contract')
                 raw=raw.contiguous()
+                # Orthogonal check that the loaded Head really is the native
+                # projection assumed by the pilot; no class-name allowlist.
+                if j==0:
+                    expected=F.linear(x,w)
+                    full=runner.model_state.compute_sample_logits(x) if softcap is not None else raw
+                    capped_expected=softcap.transform(expected) if softcap is not None else expected
+                    if not torch.equal(raw,expected) or not torch.equal(full,capped_expected):
+                        raise RuntimeError('pilot actual model projection unsupported')
                 top=raw.topk(min(n,a['seed_panel_k']),dim=1).indices
                 forced[top.flatten()]=True
                 capped=softcap.transform(raw) if softcap is not None else raw
@@ -221,7 +229,7 @@ def evaluate(runner,batches,a):
         # Use only the uniform complement to estimate channel-ranking scores.
         # The actual residual diagonal in the sampled head is still fitted
         # on the whole panel and can differ from the full-vocabulary fit.
-        norm=final_norm(model,hf).detach().flatten().cpu()
+        norm=final_norm(model,hf,performance=True).detach().flatten().cpu()
         guard=MetadataMemoryGuard(w.device)
         asset=build(ws[f:] if r else ws,dict(n=len(ws),k=d,vocab=len(ws),dtype=str(w.dtype)),
                     norm,[],[],128,256,42)
@@ -288,7 +296,8 @@ def evaluate(runner,batches,a):
 def parser():
     p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
     p.add_argument('--model',required=True);p.add_argument('--out',required=True,type=Path)
-    p.add_argument('--dtype',choices=['half','bfloat16'],default='half')
+    p.add_argument('--dtype',choices=['auto','half','bfloat16'],default='auto')
+    p.add_argument('--trust-remote-code',action='store_true',help='Allow trusted checkpoint Python code')
     p.add_argument('--batch-sizes',type=int,nargs='+',default=[1,16])
     p.add_argument('--bits',type=int,nargs='+',choices=[5,6,7,8],default=[5,6,7,8])
     p.add_argument('--steps-per-shape',type=int,default=4)
@@ -301,7 +310,7 @@ def parser():
     p.add_argument('--top-p',type=float,default=.95);p.add_argument('--temperature',type=float,default=.6)
     p.add_argument('--seed',type=int,default=1270000);p.add_argument('--input-len',type=int,default=128)
     p.add_argument('--max-model-len',type=int,default=1024);p.add_argument('--prompts',type=Path)
-    p.add_argument('--linear-backend',choices=['marlin','humming'],default='marlin')
+    p.add_argument('--linear-backend',choices=['auto','marlin','humming'],default='auto')
     p.add_argument('--gpu-memory-utilization',type=float,default=.6)
     p.add_argument('--kv-cache-memory-bytes',type=int,default=4294967296)
     p.add_argument('--assume-rn',action='store_true')
@@ -328,7 +337,9 @@ def main(argv=None):
     from lighthead.integration.vllm.workload import bank_tokens
     from lighthead.integration.public_runtime import VERIFICATION_ENV
     from lighthead.integration.vllm.offline import engine_args
-    a.model,config=resolve_evaluation_model(a.model)
+    a.model,config=resolve_evaluation_model(a.model,performance=True)
+    from lighthead.integration.defaults import resolve_dtype
+    a.dtype=resolve_dtype(a.dtype,config)
     a.random_input=False;a.concurrency=max(a.batch_sizes);a.output_len=a.steps_per_shape+2
     settings={k:str(v) if isinstance(v,Path) else v for k,v in vars(a).items()}
     root.mkdir(parents=True,exist_ok=False);write(root/'pilot_config.json',settings)
@@ -351,6 +362,7 @@ def main(argv=None):
     from vllm.engine.arg_utils import EngineArgs
     kw=engine_args(settings,1)
     fields=EngineArgs.__dataclass_fields__
+    if 'language_model_only' not in fields:kw.pop('language_model_only',None)
     if not {'worker_extension_cls','enable_batch_sharded_sampling'}<=fields.keys():raise RuntimeError('unsupported vLLM EngineArgs')
     kw.update(worker_extension_cls=EXTENSION_CLASS,enable_batch_sharded_sampling=False)
     if 'enable_flashinfer_autotune' in fields:kw['enable_flashinfer_autotune']=False

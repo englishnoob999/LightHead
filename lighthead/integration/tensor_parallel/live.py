@@ -67,7 +67,7 @@ def install(runtime_config=None):
     from .plan import load_rank_plan,shared_capacity,capacity_for_m
     cfg=runtime_config if runtime_config is not None else json.loads(Path(os.environ['LIGHTHEAD_TP_CONFIG']).read_text());public=cfg.get('public_startup',False);mode=cfg['mode'];root=Path(cfg['root']);opt=cfg['sampler'];ms=cfg['batch_sizes']
     dynamic=bool(cfg.get('serving_dynamic'))
-    from lighthead.integration.runtime_compat import relaxed_runtime,version_issue,configure_reference_sampler,runner_api_issue
+    from lighthead.integration.runtime_compat import relaxed_runtime,version_issue,configure_reference_sampler,runner_api_issue,bf16_enabled
     relaxed=relaxed_runtime(cfg)
     issue=version_issue(vllm.__version__,relaxed=relaxed)
     if issue:raise RuntimeError(issue)
@@ -161,7 +161,10 @@ def install(runtime_config=None):
             model=self.model;hf=self.model_config.hf_config
             issue=model_class_issue(model,hf,require_vocab_alignment=not spec_target,performance=relaxed and not spec_target)
             if issue is not None:raise RuntimeError('unsupported sharded model family: '+issue)
-            model=head_model(model,hf);lm=model.lm_head;lp=model.logits_processor;w=lm.weight
+            model=head_model(model,hf,performance=relaxed and not spec_target);lm=model.lm_head;lp=model.logits_processor;w=getattr(lm,'weight',None)
+            if w is None:raise RuntimeError('missing floating LM head weight')
+            if not callable(getattr(getattr(lm,'quant_method',None),'apply',None)):
+                raise RuntimeError('TP2 requires a callable local LM head quant_method.apply')
             if spec_target:
                 n,d=validate_config(hf.to_dict(),require_vocab_alignment=False)
                 stride=int(lm.num_embeddings_per_partition)
@@ -172,17 +175,17 @@ def install(runtime_config=None):
             progressive=cfg['variant'] in ('progressive_int5','progressive_int6','progressive_int7')
             new_model=hf.model_type in GEMMA4_TYPES+QWEN4_TYPES
             native16=public and tp==2 and not has_spec and mode=='speed' and cfg['strategy']=='full_gather_graph' and progressive
-            gemma_softcap=(native16 and hf.model_type in GEMMA4_TYPES and getattr(lp,'soft_cap',None) is not None
-                           and type(lp) is LogitsProcessor and query_fallback)
+            gemma_softcap=(native16 and (relaxed or hf.model_type in GEMMA4_TYPES) and getattr(lp,'soft_cap',None) is not None
+                           and (isinstance(lp,LogitsProcessor) if relaxed else type(lp) is LogitsProcessor) and query_fallback)
             issues=projection_issues(model,hf,lm,lp,shape=(stride,d),vocab=n,tp=tp,
                 model_dtype=self.model_config.dtype,allowed_dtypes=(torch.float16,torch.bfloat16) if native16 else (torch.float16,),
-                quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),allow_softcap=gemma_softcap)
-            if new_model and not native16:issues.append('new model TP2 requires ordinary public three-stage progressive full_gather_graph')
-            if hf.model_type in GEMMA4_TYPES and getattr(lp,'soft_cap',None) is not None and not gemma_softcap:
+                quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),allow_softcap=gemma_softcap,performance=relaxed and not spec_target)
+            if new_model and not native16 and not relaxed:issues.append('new model TP2 requires ordinary public three-stage progressive full_gather_graph')
+            if not relaxed and hf.model_type in GEMMA4_TYPES and getattr(lp,'soft_cap',None) is not None and not gemma_softcap:
                 issues.append('Gemma4 TP2 softcap requires --tp2-query-fallback and exact reviewed LogitsProcessor')
             if w.dtype==torch.bfloat16:
                 from lighthead.bounds.bf16 import weight_domain_ok
-                if (not native16 or not query_fallback or seed_mode!='native' or os.getenv('LIGHTHEAD_EXPERIMENTAL_BF16')!='1'
+                if (not native16 or not query_fallback or seed_mode!='native' or not bf16_enabled(performance=relaxed)
                     or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w)):
                     issues.append('BF16 TP2 requires experimental BF16, native seed, query fallback, bounded temperature and supported weight domain')
             if not (type(self.model_state) is DefaultModelState if spec_target else model_state_ok(self.model_state,hf,performance=relaxed)):
@@ -231,7 +234,7 @@ def install(runtime_config=None):
             dist.all_gather(peers,local,group=get_tp_group().device_group)
             if not torch.equal(peers[0],peers[1]):
                 if public:
-                    state['disabled']=True;print('[LightHead] TP2 Stock only: GPU/sampler contract differs between ranks',flush=True);return result
+                    state['disabled']=True;state['meta']['startup_rejection']='GPU/sampler contract differs between ranks';print('[LightHead] TP2 Stock only: GPU/sampler contract differs between ranks',flush=True);save();return result
                 raise RuntimeError('single_gather requires matching GPU and compact sampler contracts; use local_topk for heterogeneous GPUs')
             state['sync_contract']=contract
         before=torch.cuda.memory_allocated(w.device);reserved=torch.cuda.memory_reserved(w.device)
@@ -244,7 +247,7 @@ def install(runtime_config=None):
         shape_ms=list(startup_shapes) if public else ms
         real_w=w[:s] if s!=stride else w
         if public and not cfg.get('tp2_assets_override'):
-            wh=digest(w);file,asset=asset_for(real_w,final_norm(model,hf),digest(real_w) if s!=stride else wh,cfg['asset_cache']);r=dict(weight=wh,sha256=sha(file))
+            wh=digest(w);file,asset=asset_for(real_w,final_norm(model,hf,performance=relaxed),digest(real_w) if s!=stride else wh,cfg['asset_cache']);r=dict(weight=wh,sha256=sha(file))
         else:
             assets=Path(cfg['tp2_assets_override'] if public else cfg['assets']);man=json.loads((assets/'manifest.json').read_text());r=man['assets'][str(rank)];file=assets/r['file'];wh=digest(w)
             if not man.get('complete') or man['n']!=n or man['d']!=d or r['weight']!=wh or r['sha256']!=sha(file):raise RuntimeError('rank-specific asset mismatch')
@@ -366,7 +369,7 @@ def install(runtime_config=None):
                 if bits_bad(stock(test),projection(test,w)):projection_ok=False
             if public:
                 if agree(projection_ok,w.device)!=tp:
-                    b.close();missing.append(m);continue
+                    b.close();missing.append(m);print(f'[LightHead] M={m} Stock only: local projection mismatch',flush=True);continue
             elif not projection_ok:raise RuntimeError('rank native projection differs from F.linear')
             if not spec_target and (relaxed or hf.model_type in GEMMA4_TYPES+QWEN4_TYPES or w.dtype==torch.bfloat16):
                 # Compare raw local projection (and the exact native softcap)
@@ -379,7 +382,7 @@ def install(runtime_config=None):
                 shard_ok=(reference is not None and reference.shape==(m,n) and reference.dtype==w.dtype
                           and not bits_bad(reference[:,start:end].contiguous(),expected.contiguous()))
                 if agree(shard_ok,w.device)!=tp:
-                    b.close();missing.append(m);continue
+                    b.close();missing.append(m);print(f'[LightHead] M={m} Stock only: full projection differs from shard',flush=True);continue
             if spec_target:
                 # Qualify the actual distributed projection before using the
                 # independently qualified local shard as its reference.

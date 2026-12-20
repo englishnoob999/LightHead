@@ -38,16 +38,13 @@ def validate_snapshot(path):
     # Native Qwen4 uses a tiktoken vocabulary and Python chat encoder.
     # Do not substitute the compatibility tokenizer (different control-token IDs).
     if (path / 'tiktoken.model').is_file():
-        config = json.loads((path / 'config.json').read_text(encoding='utf-8'))
-        required = ['tokenizer_config.json']
-        if config.get('model_type') in ('qwen4_exp', 'qwen4_exp_text', 'qwen4_moe', 'qwen4_moe_text'):
-            required += ['tokenization_qwen4.py', 'encoding_qwen4.py']
-        for name in required:
-            if not (path / name).is_file():
-                raise ValueError(f'Missing tokenizer file: {name} in {path}')
+        # AutoTokenizer resolves the actual Python module from tokenizer_config.
+        # Do not assume custom tokenizer source filenames from model_type.
+        if not (path / 'tokenizer_config.json').is_file():
+            raise ValueError(f'Missing tokenizer file: tokenizer_config.json in {path}')
     elif not any((path / name).is_file() for name in
-                 ('tokenizer.json', 'tokenizer.model', 'spiece.model', 'vocab.json', 'vocab.txt')):
-        raise ValueError(f'Missing tokenizer files in {path} (expected tokenizer.json, tokenizer.model, spiece.model, vocab.json, vocab.txt or tiktoken.model)')
+                 ('tokenizer.json', 'tokenizer.model', 'spiece.model', 'vocab.json', 'vocab.txt', 'tokenizer_config.json')):
+        raise ValueError(f'Missing tokenizer files in {path} (expected tokenizer data or tokenizer_config.json)')
     return path
 
 

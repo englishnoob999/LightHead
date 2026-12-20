@@ -24,8 +24,8 @@ def engine_args(a,tp=1):
     # same-state evaluation; disable the unused modalities for Gemma4.
     config_path=Path(a['model'])/'config.json'
     if config_path.is_file():
-        model_type=json.loads(config_path.read_text(encoding='utf-8')).get('model_type')
-        if model_type=='gemma4':
+        config=json.loads(config_path.read_text(encoding='utf-8'))
+        if config.get('model_type')=='gemma4' or any(isinstance(config.get(k),dict) for k in ('vision_config','audio_config','video_config')):
             kw['language_model_only']=True
     if a.get('trust_remote_code',False):kw['trust_remote_code']=True
     return kw
@@ -39,6 +39,7 @@ def worker(config):
     import torch
     if torch.cuda.device_count()!=1:raise RuntimeError('TP1 offline requires exactly one visible CUDA GPU')
     kw=engine_args(a);fields=EngineArgs.__dataclass_fields__
+    if 'language_model_only' not in fields:kw.pop('language_model_only',None)
     for k in ('worker_extension_cls','enable_batch_sharded_sampling'):
         if k not in fields:raise RuntimeError('unsupported vLLM EngineArgs: '+k)
     kw.update(worker_extension_cls=EXTENSION_CLASS,enable_batch_sharded_sampling=False)

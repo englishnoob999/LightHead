@@ -1,0 +1,35 @@
+"""Shared, dependency-free defaults for benchmark and serving."""
+import os
+
+BASE_BITS=5
+REFINEMENTS=3
+DEFAULT_MAX_M=16
+
+
+def tp2_query_defaults(tp, *, performance=True, speculative=False, split_bits=None,
+                       diagnostic=False, fallback=None, mode=None):
+    """Optimized ordinary TP2 by default; explicit legacy/disabled ablations stay available."""
+    eligible=tp==2 and performance and not speculative and split_bits is None
+    # An explicit legacy boolean-only invocation keeps its historical route.
+    # Omitting both options selects the optimized default.
+    if fallback is not None and mode is None:mode='legacy'
+    if fallback is None:fallback=eligible or (mode is not None and mode!='legacy')
+    if fallback and mode is None:mode='direct_fused_global' if diagnostic else 'direct_fused'
+    return bool(fallback),mode or 'legacy'
+
+
+def serving_query_defaults(tp, *, performance=True, speculative=False, diagnostic=False):
+    flag=os.getenv('LIGHTHEAD_TP2_QUERY_FALLBACK')
+    if flag not in (None,'0','1'):raise ValueError('LIGHTHEAD_TP2_QUERY_FALLBACK must be 0 or 1')
+    return tp2_query_defaults(tp,performance=performance,speculative=speculative,
+        split_bits=os.getenv('LIGHTHEAD_SPLIT_INT8_HIGH_BITS'),diagnostic=diagnostic,
+        fallback=None if flag is None else flag=='1',mode=os.getenv('LIGHTHEAD_TP2_QUERY_MODE'))
+
+
+def resolve_dtype(dtype,config):
+    """Match vLLM auto's normal FP32->FP16 and native BF16 choice."""
+    if dtype not in (None,'auto'):return dtype
+    from .vllm.contract import text_config
+    text=text_config(config,performance=True)
+    declared=text.get('dtype') or text.get('torch_dtype') or config.get('dtype') or config.get('torch_dtype')
+    return 'bfloat16' if str(declared).lower().removeprefix('torch.') in ('bfloat16','bf16') else 'half'

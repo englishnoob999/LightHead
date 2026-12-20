@@ -88,8 +88,9 @@ class RuntimeCompatibility(unittest.TestCase):
             invalid=dict(c,text_config=dict(c['text_config'],**{field:bad}))
             with self.assertRaisesRegex(ValueError,'unsupported aligned head geometry'):
                 geometry(invalid,performance=True)
+        self.assertEqual(validate_config(dict(c,model_type='unknown'),performance=True),(248320,2048))
         with self.assertRaisesRegex(ValueError,'unsupported model type'):
-            validate_config(dict(c,model_type='unknown'),performance=True)
+            validate_config(dict(c,model_type='unknown'))
 
     def test_model_state_uses_actual_projection(self):
         class Default:
@@ -104,7 +105,7 @@ class RuntimeCompatibility(unittest.TestCase):
         with patch.dict(sys.modules,{module:SimpleNamespace(DefaultModelState=Default)}):
             hf=SimpleNamespace(model_type='qwen4_moe')
             self.assertTrue(model_state_ok(Compatible(),hf,performance=True))
-            self.assertFalse(model_state_ok(Override(),hf,performance=True))
+            self.assertTrue(model_state_ok(Override(),hf,performance=True)) # numeric projection probe is still required
             self.assertFalse(model_state_ok(Speculative(),hf,performance=True))
 
     def test_signatures(self):

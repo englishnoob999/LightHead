@@ -79,8 +79,12 @@ class MoEContract(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'unexpected architecture'):
                     preflight(p)
                 idx.write_text(json.dumps({'weight_map':{'language_model.lm_head.qweight':'head.safetensors'}}))
+                # Performance delegates tensor name/layout checks to actual loaded head.
+                self.assertEqual(preflight(p,performance=True),c)
+                c['architectures']=['Qwen4MoeForConditionalGeneration']
+                (p/'config.json').write_text(json.dumps(c))
                 with self.assertRaisesRegex(ValueError,'quantized checkpoint tensor'):
-                    preflight(p,performance=True)
+                    preflight(p)
 
     def test_gemma_softcap_opt_in(self):
         c=dict(model_type='gemma4',architectures=['Gemma4ForConditionalGeneration'],text_config=dict(model_type='gemma4_text',vocab_size=262144,hidden_size=2816,tie_word_embeddings=False,final_logit_softcapping=30.))

@@ -62,13 +62,17 @@ def tokenize(tok,p,*,native_chat=False):
 def bank_tokens(a,c,count):
     if a.random_input:
         from lighthead.integration.vllm.contract import text_config
-        rng=random.Random(a.seed);return [[rng.randrange(100,min(text_config(c)['vocab_size'],10000)) for _ in range(a.input_len)] for _ in range(count)]
+        rng=random.Random(a.seed);return [[rng.randrange(100,min(text_config(c,performance=True)['vocab_size'],10000)) for _ in range(a.input_len)] for _ in range(count)]
     from lighthead.integration.vllm.contract import QWEN4_TYPES
-    native_chat=c.get('model_type') in QWEN4_TYPES and (Path(a.model)/'tiktoken.model').is_file()
+    native_chat=(Path(a.model)/'tiktoken.model').is_file() and c.get('model_type') in QWEN4_TYPES
     trusted=bool(getattr(a,'trust_remote_code',False))
     if native_chat and not trusted:
-        raise ValueError('Native Qwen4 tokenizer requires --trust-remote-code (only for trusted checkpoints) and the tiktoken package')
+        raise ValueError('Native tiktoken tokenizer requires --trust-remote-code (only for trusted checkpoints) and the tiktoken package')
     tok=load_tokenizer(a.model,trust_remote_code=trusted)
+    # Native Python chat encoding may exist without a Jinja template. Do not
+    # make arbitrary tiktoken vocabularies require remote-code execution.
+    if not native_chat and (Path(a.model)/'tiktoken.model').is_file():
+        native_chat=bool(getattr(tok,'chat_template',None))
     ps=prompts(a.prompts,LIVE_PROMPTS);bank=[]
     for i in range(count):
         text=ps[i%len(ps)]

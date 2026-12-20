@@ -12,6 +12,8 @@ from lighthead.sampling.policy import f32
 from lighthead.integration.bootstrap import rn_assumptions_accepted
 from lighthead.integration.shape_policy import MAX_M,MAX_SPEC_M,MAX_TP_SPEC_M,MAX_SPEC_SEED_UNION,shapes,geometry_ok,execution_mode,padding_enabled
 
+from .defaults import BASE_BITS,REFINEMENTS,DEFAULT_MAX_M,serving_query_defaults
+
 _registered=False
 
 
@@ -22,7 +24,7 @@ def options(tp, max_m=None, *, decode_widths=None):
     split_seeds=speculative and tp>1 and requested_max is not None and int(requested_max)>MAX_SPEC_M
     limit=(MAX_TP_SPEC_M if split_seeds else MAX_SPEC_M) if speculative else MAX_M
     if max_m is None:
-        max_m_default=limit if speculative else 16
+        max_m_default=limit if speculative else DEFAULT_MAX_M
         m=int(configured_max) if configured_max is not None else max_m_default
     else:
         m=max_m
@@ -53,8 +55,8 @@ def options(tp, max_m=None, *, decode_widths=None):
     cfg=dict(public_startup=True,mode=mode,root=str(root),cache_dir=str(cache/'native_startup'),asset_cache=str(cache/'assets'),batch_sizes=selected,variant='progressive_int5',bound_group=256,ctas=512,warps=4,pipeline='optimized',seed_backend='hierarchical',policy='qualified',seed_count=s,sampler=dict(k=k,p=p,temperature=t),probes=8,assume_native_rn=True,assume_humming_rn=True,capacity_policy='all',dynamic_capacity=True,lt_native=True,lt_workspace_mib=4,lt_full_algos=32,humming_tune=False,humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuning_plan=None,tuning_plan_sha='humming_default_heuristics',dispatch_plan=None,dispatch_plan_sha=None,linear_backend='runtime',strategy='full_gather_graph',adaptive_capacity=True,capacity=1024,wire_capacity=32,profile=False,workspace_mib=4,full_algos=32)
 
     split_bits=os.getenv('LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
-    progressive_bits=int(os.getenv('LIGHTHEAD_PROGRESSIVE_BASE_BITS','5'))
-    refinements=int(os.getenv('LIGHTHEAD_PROGRESSIVE_REFINEMENTS','3'))
+    progressive_bits=int(os.getenv('LIGHTHEAD_PROGRESSIVE_BASE_BITS',str(BASE_BITS)))
+    refinements=int(os.getenv('LIGHTHEAD_PROGRESSIVE_REFINEMENTS',str(REFINEMENTS)))
     if split_bits is None and (os.getenv('LIGHTHEAD_SPLIT_INT8_MODE') is not None or os.getenv('LIGHTHEAD_SPLIT_INT8_TILE') is not None):
         raise ValueError('split INT8 mode/tile requires LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
     from lighthead.core.metadata.split_variant import head_variant
@@ -87,26 +89,25 @@ def options(tp, max_m=None, *, decode_widths=None):
         if not diag or tp!=1 or mode!='speed':
             raise ValueError('full head audit requires TP1 diagnostic speed path')
         cfg['dev_full_audit']=True
-    query_fallback=os.getenv('LIGHTHEAD_TP2_QUERY_FALLBACK','0')
-    if query_fallback not in ('0','1'):raise ValueError('LIGHTHEAD_TP2_QUERY_FALLBACK must be 0 or 1')
-    if query_fallback=='1':
+    query_fallback,query_mode=serving_query_defaults(tp,performance=policy=='performance',
+        speculative=speculative,diagnostic=bool(diag))
+    if query_fallback:
         if tp!=2 or speculative or split_bits is not None:
             raise ValueError('query fallback currently requires TP2 non-speculative three-stage progressive INT5/6/7')
         cfg['tp2_query_fallback']=True
-    query_mode=os.getenv('LIGHTHEAD_TP2_QUERY_MODE','legacy')
-    if query_mode not in ('legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global') or (query_mode!='legacy' and query_fallback!='1'):
+    if query_mode not in ('legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global') or (query_mode!='legacy' and not query_fallback):
         raise ValueError('invalid TP2 query mode; enable query fallback first')
-    if query_fallback=='1':cfg['tp2_query_mode']=query_mode
+    if query_fallback:cfg['tp2_query_mode']=query_mode
     seed_mode=os.getenv('LIGHTHEAD_TP2_SEED_MODE','native')
-    if seed_mode not in ('native','rowwise','rowwise_splitk') or (seed_mode!='native' and (query_fallback!='1' or query_mode=='legacy')):
+    if seed_mode not in ('native','rowwise','rowwise_splitk') or (seed_mode!='native' and (not query_fallback or query_mode=='legacy')):
         raise ValueError('rowwise seed mode requires optimized TP2 query fallback')
     if query_mode=='direct_fused_global' and (not diag or seed_mode!='native'):
         raise ValueError('global threshold is a fixed-request diagnostic/benchmark experiment with native seeds')
-    if query_fallback=='1':cfg['tp2_seed_mode']=seed_mode
+    if query_fallback:cfg['tp2_seed_mode']=seed_mode
     query_shadow=os.getenv('LIGHTHEAD_DEV_TP2_QUERY_SHADOW','0')
     if query_shadow not in ('0','1'):raise ValueError('invalid TP2 query shadow flag')
     if query_shadow=='1':
-        if query_fallback!='1' or not diag or mode!='speed' or os.getenv('LIGHTHEAD_DEV_TP_PROFILE')=='1':
+        if not query_fallback or not diag or mode!='speed' or os.getenv('LIGHTHEAD_DEV_TP_PROFILE')=='1':
             raise ValueError('TP2 query shadow requires untimed diagnostic query speed path')
         cfg['tp2_query_shadow']=True
     if tp==2:
@@ -253,7 +254,7 @@ def native_startup(root,key,lib,w,m,caps,seed_count,probes,stock,budget,algos,fi
         b.close();raise
 
 
-def final_norm(model,hf=None):
+def final_norm(model,hf=None, *, performance=False):
     from lighthead.integration.vllm.contract import QWEN4_TYPES
     if hf is not None and hf.model_type in QWEN4_TYPES:
         # Hyper-connection branches have no single final norm vector.
@@ -261,7 +262,14 @@ def final_norm(model,hf=None):
         # actual LM Head weights and hidden states still define the bounds.
         w=model.lm_head.weight
         return w.new_ones(w.shape[1])
-    w=model.model.norm.weight
+    if performance:
+        head=model.lm_head.weight
+        w=getattr(getattr(getattr(model,'model',None),'norm',None),'weight',None)
+        # Final norm is a layout heuristic only. Unknown/missing/non-vector
+        # norms do not affect the actual error bound.
+        if w is None or tuple(w.shape)!=(head.shape[1],) or not bool(w.isfinite().all()):
+            return head.new_ones(head.shape[1])
+    else:w=model.model.norm.weight
     # Qwen3.5 RMSNorm uses a zero-centered learned scale. This is a
     # ranking/diagonal heuristic only; bounds still use actual weights/input.
     if hf is not None and hf.model_type in ('qwen3_5','qwen3_5_text','qwen3_5_moe','qwen3_5_moe_text'):
@@ -281,8 +289,10 @@ def eligible_runner(runner, verification=True, *, model_config=None, validate_mo
         if verification and getattr(cc,'enable_prefix_caching',None) is not False:return 'verification requires disabled prefix caching',None
         if model_config.dtype not in (torch.float16,torch.bfloat16):return 'FP16/BF16 head required',None
         if model_config.dtype==torch.bfloat16:
-            if os.getenv('LIGHTHEAD_EXPERIMENTAL_BF16')!='1':return 'BF16 requires LIGHTHEAD_EXPERIMENTAL_BF16=1',None
-            if not verification and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction:return 'BF16 reduced-precision reduction incompatible with RN assumptions',None
+            from .runtime_compat import bf16_enabled
+            if not bf16_enabled(performance=performance):return 'BF16 disabled (strict requires LIGHTHEAD_EXPERIMENTAL_BF16=1)',None
+            if (not verification and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+                    and (not performance or os.getenv('LIGHTHEAD_PRESERVE_MATMUL_PRECISION')=='1')):return 'BF16 reduced-precision reduction incompatible with RN assumptions',None
         if not verification and getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',False):return 'FP16 accumulation incompatible with RN assumptions',None
         if validate_model:
             validate_config(model_config.hf_config.to_dict(),require_vocab_alignment=require_vocab_alignment,performance=performance)
@@ -306,7 +316,7 @@ def setup_environment(developer):
         for key,value in VERIFICATION_ENV.items():
             if os.getenv(key)!=value:
                 raise RuntimeError('LightHead verification requires '+key+'='+value+' before vLLM starts')
-    # Serving deliberately does not change any vLLM/torch environment setting.
+    # Serving leaves scheduler and sampler configuration untouched.
 
 
 def register():
@@ -323,7 +333,7 @@ def register():
         from .runtime_compat import reject
         reject('unsupported batch-invariant or input-quant override');return
     import vllm
-    from .runtime_compat import version_issue,reject,install_stock_reference
+    from .runtime_compat import version_issue,reject,install_stock_reference,runner_api_issue,prepare_serving_precision
     setup_environment(developer)
     if developer and os.getenv('LIGHTHEAD_DEV_REFERENCE_ONLY')=='1':
         os.environ['LIGHTHEAD_FORCE_PYTORCH_SAMPLER']='1'
@@ -335,7 +345,13 @@ def register():
     print(f'[LightHead] vLLM {vllm.__version__}; mode={policy}; checking actual runner ABI',flush=True)
     os.environ.update(LIGHTHEAD_BASE_MODE='stock',LIGHTHEAD_EXPLICIT_DIAGNOSTICS='1')
     if developer:os.environ['LIGHTHEAD_FORCE_PYTORCH_SAMPLER']='1'
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    try:
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+        from vllm.v1.worker.gpu.sample.sampler import Sampler
+        reason=runner_api_issue(GPUModelRunner,Sampler)
+    except (ImportError,AttributeError) as e:reason=f'vLLM V2 runner unavailable: {e}'
+    if reason:
+        reject(reason);return
     original=GPUModelRunner.load_model
     import functools
     @functools.wraps(original)
@@ -359,7 +375,8 @@ def register():
                                  performance=relaxed)
         if tp>1:
             import torch,torch.distributed as dist
-            if getattr(getattr(self,'model_config',None),'dtype',None)==torch.bfloat16 and (tp!=2 or spec is not None or os.getenv('LIGHTHEAD_TP2_QUERY_FALLBACK')!='1'):
+            query,_=serving_query_defaults(tp,performance=relaxed,speculative=spec is not None,diagnostic=developer)
+            if getattr(getattr(self,'model_config',None),'dtype',None)==torch.bfloat16 and (tp!=2 or spec is not None or not query):
                 reason=reason or 'BF16 sharded head requires ordinary TP2 query fallback'
             from vllm.distributed import get_tp_group
             if spec is None and dist.get_world_size()!=2:
@@ -386,12 +403,16 @@ def register():
             # A speculative engine can still schedule ordinary sampling rows.
             cfg=options(tp,decode_widths={**widths,1:c})
         else:
-            maximum=int(os.getenv('LIGHTHEAD_MAX_M','16'))
+            maximum=int(os.getenv('LIGHTHEAD_MAX_M',str(DEFAULT_MAX_M)))
             if not 1<=maximum<=MAX_M:raise ValueError(f'LIGHTHEAD_MAX_M must be 1..{MAX_M}')
             cfg=options(tp,min(c,maximum))
         # Both original live installers own their runner hook thereafter. No file
         # based runtime config, benchmark process, or worker extension required.
         cfg['speculative_runtime']=spec is not None
+        if not developer and relaxed:
+            import torch
+            prepare_serving_precision(torch,self.model_config.dtype,performance=True)
+        print(f'[LightHead] variant={cfg["variant"]}; TP={tp}; M={cfg["batch_sizes"]}; query={cfg.get("tp2_query_mode","off")}',flush=True)
         GPUModelRunner.load_model=original
         if tp==1:
             from .bootstrap.plugin import install as base_install
