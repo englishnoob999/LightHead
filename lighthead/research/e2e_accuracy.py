@@ -222,7 +222,7 @@ def visible_gpu_error(tp, value=None):
 def shared_settings(cases):
     """One engine capacity for all C, without altering actual request counts."""
     if not cases:raise ValueError('empty verification workload')
-    a=dict(cases[0]);keys=('model','tp','linear_backend','gpu_memory_utilization','kv_cache_memory_bytes',
+    a=dict(cases[0]);keys=('model','tp','trust_remote_code','linear_backend','gpu_memory_utilization','kv_cache_memory_bytes',
         'sample_k','seed_count','top_p','temperature','rescore_backend','workspace','lighthead_mode','tp2_capacity_policy','tp2_capacity','tp2_assets','tp2_query_fallback','tp2_query_mode','tp2_seed_mode','tp2_query_shadow','progressive_base_bits','progressive_refinements','split_int8_high_bits','split_int8_mode','split_int8_tile')
     for b in cases:
         if any(a.get(k)!=b.get(k) for k in keys):raise ValueError('incompatible engine settings across C; use separate verification runs')
@@ -257,8 +257,8 @@ def execute_reused(out,workloads,stock_repeats,speed_repeats,reference,show_text
     print(f'[verification] Reuse one engine per mode/repeat: TP={tp}, max C={engine["concurrency"]}; {stock_repeats+speed_repeats} engine starts for all C',flush=True)
     bases={};checks={c:[] for c,_,_ in prepared};tokenizer=None
     if show_text and not stream:
-        from transformers import AutoTokenizer
-        tokenizer=AutoTokenizer.from_pretrained(engine['model'],local_files_only=True)
+        from lighthead.integration.vllm.workload import load_tokenizer
+        tokenizer=load_tokenizer(engine['model'],trust_remote_code=engine.get('trust_remote_code',False))
     for mode,count in [('stock',stock_repeats),('speed',speed_repeats)]:
         for repeat in range(1,count+1):
             name=f'{mode}{repeat}';session=out/'engines'/name;session.mkdir(parents=True)
@@ -329,12 +329,12 @@ def execute(out, workloads, stock_repeats, speed_repeats, reference, show_text=F
         if show_text:
             if demo:
                 with (out/'setup.log').open('a',encoding='utf-8') as log, contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
-                    from transformers import AutoTokenizer
-                    tokenizer=AutoTokenizer.from_pretrained(a['model'],local_files_only=True)
+                    from lighthead.integration.vllm.workload import load_tokenizer
+                    tokenizer=load_tokenizer(a['model'],trust_remote_code=a.get('trust_remote_code',False))
                 print(f'\nTP={tp} | Concurrency={c}',flush=True)
             else:
-                from transformers import AutoTokenizer
-                tokenizer=AutoTokenizer.from_pretrained(a['model'],local_files_only=True)
+                from lighthead.integration.vllm.workload import load_tokenizer
+                tokenizer=load_tokenizer(a['model'],trust_remote_code=a.get('trust_remote_code',False))
                 print(f'\n=== Independent vLLM E2E verification | TP={tp} C={c} | normal vLLM ===',flush=True)
                 if stream and c>1:print('Concurrent generation; later requests are displayed in order without interleaving.',flush=True)
             if stream:

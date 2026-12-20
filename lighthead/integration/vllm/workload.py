@@ -1,5 +1,6 @@
 """Disjoint capture and live prompt banks; no random token input by default."""
 import json,random
+from pathlib import Path
 CAPTURE_PROMPTS=[
  'Write a detailed technical guide to operating a distributed Linux inference service, with practical examples and troubleshooting.',
  '日本語で、海辺の町を舞台にした長い推理小説を書いてください。会話と情景描写を交えてください。',
@@ -34,12 +35,27 @@ def prompts(path,default):
     if not isinstance(x,list) or not x or any(not isinstance(p,str) or not p.strip() for p in x):raise ValueError('prompts must be JSON list of nonempty strings')
     return x
 
-def tokenize(tok,p):
-    if tok.chat_template:
+def load_tokenizer(model, *, trust_remote_code=False):
+    # Keep model-supplied Python execution strictly opt-in.
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(str(model),local_files_only=True,
+                                         trust_remote_code=trust_remote_code)
+
+
+def tokenize(tok,p,*,native_chat=False):
+    if native_chat:
+        # Qwen4 implements chat encoding in Python, independent of a Jinja
+        # chat_template attribute. Preserve its control-token semantics.
+        z=tok.apply_chat_template([{'role':'user','content':p}],tokenize=True,
+                                  add_generation_prompt=True,return_dict=True)
+    elif getattr(tok,'chat_template',None):
         z=tok.apply_chat_template([{'role':'user','content':p}],tokenize=True,add_generation_prompt=True)
-        if hasattr(z,'input_ids'):z=z.input_ids
-        if isinstance(z,dict):z=z['input_ids']
     else:z=tok.encode(p,add_special_tokens=True)
+    if hasattr(z,'input_ids'):z=z.input_ids
+    if isinstance(z,dict):z=z['input_ids']
+    if native_chat:
+        if hasattr(z,'tolist'):z=z.tolist()
+        if isinstance(z,list) and len(z)==1 and isinstance(z[0],list):z=z[0]
     if not isinstance(z,list) or not z or any(type(i)!=int for i in z):raise ValueError('tokenizer contract')
     return z
 
@@ -47,16 +63,20 @@ def bank_tokens(a,c,count):
     if a.random_input:
         from lighthead.integration.vllm.contract import text_config
         rng=random.Random(a.seed);return [[rng.randrange(100,min(text_config(c)['vocab_size'],10000)) for _ in range(a.input_len)] for _ in range(count)]
-    from transformers import AutoTokenizer
-    tok=AutoTokenizer.from_pretrained(str(a.model),local_files_only=True)
+    from lighthead.integration.vllm.contract import QWEN4_TYPES
+    native_chat=c.get('model_type') in QWEN4_TYPES and (Path(a.model)/'tiktoken.model').is_file()
+    trusted=bool(getattr(a,'trust_remote_code',False))
+    if native_chat and not trusted:
+        raise ValueError('Native Qwen4 tokenizer requires --trust-remote-code (only for trusted checkpoints) and the tiktoken package')
+    tok=load_tokenizer(a.model,trust_remote_code=trusted)
     ps=prompts(a.prompts,LIVE_PROMPTS);bank=[]
     for i in range(count):
         text=ps[i%len(ps)]
         # Fit without inserting invalid token IDs or padding. Preserve complete chat template
         # if it fits; trim content and re-template when necessary.
-        z=tokenize(tok,text)
+        z=tokenize(tok,text,native_chat=native_chat)
         while len(z)>a.input_len and len(text)>1:
-            text=text[:max(1,len(text)*3//4)];z=tokenize(tok,text)
+            text=text[:max(1,len(text)*3//4)];z=tokenize(tok,text,native_chat=native_chat)
         if len(z)>a.input_len:raise ValueError('input-len too small for model chat template')
         bank.append(z)
     return bank

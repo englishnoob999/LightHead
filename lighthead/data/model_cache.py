@@ -35,9 +35,19 @@ def validate_snapshot(path):
                 raise ValueError(f'Missing checkpoint shard: {name}')
     elif not (path / 'model.safetensors').is_file():
         raise ValueError(f'Missing model.safetensors or shard index in {path}')
-    if not any((path / name).is_file() for name in
-               ('tokenizer.json', 'tokenizer.model', 'spiece.model', 'vocab.json', 'vocab.txt')):
-        raise ValueError(f'Missing tokenizer files in {path}')
+    # Native Qwen4 uses a tiktoken vocabulary and Python chat encoder.
+    # Do not substitute the compatibility tokenizer (different control-token IDs).
+    if (path / 'tiktoken.model').is_file():
+        config = json.loads((path / 'config.json').read_text(encoding='utf-8'))
+        required = ['tokenizer_config.json']
+        if config.get('model_type') in ('qwen4_exp', 'qwen4_exp_text', 'qwen4_moe', 'qwen4_moe_text'):
+            required += ['tokenization_qwen4.py', 'encoding_qwen4.py']
+        for name in required:
+            if not (path / name).is_file():
+                raise ValueError(f'Missing tokenizer file: {name} in {path}')
+    elif not any((path / name).is_file() for name in
+                 ('tokenizer.json', 'tokenizer.model', 'spiece.model', 'vocab.json', 'vocab.txt')):
+        raise ValueError(f'Missing tokenizer files in {path} (expected tokenizer.json, tokenizer.model, spiece.model, vocab.json, vocab.txt or tiktoken.model)')
     return path
 
 

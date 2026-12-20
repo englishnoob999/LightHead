@@ -50,6 +50,23 @@ class ModelCacheTests(unittest.TestCase):
             self.assertEqual(resolve_model('org/model', 'abc', download=download), path)
             download.assert_called_once_with(repo_id='org/model', revision='abc', local_files_only=True)
 
+    def test_native_qwen4_cached_tokenizer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = fixture(tmp)
+            (path / 'tokenizer.json').unlink()
+            (path / 'config.json').write_text(json.dumps({'model_type': 'qwen4_moe'}))
+            for name in ('tiktoken.model', 'tokenizer_config.json',
+                         'tokenization_qwen4.py', 'encoding_qwen4.py'):
+                (path / name).touch()
+            download = Mock(return_value=str(path))
+            self.assertEqual(resolve_model('org/model', download=download), path)
+            download.assert_called_once_with(repo_id='org/model', revision='main', local_files_only=True)
+            for name in ('tokenizer_config.json', 'tokenization_qwen4.py', 'encoding_qwen4.py'):
+                (path / name).unlink()
+                with self.assertRaisesRegex(ValueError, name):
+                    validate_snapshot(path)
+                (path / name).touch()
+
     def test_cache_miss(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = fixture(tmp)

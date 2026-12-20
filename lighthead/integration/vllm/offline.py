@@ -27,6 +27,7 @@ def engine_args(a,tp=1):
         model_type=json.loads(config_path.read_text(encoding='utf-8')).get('model_type')
         if model_type=='gemma4':
             kw['language_model_only']=True
+    if a.get('trust_remote_code',False):kw['trust_remote_code']=True
     return kw
 
 def worker(config):
@@ -63,7 +64,7 @@ def worker(config):
 def session(a,folder,config):
     root=Path(folder);cfg=json.loads(config.read_text())
     # Workload-only data deliberately not included in Native identity; see identity_config.
-    cfg['offline_bench']={k:(str(v) if isinstance(v,Path) else v) for k,v in vars(a).items() if k in ('model','concurrency','input_len','output_len','max_model_len','warmup_output_len','waves','seed','sample_k','top_p','temperature','linear_backend','gpu_memory_utilization','kv_cache_memory_bytes','staggered')};cfg['offline_bench']['workload']=str(a.out/'workload.json');write(config,cfg)
+    cfg['offline_bench']={k:(str(v) if isinstance(v,Path) else v) for k,v in vars(a).items() if k in ('model','concurrency','input_len','output_len','max_model_len','warmup_output_len','waves','seed','sample_k','top_p','temperature','linear_backend','gpu_memory_utilization','kv_cache_memory_bytes','staggered','trust_remote_code')};cfg['offline_bench']['workload']=str(a.out/'workload.json');write(config,cfg)
     with (root/'worker.log').open('w') as log:
         subprocess.run([sys.executable,'-u','-m',__name__,'--worker',str(config)],stdout=log,stderr=subprocess.STDOUT,check=True)
     path=root/'replay_diagnostics.json';write(path,json.loads((root/'startup.json').read_text()));yield root,path
