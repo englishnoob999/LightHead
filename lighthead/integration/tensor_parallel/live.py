@@ -167,7 +167,7 @@ def install(runtime_config=None):
                 stride=int(lm.num_embeddings_per_partition)
                 start,end=shard_range(n,stride,tp,rank)
             else:
-                n,d,stride=geometry(hf.to_dict())
+                n,d,stride=geometry(hf.to_dict(),performance=relaxed)
                 start,end=rank*stride,(rank+1)*stride
             progressive=cfg['variant'] in ('progressive_int5','progressive_int6','progressive_int7')
             new_model=hf.model_type in GEMMA4_TYPES+QWEN4_TYPES

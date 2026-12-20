@@ -58,6 +58,39 @@ class RuntimeCompatibility(unittest.TestCase):
         head.lm_head=None
         self.assertIn('missing LM head',model_class_issue(model,hf,performance=True))
 
+    def test_registry_architecture_alias_at_all_runtime_gates(self):
+        from lighthead.integration.public_runtime import eligible_runner
+        from lighthead.integration.tensor_parallel.contract import geometry
+        from lighthead.integration.vllm.contract import validate_config
+        # HF snapshot uses the released name; the loaded vLLM HF config
+        # may instead use the registry implementation name.
+        c=dict(model_type='qwen4_moe',architectures=['Qwen4ExpForConditionalGeneration'],
+               text_config=dict(model_type='qwen4_moe_text',vocab_size=248320,hidden_size=2048))
+        hf=SimpleNamespace(model_type=c['model_type'],to_dict=lambda:c)
+        head=SimpleNamespace(lm_head=object(),logits_processor=object())
+        model=SimpleNamespace(language_model=head)
+        torch=SimpleNamespace(float16='fp16',bfloat16='bf16')
+        runner=SimpleNamespace(
+            model_config=SimpleNamespace(dtype=torch.float16,hf_config=hf),
+            scheduler_config=SimpleNamespace(async_scheduling=False,max_num_seqs=16),
+            cache_config=SimpleNamespace(enable_prefix_caching=False))
+        with patch.dict(sys.modules,{'torch':torch}):
+            self.assertEqual(eligible_runner(runner,performance=True),(None,16))
+            reason,_=eligible_runner(runner)
+            self.assertIn('Qwen4ExpForConditionalGeneration',reason)
+        self.assertIsNone(model_class_issue(model,hf,performance=True))
+        self.assertIn('unexpected architecture',model_class_issue(model,hf))
+        self.assertEqual(validate_config(c,performance=True),(248320,2048))
+        self.assertEqual(geometry(c,performance=True),(248320,2048,124160))
+        with self.assertRaisesRegex(ValueError,'unexpected architecture'):
+            geometry(c)
+        for field,bad in [('vocab_size',248321),('hidden_size',2049)]:
+            invalid=dict(c,text_config=dict(c['text_config'],**{field:bad}))
+            with self.assertRaisesRegex(ValueError,'unsupported aligned head geometry'):
+                geometry(invalid,performance=True)
+        with self.assertRaisesRegex(ValueError,'unsupported model type'):
+            validate_config(dict(c,model_type='unknown'),performance=True)
+
     def test_model_state_uses_actual_projection(self):
         class Default:
             def compute_sample_logits(self,h):return h

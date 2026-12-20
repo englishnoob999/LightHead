@@ -1,7 +1,7 @@
 """Conservative TP2 contract. No model-specific capacity table."""
-def geometry(c):
+def geometry(c, *, performance=False):
     from lighthead.integration.vllm.contract import validate_config
-    n,d=validate_config(c)
+    n,d=validate_config(c,performance=performance)
     if n%128:raise ValueError('TP2 requires real vocabulary shards aligned to 64 rows')
     return n,d,n//2
 
@@ -39,3 +39,4 @@ def validate_evidence(record,key,ms,min_batches):
 def centralized_fallback(route,sparse_ranks):
     """Only certified or candidate-native sampling with both shards valid commits."""
     return route not in (0,1) or sparse_ranks!=2
+

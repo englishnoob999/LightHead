@@ -269,7 +269,7 @@ def final_norm(model,hf=None):
     return w
 
 
-def eligible_runner(runner, verification=True, *, model_config=None, validate_model=True, require_vocab_alignment=True):
+def eligible_runner(runner, verification=True, *, model_config=None, validate_model=True, require_vocab_alignment=True, performance=False):
     """Keep serving settings; the decode guard handles actual eligible steps."""
     from lighthead.integration.vllm.contract import validate_config
     import torch
@@ -285,7 +285,7 @@ def eligible_runner(runner, verification=True, *, model_config=None, validate_mo
             if not verification and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction:return 'BF16 reduced-precision reduction incompatible with RN assumptions',None
         if not verification and getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',False):return 'FP16 accumulation incompatible with RN assumptions',None
         if validate_model:
-            validate_config(model_config.hf_config.to_dict(),require_vocab_alignment=require_vocab_alignment)
+            validate_config(model_config.hf_config.to_dict(),require_vocab_alignment=require_vocab_alignment,performance=performance)
         m=int(sc.max_num_seqs)
         if m<1:raise ValueError('invalid max_num_seqs')
         return None,m
@@ -345,7 +345,8 @@ def register():
         spec = getattr(self, 'speculative_config', None)
         policy=execution_mode(os.getenv('LIGHTHEAD_MODE'))
         os.environ['LIGHTHEAD_MODE']=policy
-        reason=version_issue(vllm.__version__,relaxed=policy=='performance' and spec is None and os.getenv('LIGHTHEAD_DEV_FULL_AUDIT')!='1')
+        relaxed=policy=='performance' and spec is None and os.getenv('LIGHTHEAD_DEV_FULL_AUDIT')!='1'
+        reason=version_issue(vllm.__version__,relaxed=relaxed)
         if reason:
             reject(reason);return original(self,*a,**kw)
         if policy=='strict' and (tp>1 or spec is not None) and not developer:
@@ -354,7 +355,8 @@ def register():
                 or (tp>2 and (spec is None or developer))):
             reject('unsupported TP/PP');return original(self,*a,**kw)
         reason,c=eligible_runner(self,verification=developer,
-                                 require_vocab_alignment=not (tp>1 and spec is not None and not developer))
+                                 require_vocab_alignment=not (tp>1 and spec is not None and not developer),
+                                 performance=relaxed)
         if tp>1:
             import torch,torch.distributed as dist
             if getattr(getattr(self,'model_config',None),'dtype',None)==torch.bfloat16 and (tp!=2 or spec is not None or os.getenv('LIGHTHEAD_TP2_QUERY_FALLBACK')!='1'):

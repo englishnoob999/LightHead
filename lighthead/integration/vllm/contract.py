@@ -1,4 +1,4 @@
-"""Fail closed; explicitly reviewed neutral projection model families."""
+"""Geometry and projection contracts; strict mode also checks model identity."""
 CLASSES={'qwen3':('qwen3','Qwen3ForCausalLM'),
          'qwen3_moe':('qwen3_moe','Qwen3MoeForCausalLM'),
          'llama':('llama','LlamaForCausalLM'),
@@ -40,12 +40,20 @@ def text_config(c):
     return c
 
 
-def validate_config(c, *, require_vocab_alignment=True):
+def validate_config(c, *, require_vocab_alignment=True, performance=False):
+    """Validate supported family/geometry; architecture names are strict-only.
+
+    vLLM can normalize a checkpoint architecture to a different registry name.
+    The ordinary performance path qualifies the actual loaded projection.
+    """
     if c.get('model_type') not in CLASSES:raise ValueError('unsupported model type')
     t=text_config(c)
     n,d=int(t['vocab_size']),int(t['hidden_size'])
     if (require_vocab_alignment and n%128) or d%256 or n<4096 or d<256:raise ValueError('unsupported aligned head geometry')
-    if c.get('architectures') and c['architectures']!=[ARCHITECTURES.get(c['model_type'],CLASSES[c['model_type']][1])]:raise ValueError('unexpected architecture')
+    if not performance and c.get('architectures'):
+        expected=[ARCHITECTURES.get(c['model_type'],CLASSES[c['model_type']][1])]
+        if c['architectures']!=expected:
+            raise ValueError(f'unexpected architecture: actual={c["architectures"]!r}; expected={expected!r}')
     return n,d
 
 
@@ -57,7 +65,7 @@ def model_class_issue(model,hf, *, require_vocab_alignment=True, performance=Fal
     """Performance uses loaded head layout and live projection probes, not module names."""
     import importlib
     try:
-        validate_config(hf.to_dict(),require_vocab_alignment=require_vocab_alignment)
+        validate_config(hf.to_dict(),require_vocab_alignment=require_vocab_alignment,performance=performance)
         if performance:
             head=head_model(model,hf)
             if getattr(head,'lm_head',None) is None or getattr(head,'logits_processor',None) is None:
@@ -153,7 +161,7 @@ def model_state_ok(state,hf, *, performance=False):
 
 
 def head_model(model,hf):
-    """Only call after checking the outer and inner exact model classes."""
+    """Resolve the known family layout after model_class_issue succeeds."""
     return model.language_model if hf.model_type in WRAPPERS else model
 
 
@@ -197,11 +205,11 @@ def checkpoint_head_name(c):
     return 'model.embed_tokens.weight' if t.get('tie_word_embeddings',c.get('tie_word_embeddings',True)) else 'lm_head.weight'
 
 
-def preflight(model):
+def preflight(model, *, performance=False):
     import json
     from pathlib import Path
     from safetensors import safe_open
-    p=Path(model);cfg=json.loads((p/'config.json').read_text());n,d=validate_config(cfg)
+    p=Path(model);cfg=json.loads((p/'config.json').read_text());n,d=validate_config(cfg,performance=performance)
     tensors=[(checkpoint_head_name(cfg),(n,d))]
     # The hyper-connection mixer has branch-specific norms, not model.norm.
     if cfg['model_type'] not in QWEN4_TYPES:
@@ -214,11 +222,11 @@ def preflight(model):
     return cfg
 
 
-def resolve_evaluation_model(model):
+def resolve_evaluation_model(model, *, performance=False):
     """Pin one local snapshot before offline evaluation workers are started."""
     import os
     from lighthead.data.model_cache import resolve_model, enabled
     path = resolve_model(str(model), os.environ.get('MODEL_REVISION', 'main'),
                          local_only=enabled('LIGHTHEAD_HF_LOCAL_ONLY') or enabled('HF_HUB_OFFLINE'),
                          refresh=enabled('LIGHTHEAD_HF_REFRESH'))
-    return path, preflight(path)
+    return path, preflight(path,performance=performance)

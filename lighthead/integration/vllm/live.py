@@ -317,7 +317,7 @@ def install(runtime_config=None):
             if problem is not None:
                 issues.append(problem);vocab=hidden=None
             else:
-                vocab,hidden=validate_config(hf.to_dict());model=head_model(model,hf)
+                vocab,hidden=validate_config(hf.to_dict(),performance=relaxed and not greedy_logits);model=head_model(model,hf)
         if get_tensor_model_parallel_world_size()!=1 or get_pp_group().world_size!=1:
             issues.append('expected TP1/PP1')
         if getattr(runner,'lora_config',None) is not None:issues.append('LoRA active')

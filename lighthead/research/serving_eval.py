@@ -385,7 +385,7 @@ def run(a):
         print(f'[benchmark] TP={a.tp}: CUDA_VISIBLE_DEVICES={previous}',flush=True)
     out=a.out.resolve()
     if out.exists():raise FileExistsError(f'Output directory already exists: {out}')
-    a.model,config=resolve_evaluation_model(a.model)
+    a.model,config=resolve_evaluation_model(a.model,performance=a.lighthead_mode=='performance' and not getattr(a,'audit_head',False))
     if a.tp2_assets:a.tp2_assets=a.tp2_assets.resolve()
     out.mkdir(parents=True,exist_ok=False)
     # Profiling is a separate diagnostic, not a regular speed/equality run.

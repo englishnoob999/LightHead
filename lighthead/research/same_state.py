@@ -152,7 +152,7 @@ def source_workloads(base, batch_sizes):
 def direct_workloads(a):
     from lighthead.integration.vllm.workload import bank_tokens
     from lighthead.integration.vllm.contract import resolve_evaluation_model
-    a.model,config=resolve_evaluation_model(a.model)
+    a.model,config=resolve_evaluation_model(a.model,performance=a.lighthead_mode=='performance' and not a.audit_head)
     if a.tp2_assets:a.tp2_assets=a.tp2_assets.resolve()
     if a.tp==1 and a.max_model_len is None:a.max_model_len=8192
     for c in sorted(set(a.batch_sizes)):
@@ -203,3 +203,4 @@ def main(argv=None):
     if a.speed_repeats<1:p.error('positive --speed-repeats required')
     if not(a.assume_rn or rn_assumptions_accepted()):p.error('explicit conditional RN assumptions required')
     return execute(a.out,workloads,a.speed_repeats)
+

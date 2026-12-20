@@ -73,9 +73,14 @@ class MoEContract(unittest.TestCase):
             idx.write_text(json.dumps({'weight_map':{'language_model.lm_head.weight':'head.safetensors'}}))
             with patch.dict(sys.modules,{'safetensors':SimpleNamespace(safe_open=lambda *a,**kw:FakeOpen())}):
                 self.assertEqual(preflight(p),c)
+                c['architectures']=['Qwen4ExpForConditionalGeneration']
+                (p/'config.json').write_text(json.dumps(c))
+                self.assertEqual(preflight(p,performance=True),c)
+                with self.assertRaisesRegex(ValueError,'unexpected architecture'):
+                    preflight(p)
                 idx.write_text(json.dumps({'weight_map':{'language_model.lm_head.qweight':'head.safetensors'}}))
                 with self.assertRaisesRegex(ValueError,'quantized checkpoint tensor'):
-                    preflight(p)
+                    preflight(p,performance=True)
 
     def test_gemma_softcap_opt_in(self):
         c=dict(model_type='gemma4',architectures=['Gemma4ForConditionalGeneration'],text_config=dict(model_type='gemma4_text',vocab_size=262144,hidden_size=2816,tie_word_embeddings=False,final_logit_softcapping=30.))
@@ -157,3 +162,4 @@ class SoftcapTable(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+

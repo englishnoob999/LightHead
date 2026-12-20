@@ -7,7 +7,7 @@ TP and available batch sizes from the loaded runner. The serving paths reuse the
 Humming Native INT5 / progressive residual / FP16 recomputation implementation.
 No vLLM source files are patched on disk. This remains an experimental adapter to
 private V2 runner APIs originally qualified in vLLM 0.34.0, not a generic version-independent plugin.
-Ordinary performance mode checks the actual runner API instead of requiring an exact version string. Strict, legacy audit, and speculative paths retain the version requirement. A compatible loaded head and actual projection probes are still required. Ordinary stock benchmarks configure the same native PyTorch sampler without installing the Head/runner hook; profiling and traced runs retain full instrumentation.
+Ordinary performance mode checks the actual runner API instead of requiring an exact version string. Within supported model families, architecture/class names are not a performance gate (including vLLM registry aliases); the actual head geometry and projection are checked. Strict, legacy audit, and speculative paths retain the version requirement. A compatible loaded head and actual projection probes are still required. Ordinary stock benchmarks configure the same native PyTorch sampler without installing the Head/runner hook; profiling and traced runs retain full instrumentation.
 
 ## Installation and serving
 
