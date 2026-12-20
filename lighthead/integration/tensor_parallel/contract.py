@@ -1,6 +1,7 @@
 """Conservative TP2 contract. No model-specific capacity table."""
 def geometry(c):
-    from lighthead.integration.vllm.contract import validate_config
+    from lighthead.integration.vllm.contract import validate_config,QWEN4_TYPES
+    if c.get('model_type') in QWEN4_TYPES:raise ValueError('Qwen3.8/Qwen4 LightHead TP2 is not qualified')
     n,d=validate_config(c)
     if n%128:raise ValueError('TP2 requires real vocabulary shards aligned to 64 rows')
     return n,d,n//2

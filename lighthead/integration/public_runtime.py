@@ -249,6 +249,13 @@ def native_startup(root,key,lib,w,m,caps,seed_count,probes,stock,budget,algos,fi
 
 
 def final_norm(model,hf=None):
+    from lighthead.integration.vllm.contract import QWEN4_TYPES
+    if hf is not None and hf.model_type in QWEN4_TYPES:
+        # Hyper-connection branches have no single final norm vector.
+        # Uniform channel weights are only a data-free layout heuristic;
+        # actual LM Head weights and hidden states still define the bounds.
+        w=model.lm_head.weight
+        return w.new_ones(w.shape[1])
     w=model.model.norm.weight
     # Qwen3.5 RMSNorm uses a zero-centered learned scale. This is a
     # ranking/diagonal heuristic only; bounds still use actual weights/input.

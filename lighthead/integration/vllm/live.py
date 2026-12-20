@@ -71,7 +71,7 @@ def install(runtime_config=None):
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-    from .contract import model_class_ok,head_model,validate_config,model_state_ok,model_class_issue,projection_issues,class_name,GEMMA4_TYPES
+    from .contract import model_class_ok,head_model,validate_config,model_state_ok,model_class_issue,projection_issues,class_name,GEMMA4_TYPES,QWEN4_TYPES
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.distributed import get_tensor_model_parallel_world_size,get_pp_group
@@ -318,10 +318,12 @@ def install(runtime_config=None):
         if get_tensor_model_parallel_world_size()!=1 or get_pp_group().world_size!=1:
             issues.append('expected TP1/PP1')
         if getattr(runner,'lora_config',None) is not None:issues.append('LoRA active')
+        if hf.model_type in QWEN4_TYPES and greedy_logits:
+            issues.append('Qwen3.8/Qwen4 speculative acceleration is not qualified')
         lm=getattr(model,'lm_head',None);lp=getattr(model,'logits_processor',None);w=getattr(lm,'weight',None)
         gemma_softcap=(hf.model_type in GEMMA4_TYPES and getattr(lp,'soft_cap',None) is not None
-                       and public and not dynamic and not greedy_logits and w is not None
-                       and w.dtype==torch.float16 and cfg['variant']=='progressive_int5')
+                       and public and not greedy_logits and w is not None
+                       and w.dtype in (torch.float16,torch.bfloat16) and cfg['variant']=='progressive_int5')
         if vocab is not None:
             issues.extend(projection_issues(model,hf,lm,lp,shape=(vocab,hidden),vocab=vocab,tp=1,
                 model_dtype=mc.dtype,allowed_dtypes=(torch.float16,torch.bfloat16),
@@ -353,10 +355,10 @@ def install(runtime_config=None):
         raw_projection=stock_projection
         if gemma_softcap:
             from vllm.model_executor.layers.logits_processor import LogitsProcessor
-            from .softcap import FP16Softcap
+            from .softcap import Softcap16
             if type(lp) is not LogitsProcessor:
                 reject_startup('Gemma softcap requires the exact reviewed LogitsProcessor');return None
-            softcap=FP16Softcap(lp.soft_cap,w.device)
+            softcap=Softcap16(lp.soft_cap,w.device,w.dtype)
             raw_projection=lambda z: lp._get_logits(z,lm,None)
         projection(torch.zeros((1,w.shape[1]),device=w.device,dtype=w.dtype),w);torch.cuda.synchronize(w.device)
         lib=open_library(Path(cfg['root'])/'lt_build')
@@ -528,7 +530,7 @@ def install(runtime_config=None):
                     if int(p.route.item())!=0 or int(p.sampler.route.item())!=3 or not torch.equal(p.y.view(torch.int16),projection(z,w).view(torch.int16)):
                         raise RuntimeError(f'LightHead runtime forced stock fallback failed M={m}')
                     if dynamic:
-                        token=p.sampler.token.clone();p.sampler.native(p.y)
+                        token=p.sampler.token.clone();p.sampler.native(softcap.transform(p.y) if softcap is not None else p.y)
                         if not torch.equal(token,p.sampler.token):raise RuntimeError(f'LightHead dynamic sampler forced fallback token mismatch M={m}')
                 finally:p.force.zero_()
                 if compact:replay_probes[m]=(z.clone(),p.sampler.token.clone())

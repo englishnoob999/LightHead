@@ -587,3 +587,49 @@ CUDA_VISIBLE_DEVICES=0 python scripts/verify_same_state.py \
   --from-run runs/moe_tp1_query_rescue --batch-sizes 16 64 \
   --out runs/moe_tp1_query_rescue_accuracy --assume-rn
 ```
+
+
+### Experimental Gemma 4 / Qwen3.8 / Qwen4 adapters
+
+Gemma 4 uses a tied floating embedding/head and a final logit softcap.
+The TP1 progressive path now supports both FP16 and experimental BF16
+softcap, including ordinary dynamic sampling. The raw interval proof is
+unchanged: the cutoff is lowered to the first representable raw logit
+with the same rounded softcap value, then the retained logits and dense
+fallback are transformed exactly as in the reviewed LogitsProcessor.
+The adapter is fingerprinted, and startup verifies the raw and
+transformed projection. Speculative and TP2 softcap acceleration remain
+unsupported. This is not a claim of end-to-end bitwise identity on MoE.
+
+An initial BF16 evaluation on one 48 GiB GPU:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py \
+  --model InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 \
+  --dtype bfloat16 --tp 1 --batch-sizes 1 16 --max-m 16 \
+  --head-shapes $(seq 1 16) --input-len 128 --output-len 128 \
+  --waves 1 --warmup-output-len 64 --max-model-len 1024 \
+  --stock-repeats 2 --speed-repeats 1 --assume-rn \
+  --out runs/gemma4_tp1_bf16
+
+CUDA_VISIBLE_DEVICES=0 python scripts/verify_same_state.py \
+  --from-run runs/gemma4_tp1_bf16 --out runs/gemma4_tp1_bf16_same_state --assume-rn
+```
+
+The GPTQ body checkpoint must retain the floating embedding/head.
+Inspect `fallback_summary.csv` and `accuracy.csv` (same hidden state) before
+increasing concurrency. The above model/GPU combination is not yet GPU-tested.
+
+The Qwen3.8-Flash-Next (`qwen4_exp`) and released Qwen4 MoE
+(`qwen4_moe`) configurations have an explicit TP1 adapter for the NVIDIA
+`Qwen4ExpForConditionalGeneration` / `Qwen4ExpForCausalLM` implementation.
+For these architectures the final hyper-connection mixer has no single
+`model.norm.weight`; use uniform channel-ranking weights instead. Bounds
+still use the real projection and hidden states. Checkpoint preflight
+requires a full floating head, and the live hook checks the concrete
+classes, unchanged sampled-logit method, and native projection.
+Qwen4 MoE requires a vLLM build whose registry recognizes
+`Qwen4MoeForConditionalGeneration`; this does not remove the reviewed
+vLLM 0.34.0 runner/API requirement. A compatible build and real GPU
+validation are required before claiming runtime support. TP2 and
+speculative acceleration for the new Qwen families are not qualified.

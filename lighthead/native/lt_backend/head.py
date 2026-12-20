@@ -104,6 +104,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
                     num_warps=4,enable_fp_fusion=False)
                 is_large=runtime_k>seed_count
                 kth=lower_cutoff(lo,runtime_k,max_k)
+                if getattr(self,'softcap',None) is not None:kth=self.softcap.widen(kth)
                 t.copy_(torch.where(is_large,kth,t))
                 bad.bitwise_or_(((runtime_k<1)|(runtime_k>max_k)).any().to(bad.dtype))
                 initial.copy_(torch.where(is_large,0,initial))
@@ -277,6 +278,9 @@ class NativeRescoreHead(ProgressiveResidualHead):
             )
         if seed_events is not None:seed_events[2].record()
         if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
+        if getattr(self,'softcap',None) is not None:
+            if rowwise or threshold_reduce is not None:raise ValueError('softcap requires TP1 screening')
+            t.copy_(self.softcap.widen(t))
         if threshold_reduce is not None:threshold_reduce(t,bad)
         if head_events is not None:head_events[2].record()
         if getattr(self,'split_mode','split')!='split':
@@ -296,6 +300,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 large=runtime_k>seed_count
                 from lighthead.sampling.policy import lower_cutoff
                 kth=lower_cutoff(lo,runtime_k,max_k)
+                if getattr(self,'softcap',None) is not None:kth=self.softcap.widen(kth)
                 t.copy_(torch.where(large,kth,t))
                 bad.bitwise_or_(((runtime_k<1)|(runtime_k>max_k)).any().to(bad.dtype))
                 ct.copy_(torch.where(large,0,ct))

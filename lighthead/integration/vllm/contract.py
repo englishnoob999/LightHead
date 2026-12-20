@@ -6,12 +6,23 @@ CLASSES={'qwen3':('qwen3','Qwen3ForCausalLM'),
          'qwen3_5_text':('qwen3_5','Qwen3_5ForCausalLM'),
          'qwen3_5_moe':('qwen3_5','Qwen3_5MoeForConditionalGeneration'),
          'qwen3_5_moe_text':('qwen3_5','Qwen3_5MoeForCausalLM'),
+         'qwen4_exp':('qwen4_exp','Qwen4ExpForConditionalGeneration'),
+         'qwen4_exp_text':('qwen4_exp','Qwen4ExpForCausalLM'),
+         'qwen4_moe':('qwen4_exp','Qwen4ExpForConditionalGeneration'),
+         'qwen4_moe_text':('qwen4_exp','Qwen4ExpForCausalLM'),
          'gemma4':('gemma4_mm','Gemma4ForConditionalGeneration'),
          'gemma4_text':('gemma4','Gemma4ForCausalLM')}
 
-WRAPPERS={'qwen3_5':'qwen3_5_text','qwen3_5_moe':'qwen3_5_moe_text','gemma4':'gemma4_text'}
+WRAPPERS={'qwen3_5':'qwen3_5_text','qwen3_5_moe':'qwen3_5_moe_text','gemma4':'gemma4_text',
+          'qwen4_exp':'qwen4_exp_text','qwen4_moe':'qwen4_moe_text'}
 QWEN35_TYPES=('qwen3_5','qwen3_5_text','qwen3_5_moe','qwen3_5_moe_text')
 GEMMA4_TYPES=('gemma4','gemma4_text')
+QWEN4_TYPES=('qwen4_exp','qwen4_exp_text','qwen4_moe','qwen4_moe_text')
+# Released Qwen4 configs use a different architecture name from the
+# NVIDIA implementation registered in vLLM.
+ARCHITECTURES={'qwen4_moe':'Qwen4MoeForConditionalGeneration',
+               'qwen4_moe_text':'Qwen4MoeForCausalLM'}
+QWEN4_NVIDIA_MODULE='vllm.models.qwen4_exp.nvidia.model'
 
 # vLLM 0.34.0 ships a separate NVIDIA implementation of the dense Qwen3.5
 # family. Its CausalLM uses the same ParallelLMHead, LogitsProcessor and
@@ -34,7 +45,7 @@ def validate_config(c, *, require_vocab_alignment=True):
     t=text_config(c)
     n,d=int(t['vocab_size']),int(t['hidden_size'])
     if (require_vocab_alignment and n%128) or d%256 or n<4096 or d<256:raise ValueError('unsupported aligned head geometry')
-    if c.get('architectures') and c['architectures']!=[CLASSES[c['model_type']][1]]:raise ValueError('unexpected architecture')
+    if c.get('architectures') and c['architectures']!=[ARCHITECTURES.get(c['model_type'],CLASSES[c['model_type']][1])]:raise ValueError('unexpected architecture')
     return n,d
 
 
@@ -51,6 +62,8 @@ def model_class_issue(model,hf, *, require_vocab_alignment=True):
         module_path='vllm.model_executor.models.'+module
         if hf.model_type in QWEN35_TYPES and type(model).__module__==QWEN35_NVIDIA_MODULE:
             module_path=QWEN35_NVIDIA_MODULE
+        if hf.model_type in QWEN4_TYPES:
+            module_path=QWEN4_NVIDIA_MODULE
         # Import only the actually selected implementation, avoiding optional
         # NVIDIA dependencies / duplicate registry imports on other backends.
         mod=importlib.import_module(module_path)
@@ -77,6 +90,8 @@ def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes
     every failing requirement so a stock-only diagnostic explains the cause.
     """
     issues=[]
+    if hf.model_type in QWEN4_TYPES and tp!=1:
+        issues.append('Qwen3.8/Qwen4 acceleration is experimental TP1 only')
     w=getattr(lm,'weight',None)
     if w is None:issues.append(f'missing LM head weight (lm_head={class_name(lm)})')
     else:
@@ -95,7 +110,7 @@ def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes
         hd=getattr(lp,'head_dtype',None)
         if hd is not None and (w is None or hd!=w.dtype):issues.append(f'logits_processor.head_dtype={hd} != weight dtype={getattr(w,"dtype",None)}')
         if getattr(lp,'soft_cap',None) is not None:
-            # Only the dedicated TP1 FP16 Gemma experiment may opt in.
+            # Only the dedicated TP1 native-16-bit Gemma experiment may opt in.
             import math
             cap=lp.soft_cap;expected=text_config(hf.to_dict()).get('final_logit_softcapping')
             if not (allow_softcap and hf.model_type in GEMMA4_TYPES and tp==1 and isinstance(cap,(float,int)) and math.isfinite(cap) and cap>0 and cap==expected):
@@ -109,6 +124,16 @@ def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes
 def model_state_ok(state,hf):
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
     if type(state) is DefaultModelState:return True
+    if hf.model_type in QWEN4_TYPES:
+        # PLE context and cache management remain entirely in vLLM.
+        # Accept only the reviewed state and unchanged projection method.
+        try:
+            from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
+        except ImportError:
+            return False
+        return (type(state) is Qwen4ExpModelState
+                and Qwen4ExpModelState.compute_sample_logits is DefaultModelState.compute_sample_logits
+                and state.num_new_sampled_tokens_per_step==1)
     if hf.model_type not in QWEN35_TYPES:return False
     # vLLM 0.34 MambaHybridModelState inherits the exact same projection
     # method. Its cache/postprocess logic is outside GPUModelRunner.sample
@@ -144,7 +169,7 @@ def checkpoint_tensor(model,c,name):
         with safe_open(str(model/'model.safetensors'),framework='pt',device='cpu') as f:
             keys=dict.fromkeys(f.keys(),'model.safetensors')
     candidates=[name]
-    if c.get('model_type') in QWEN35_TYPES+GEMMA4_TYPES:
+    if c.get('model_type') in QWEN35_TYPES+GEMMA4_TYPES+QWEN4_TYPES:
         if name in ('model.norm.weight','model.embed_tokens.weight'):
             candidates=['model.language_model.'+name.removeprefix('model.'),'language_model.'+name,'language_model.'+name.removeprefix('model.'),name]
         elif name=='lm_head.weight':
@@ -169,7 +194,11 @@ def preflight(model):
     from pathlib import Path
     from safetensors import safe_open
     p=Path(model);cfg=json.loads((p/'config.json').read_text());n,d=validate_config(cfg)
-    for name,shape in [(checkpoint_head_name(cfg),(n,d)),('model.norm.weight',(d,))]:
+    tensors=[(checkpoint_head_name(cfg),(n,d))]
+    # The hyper-connection mixer has branch-specific norms, not model.norm.
+    if cfg['model_type'] not in QWEN4_TYPES:
+        tensors.append(('model.norm.weight',(d,)))
+    for name,shape in tensors:
         file,key=checkpoint_tensor(p,cfg,name)
         with safe_open(str(file),framework='pt',device='cpu') as sf:
             view=sf.get_slice(key)

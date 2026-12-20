@@ -1,4 +1,4 @@
-"""Serving-only dynamic sampling path with GPU-local full FP16 fallback.
+"""Serving-only dynamic sampling path with GPU-local full native 16-bit fallback.
 The fixed reference graph is unchanged. No host predicate on TP1 replay.
 """
 from .path import *
@@ -35,6 +35,8 @@ def candidate_argmax(Keys, Values, Targets, Tokens, Bad, N:tl.constexpr,
 class DynamicServingPath(DynamicCapacityPath):
     def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False):
         if not dynamic:raise ValueError("dynamic serving only")
+        if getattr(head,'softcap',None) is not None and greedy_logits:
+            raise ValueError('softcap speculative path is not qualified')
         self.policy=policy;self.layout=layout;self.dynamic=True
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
@@ -88,6 +90,7 @@ class DynamicServingPath(DynamicCapacityPath):
         # Greedy paths use the fixed K=1 on the head and need no large-K branch.
         runtime_k = None if self.greedy_logits else samp.K
         full_linear=F.linear
+        softcap=getattr(h,'softcap',None)
         # The original seed GEMM has its own independently qualified shape.
         # Final capacity may be smaller than M*seed_count when rows overlap.
         s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,runtime_k=runtime_k,max_k=capmax,if_body=if_body,actual_m=self.active_m);self.state=s;bad=s['bad'].clone();self.bad=bad
@@ -132,7 +135,7 @@ class DynamicServingPath(DynamicCapacityPath):
                     sk.scatter[(tr.cdiv(c,128),m)](keys,valsout,self.y,n,c,128,num_warps=4)
                     return
                 if len(self.active_caps)==1:return # use original one-cap sampler below
-                q=self.samplers[c];q.scaled.copy_(valsout)
+                q=self.samplers[c];q.scaled.copy_(softcap.compact(valsout,keys,n) if softcap is not None else valsout)
                 # A pack failure never reaches the compact sampler as a valid head.
                 q.certify_and_draw(keys,(bad[0]==0).reshape(()))
             if_body(flags[i],head_branch)
@@ -154,7 +157,7 @@ class DynamicServingPath(DynamicCapacityPath):
         head_good=self.route==1
         if len(self.active_caps)==1:
             c=self.active_caps[0]
-            samp.scaled.copy_(self._values[c])
+            samp.scaled.copy_(softcap.compact(self._values[c],self._keys[c],n) if softcap is not None else self._values[c])
             samp.certify_and_draw(self._keys[c],head_good)
         # The compact sampler owns eligible requests, including fallback. A
         # rejected certificate never returns an uninitialized/stale token.
@@ -162,7 +165,7 @@ class DynamicServingPath(DynamicCapacityPath):
         # a GPU conditional node; no Qrita/FlashInfer global patch is needed.
         def full_fallback():
             self.y.copy_(full_linear(x,h.w))
-            return self.y
+            return softcap.transform(self.y) if softcap is not None else self.y
         # The ordinary serving plan has one final capacity and a fixed key buffer.
         candidate_keys = self._keys[self.capmax] if len(self.active_caps) == 1 else None
         samp.finish_dynamic(head_good,full_fallback,if_body,keys=candidate_keys,query=(x,lambda rows:full_linear(rows,h.w)) if self.query_rescue else None)
