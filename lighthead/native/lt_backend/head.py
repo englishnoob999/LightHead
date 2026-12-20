@@ -52,7 +52,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         """Native INT5 projection in the shard-specific channel order."""
         return self.layers[0](x.index_select(1,self.perm).contiguous())[:,:self.n].contiguous()
 
-    def _fused_candidates(self,x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False):
+    def _fused_candidates(self,x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,profile=None):
         """Shared fixed/dynamic single-launch screening and low-digit refinement.
 
         The large-k branch retains the existing full initial-order-statistic
@@ -112,13 +112,15 @@ class NativeRescoreHead(ProgressiveResidualHead):
             # branch then overwrites *all* bounds, counts and final lists.
             fused()
             if_body(large,large_k)
+        if profile:profile.mark('refinement_end')
         counts=torch.zeros_like(terminal)
         validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,terminal,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),rowwise,num_warps=4)
+        if profile:profile.mark('validate_end')
         stages=[(ml,mu,initial),(lo.clone(),hi.clone(),terminal.clone())] if snapshots else []
         return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=terminal,terminal_lists=list(dst.unbind(0)),terminal_ids=dst,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
 
-    def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None):
+    def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,profile=None):
         m,d=x.shape;n=self.n;dev=x.device
         if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
         if not 1<=self.sample_k<=seed_count<=min(n,256) or seed_capacity<m*seed_count:raise ValueError('seed geometry')
@@ -129,27 +131,34 @@ class NativeRescoreHead(ProgressiveResidualHead):
         gb=tr.next_power_of_2(self.ng);db=tr.next_power_of_2(d)
         hp=x.index_select(1,self.perm).contiguous();y=self.layers[0](hp) if approximate_logits is None else approximate_logits
         if y.dtype!=x.dtype or y.ndim!=2 or y.shape[0]!=m or y.shape[1]<n:raise ValueError('Humming output contract')
-        y=y[:,:n].contiguous();hn=norm(x);bad=torch.zeros(1,device=dev,dtype=torch.int32)
+        y=y[:,:n].contiguous()
+        if profile:profile.mark('coarse_end')
+        hn=norm(x);bad=torch.zeros(1,device=dev,dtype=torch.int32)
         an=torch.empty((m,self.ng),device=dev,dtype=torch.float32)
         group_norm[(self.ng,m)](x,self.inv_diag,self.group_ids,an,bad,d,self.ng,self.group_width,tr.next_power_of_2(self.group_width),num_warps=4,enable_fp_fusion=False)
         # Restore the hierarchical seed selector for M1 and FP16 top-k seed FP16 topk for M>1.
         seed=(select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:] if m==1 and self.seed_backend=='hierarchical' else y.topk(seed_count,dim=1).indices).contiguous()
+        if profile:profile.mark('seed_prepare_end')
         sw=self.seed_weights(seed_capacity,d,x)
         seed_gather[(seed_capacity,)](self.w,seed,sw,n,d,m*seed_count,db,num_warps=4)
+        if profile:profile.mark('seed_gather_end')
         values=self.native_linear(x,sw)
+        if profile:profile.mark('seed_gemm_end')
         sv=torch.empty((m,seed_count),device=dev,dtype=torch.float32);sl=torch.empty_like(sv);su=torch.empty_like(sv)
         t=torch.empty(m,device=dev,dtype=torch.float32);sm=torch.zeros((m,n),device=dev,dtype=torch.bool)
         seed_interval[(m,)](values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),num_warps=4,enable_fp_fusion=False)
         if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
         if getattr(self,'softcap',None) is not None:
             t.copy_(self.softcap.widen(t))
+        if profile:profile.mark('threshold_end')
         if getattr(self,'split_mode','split')!='split':
-            return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots)
+            return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,profile=profile)
         zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
         direct_int8=getattr(self,'split_bits',None)==(8,0)
         ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=ct if direct_int8 else torch.zeros_like(ct)
         initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,STORE_CENTER=not direct_int8,num_warps=4,enable_fp_fusion=False)
         initial=ct if direct_int8 else ct.clone();stages=[]
+        if profile:profile.mark('initial_end')
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
         if getattr(self,'split_bits',None)==(8,0):
             # Certified full INT8 screening is already the terminal list.
@@ -179,10 +188,14 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 if np==3:stages.append((ml2,mu2,mc2))
             src,ct=dst,nc
             if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+        if profile:profile.mark('refinement_end')
         mask=torch.empty_like(sm);counts=torch.zeros_like(ct)
         validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),num_warps=4)
-        return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        if profile:profile.mark('validate_end')
+        result=dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        if profile:result['counts']=counts
+        return result
 
     def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None,seed_mode='native',seed_events=None,head_events=None,threshold_reduce=None,profile_counts=False):
         m,d=x.shape;n=self.n;dev=x.device

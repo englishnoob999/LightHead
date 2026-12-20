@@ -46,11 +46,16 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
 
 
 class DynamicCapacityPath(ProgressiveSamplingPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False):
         self.policy=policy;self.layout=layout
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
         if not self.active_caps:raise ValueError('no enabled capacity')
+        self.profile_timer=None
+        if profile:
+            if len(self.active_caps)!=1 or not graph:raise ValueError('TP1 profiling requires a fixed-capacity graph')
+            from lighthead.integration.vllm.profiling import GraphProfile
+            self.profile_timer=GraphProfile()
         self.capmax=max(self.active_caps);m=x.shape[0];n=head.n;dev=x.device
         self.legacy=True;self.head_only=False
         self._keys={c:torch.full((m,c),n,device=dev,dtype=torch.int32) for c in self.active_caps}
@@ -109,6 +114,8 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
 
     def execute(self,if_body,warm=False):
         x=self.x;h=self.head;m=self.m;n=self.n;dev=x.device;capmax=self.capmax;samp=self.sampler
+        profile=self.profile_timer
+        if profile:profile.mark('graph_start')
         softcap=getattr(h,'softcap',None)
         def full_linear(x,w):
             return F.linear(x,w)
@@ -117,7 +124,8 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
             return softcap.transform(logits) if softcap is not None else logits
         # The original seed GEMM has its own independently qualified shape.
         # Final capacity may be smaller than M*seed_count when rows overlap.
-        s=h.candidates(x,self.seed_cap,self.seed_count);self.state=s;bad=s['bad'].clone();self.bad=bad
+        s=h.candidates(x,self.seed_cap,self.seed_count,profile=profile) if profile else h.candidates(x,self.seed_cap,self.seed_count)
+        self.state=s;bad=s['bad'].clone();self.bad=bad
         self.route.zero_();self.used_capacity.zero_();samp.route.zero_();samp.reason.fill_(3)
         ui=torch.empty(capmax,device=dev,dtype=torch.int32);uc=torch.zeros(1,device=dev,dtype=torch.int32)
         if m==1:pack_final[(tr.cdiv(capmax,128),)](s['seed'],s['terminal_lists'][0],s['terminal'],s['mask'],ui,uc,bad,n,self.seed_count,capmax,128,num_warps=4)
@@ -126,6 +134,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         flags=torch.empty(len(self.active_caps),device=dev,dtype=torch.bool)
         plan[(1,)](uc,s['ok'],self.force,bad,self.enabled,flags,n,tuple(self.active_caps),num_warps=1)
         # All GPU conditions are flat, not nested CUDA conditional graphs.
+        if profile:profile.mark('union_end')
         for i,c in enumerate(self.active_caps):
             def head_branch(c=c):
                 keys=self._keys[c];valsout=self._values[c]
@@ -146,18 +155,21 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
                 certify_rows[(m,)](q.scaled,keys,good,q.force,q.threshold,q.good,q.reason,c,n,q.k,q.p,fp32(1.-q.p),b,num_warps=4,enable_fp_fusion=False)
                 sample_rows[(m,)](q.scaled,keys,q.threshold,q.good,q.mapping,q.seeds,q.pos,q.token,c,n,b,q.fp64,num_warps=4)
             if_body(flags[i],head_branch)
+        if profile:profile.mark('rescore_end')
         def fallback():self.y.copy_(full_linear(x,h.w));self.route.zero_();self.used_capacity.zero_()
         flag=torch.empty((),device=dev,dtype=torch.bool);fallback_flag[(1,)](self.route,bad,flag,num_warps=1);if_body(flag,fallback)
+        if profile:profile.mark('dense_head_end')
         head_good=self.route==1
         if len(self.active_caps)==1:
             c=self.active_caps[0]
             # Dense softcap is performed only inside the fallback branch.
             vals=self._values[c] if softcap is None else softcap.compact(self._values[c],self._keys[c],n)
             if softcap is None:
-                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body)
+                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,profile=profile)
             else:
-                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,transform_full=softcap.transform)
+                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,transform_full=softcap.transform,profile=profile)
             self.account_route(samp,uc)
+            if profile:profile.mark('graph_end')
             return samp.token
         candidate=head_good&(samp.reason==1).any()&(samp.reason!=4).all()
         # Scatter only the active branch; one common full-width native filter.

@@ -394,3 +394,49 @@ allocator measurements at head initialization, not total GPU memory or actual
 KV cache capacity. TP1 offline FP16 E2E tests passed for dynamic M<=16 and fixed M=32/64.
 Dynamic serving (including async scheduling), TP2 sharing and BF16 sharing
 still require GPU validation.
+
+### TP1 GPU stage profiling (developer benchmark)
+
+Use the existing `--tp-profile` switch with TP1. It is diagnostic only: CUDA
+events and replay-end synchronization change host scheduling, so do not use
+the resulting tok/s as normal throughput measurements. The default unprofiled
+serving/benchmark path creates no timing events and does not synchronize for
+this feature. Example with a staggered MoE workload and the same qualification
+buckets as a padding experiment:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py \
+  --model Qwen/Qwen3.5-35B-A3B-GPTQ-Int4 --dtype half --tp 1 \
+  --assume-rn --max-m 64 --batch-sizes 1 16 32 64 \
+  --head-shapes $(seq 1 16) 24 32 40 48 56 64 \
+  --max-model-len 1024 --output-len 128 --warmup-output-len 32 \
+  --waves 1 --stock-repeats 1 --speed-repeats 1 --tp-profile \
+  --out runs/moe_tp1_profile
+python scripts/summarize_tp1_profile.py runs/moe_tp1_profile
+python scripts/summarize_tp1_profile.py runs/moe_tp1_profile --by-shape
+```
+
+The run writes `profile_summary.csv` (per concurrency, route, repeat and
+all_observed totals) and `profile_by_shape.csv` (actual M, capture M and route),
+plus per-case diagnostics JSON containing timing distributions. Stock projection
+and sampler spans time the real model runner. Captured spans cover coarse,
+seed preparation/gather/FP16 GEMM/interval, screening/refinement, validation,
+union planning, native rescore, dense head fallback, compact sampling,
+candidate rescue, dense sampling and full dense recomputation, as well as
+staging and total graph/runner time. Fused screening/refinement is reported as
+a single span. Each timing is in microseconds; conditional spans include
+dispatch costs even when the branch is not taken. Overlapping spans
+(`seed_total_gpu_us`, `screen_refine_gpu_us`, `graph_gpu_us`,
+`runner_gpu_us`) must not be summed. `*_samples` columns give the denominator
+of each mean; missing timings are blank, not zero. Aggregate means are
+sample-weighted; p95 is available only by shape and route.
+
+`actual_rows` excludes padding, `padding_rows` counts extra physical rows,
+and candidate statistics exclude dummy rows (packed union counts physical
+capture rows). Routes distinguish compact success, compact sampler rescue,
+split-tie recomputation, head rejection, sampler rejection and bypasses.
+`all_observed` includes stock bypass/prefill sampling invocations, not the
+transformer body. The profiler checks captured attempts and compact success
+against the normal counters. Use `--fixed-m` for a separate fixed-M benchmark.
+TP1 timed diagnostics currently support fixed-capacity fixed-request graphs,
+not speculative or full-head audit execution. TP2 profiling is unchanged.

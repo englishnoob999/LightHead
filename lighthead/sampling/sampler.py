@@ -62,18 +62,23 @@ class BatchSampler:
         else:
             if_body(self.route != 0, lambda: self.native(stock()))
         return self.token
-    def execute(self,keys,values,head_good,full,stock,if_body,*,transform_full=None):
+    def execute(self,keys,values,head_good,full,stock,if_body,*,transform_full=None,profile=None):
         self.scaled.copy_(values)
         self.certify_and_draw(keys,head_good)
         self.route.zero_()
+        if profile:profile.mark('compact_end')
         if self.dynamic:
+            if profile:raise ValueError('TP1 timed diagnostics use the fixed-request sampler')
             return self.finish_dynamic(head_good,stock,if_body,keys=keys)
         def full_head():self.native(transform_full(full) if transform_full is not None else full);self.route.fill_(3)
         def full_recompute():
             self.native(stock());self.route.copy_(torch.where(self.route==2,2,4))
         if_body(head_good&(self.reason==1).any()&(self.reason!=4).all(),lambda:self.candidate_native(keys))
+        if profile:profile.mark('candidate_rescue_end')
         if_body(~head_good,full_head)
+        if profile:profile.mark('dense_sampler_end')
         if_body(head_good&((self.reason==4).any()|(self.route==2)),full_recompute)
+        if profile:profile.mark('dense_recompute_end')
     def candidate_native(self, keys):
         self.filtered.fill_(-torch.inf)
         k.scatter[(tr.cdiv(self.cap,128),self.m)](keys,self.scaled,self.filtered,self.n,self.cap,128,num_warps=4)

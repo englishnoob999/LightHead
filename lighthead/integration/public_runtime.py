@@ -61,6 +61,8 @@ def options(tp, max_m=None, *, decode_widths=None):
     elif os.getenv('LIGHTHEAD_SPLIT_INT8_MODE') is not None or os.getenv('LIGHTHEAD_SPLIT_INT8_TILE') is not None:
         raise ValueError('split INT8 mode/tile requires LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
     cfg['serving_dynamic']=not bool(diag)
+    cfg['profile']=bool(diag and os.getenv('LIGHTHEAD_DEV_TP_PROFILE')=='1')
+    if cfg['profile'] and (speculative or audit):raise ValueError('timed profiling requires ordinary non-audit diagnostic sampling')
     cfg['execution_mode']=policy
     cfg['pad_m']=padding
     if policy=='strict' and tp>1 and mode!='stock':
@@ -102,7 +104,6 @@ def options(tp, max_m=None, *, decode_widths=None):
         cfg['tp2_capacity_policy']=os.getenv('LIGHTHEAD_TP2_CAPACITY_POLICY','reference')
         cfg['tp2_capacity_override']=int(os.getenv('LIGHTHEAD_TP2_CAPACITY','0'))
         cfg['tp2_assets_override']=os.getenv('LIGHTHEAD_DEV_TP2_ASSETS') if diag else None
-        cfg['profile']=bool(diag and os.getenv('LIGHTHEAD_DEV_TP_PROFILE')=='1')
         overrides=(0,64,96,128,192,256,384,512,768,1024,1536,2048)
         if speculative:overrides+=(3072,4096)
         if cfg['tp2_capacity_policy'] not in ('reference','adaptive') or cfg['tp2_capacity_override'] not in overrides:

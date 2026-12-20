@@ -83,6 +83,9 @@ def install(runtime_config=None):
     cfg=runtime_config if runtime_config is not None else json.loads(Path(os.environ['LIGHTHEAD_RUNTIME_CONFIG']).read_text());public=cfg.get('public_startup',False);mode=cfg['mode'];opt=cfg['sampler'];counts=plugin.COUNTS
     dynamic=bool(cfg.get('serving_dynamic'))
     full_audit=bool(cfg.get('dev_full_audit'))
+    profile=bool(cfg.get('profile'))
+    if profile and (not public or dynamic or full_audit or mode not in ('stock','speed')):
+        raise ValueError('TP1 profiling requires ordinary fixed-request diagnostic stock/speed mode')
     execution_mode=cfg.get('execution_mode','strict')
     pad_m=bool(public and mode=='speed' and cfg.get('pad_m') and execution_mode=='performance' and not full_audit)
     if full_audit and (not public or dynamic or mode!='speed'):
@@ -105,6 +108,9 @@ def install(runtime_config=None):
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False
     state=dict(runner=None,paths={},dispatch={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic),snapshots=None)
     explicit=os.getenv("LIGHTHEAD_EXPLICIT_DIAGNOSTICS")=="1"
+    if profile:
+        from .profiling import ProfileSamples,install_stock_hooks,profile_stock
+        state['profile_samples']=ProfileSamples()
     prev_flush=plugin.flush
     def flush():
         if state['snapshots'] is not None:state['snapshots'].poll(counts)
@@ -116,6 +122,7 @@ def install(runtime_config=None):
         if reset:
             if counts.get('lighthead_runtime_bad',0):raise RuntimeError('cannot reset failed audit')
             counts.clear();plugin.STEPS=0
+            if profile:state['profile_samples'].reset()
             for p in state['paths'].values():p.reset_stats()
             torch.cuda.synchronize()
         elif mode=='speed':
@@ -127,6 +134,7 @@ def install(runtime_config=None):
                     counts[f'lighthead_runtime_m{m}_cap{c}_selected']=selected[i].item()
                     counts[f'lighthead_runtime_m{m}_cap{c}_fast']=fast[i].item()
                 counts[f'lighthead_runtime_m{m}_candidate_sum']=candidate_sum.item();counts[f'lighthead_runtime_m{m}_candidate_max']=candidate_max.item()
+        if profile:plugin.LOADED['lighthead_runtime']['profile']=state['profile_samples'].summary()
         prev_flush()
         return dict(mode=mode,scope='timed_waves')
     _flush_worker=flush_rpc
@@ -136,10 +144,14 @@ def install(runtime_config=None):
         out=old_load(self,*a,**kw);state['runner']=self
         state.update(paths={}, dispatch={}, m=0, verification=None, snapshots=None, scratch=None)
         state['policy'].requests.clear()
-        plugin.LOADED['lighthead_runtime']=dict(ready=mode=='stock',mode=mode,execution_mode=execution_mode,padding_enabled=False,paths=[],reference='pytorch_native',lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True);flush()
-        if mode=='stock':return out
+        if profile:state['profile_samples'].reset()
+        plugin.LOADED['lighthead_runtime']=dict(ready=mode=='stock',mode=mode,execution_mode=execution_mode,profile_enabled=profile,padding_enabled=False,paths=[],reference='pytorch_native',lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True);flush()
+        if mode=='stock':
+            if profile:install_stock_hooks(state,self)
+            return out
         spec = getattr(self, 'speculative_config', None)
         if spec is not None or getattr(self, 'speculator', None) is not None:
+            if profile:raise ValueError('TP1 profiling does not support speculative sampling')
             if public and dynamic and spec is not None:
                 prepare_speculative(self, spec)
             elif not public:
@@ -153,6 +165,7 @@ def install(runtime_config=None):
             raise RuntimeError('LightHead runtime unsupported model/state/layout; use stock')
         else:
             reject_startup(f'unsupported model state or sampler: state={class_name(self.model_state)}, sampler={class_name(self.sampler)}, batch_sharder={class_name(getattr(self,"batch_sharder",None))}')
+        if profile:install_stock_hooks(state,self)
         return out
 
     def prepare_speculative(runner, spec):
@@ -336,7 +349,8 @@ def install(runtime_config=None):
             raw_projection=lambda z: lp._get_logits(z,lm,None)
         projection(torch.zeros((1,w.shape[1]),device=w.device,dtype=w.dtype),w);torch.cuda.synchronize(w.device)
         lib=open_library(Path(cfg['root'])/'lt_build')
-        key=fingerprint(w,wh,identity_config(cfg),old_sample,old_runner)
+        # Native qualification is unchanged by root-stream timing markers.
+        key=fingerprint(w,wh,identity_config(dict(cfg,profile=False) if profile else cfg),old_sample,old_runner)
         key['lt_version']=int(lib.lib.hs_version())
         budget=cfg['lt_workspace_mib']*1024**2;algos=cfg['lt_full_algos']
         key['tensor_layout']=dict(shape=list(w.shape),stride=list(w.stride()),dtype=str(w.dtype))
@@ -435,6 +449,7 @@ def install(runtime_config=None):
                 row_fallback=row_fallback,
             ) if dynamic else {}
             if pad_m and not greedy_logits:path_options['padding']=True
+            if profile:path_options['profile']=True
             if public:memory_capture=report_memory(f'M={m} CUDA Graph capture start')
             p=make_path(dispatch_mode,h,x,caps,cfg['seed_count'],cfg['policy'],'legacy',opt['p'],opt['temperature'],fp64,enabled=enabled,**path_options)
             enabled_by_m[str(m)]=enabled
@@ -510,7 +525,7 @@ def install(runtime_config=None):
     @functools.wraps(old_execute)
     def execute(self,*a,**kw):
         state['m'] = 0
-        if not dynamic and self is state['runner'] and mode != 'stock':
+        if not dynamic and self is state['runner'] and (mode!='stock' or profile):
             schedule = a[0] if a else kw['scheduler_output']
             state['m'] = state['policy'].update(schedule)
         try:
@@ -518,11 +533,17 @@ def install(runtime_config=None):
         except BaseException:
             state['m'] = 0
             raise
+    def profiled_stock(self,h,ib,grammar,m,reason):
+        return profile_stock(state,serving_rows(ib),m,reason,lambda:old_runner(self,h,ib,grammar))
     @functools.wraps(old_runner)
     @torch.inference_mode()
     def runner(self,hidden_states,input_batch,grammar_output):
         m=state['m'];state['m']=0;ib=input_batch
-        if mode=='stock' or self is not state['runner'] or torch.cuda.is_current_stream_capturing():return old_runner(self,hidden_states,ib,grammar_output)
+        if mode=='stock' and not profile:return old_runner(self,hidden_states,ib,grammar_output)
+        if self is not state['runner'] or torch.cuda.is_current_stream_capturing():return old_runner(self,hidden_states,ib,grammar_output)
+        if mode=='stock':
+            if profile:return profiled_stock(self,hidden_states,ib,grammar_output,m,'stock' if m else 'stock_non_decode')
+            return old_runner(self,hidden_states,ib,grammar_output)
         if dynamic:
             m = serving_rows(ib)
         s=self.sampler;bucket=state['dispatch'].get(m);p=state['paths'].get(bucket)
@@ -538,23 +559,28 @@ def install(runtime_config=None):
         if p is None or not allowed(s,ib,grammar_output,self,opt,mod.Sampler,m,p.capmax if dynamic else None):
             counts[f'lighthead_runtime_bypass_m{m}']+=1
             counts[f'lighthead_runtime_bypass_{"unqualified_shape" if p is None else "request_policy"}_m{m}']+=1
+            if profile:return profiled_stock(self,hidden_states,ib,grammar_output,m,'bypass_policy_m0' if not m else 'bypass_unqualified_shape' if p is None else 'bypass_request_policy')
             return old_runner(self,hidden_states,ib,grammar_output)
         h=hidden_states;inds=ib.logits_indices;mapping=ib.expanded_idx_mapping;seeds=s.sampling_states.seeds.gpu;positions=ib.positions
         if h.ndim!=2 or h.shape[-1]!=p.d or h.dtype!=p.x.dtype or h.device!=p.x.device or inds.numel()!=m or mapping.numel()!=m or s.use_fp64_gumbel!=p.sampler.fp64 or not h.is_contiguous() or not all(z.ndim==1 and z.is_contiguous() and z.device==h.device and z.dtype in (torch.int32,torch.int64) for z in (inds,mapping,seeds,positions)):
             counts[f'lighthead_runtime_bypass_m{m}']+=1
             counts[f'lighthead_runtime_bypass_tensor_contract_m{m}']+=1
+            if profile:return profiled_stock(self,hidden_states,ib,grammar_output,m,'bypass_tensor_contract')
             return old_runner(self,hidden_states,ib,grammar_output)
         scratch=state.get('scratch')
         if scratch is not None and not scratch.admits(torch.cuda.current_stream(h.device)):
             counts[f'lighthead_runtime_bypass_m{m}']+=1
             counts['lighthead_runtime_workspace_stream_bypass']+=1
             counts[f'lighthead_runtime_bypass_workspace_stream_m{m}']+=1
+            if profile:return profiled_stock(self,hidden_states,ib,grammar_output,m,'bypass_workspace_stream')
             return old_runner(self,hidden_states,ib,grammar_output)
         stats_m=getattr(p,'stats_m',None)
+        if profile:p.profile_timer.begin()
         if dynamic:
             from lighthead.sampling.kernels import stage_request
             stage_request(h,inds,seeds,mapping,positions,p.x,p.sampler.seeds,p.sampler.pos,p.sampler,s.sampling_states,stats_m)
         else:stage_inputs[(bucket,)](h,inds,seeds,mapping,positions,p.x,p.sampler.seeds,p.sampler.pos,p.d,tr.next_power_of_2(p.d),m,stats_m,num_warps=4)
+        if profile:p.profile_timer.staged()
         p.graph.replay()
         counts[f'lighthead_runtime_m{m}_attempted']+=1
         if bucket!=m:
@@ -591,6 +617,9 @@ def install(runtime_config=None):
                 torch.save(dict(hidden=p.x.cpu(),stock=ref_logits.cpu(),stock_filtered=ref.cpu(),actual_filtered=actual.cpu(),token=token.cpu(),ref_token=ref_token.cpu(),keys=p.keys.cpu()),Path(cfg['root'])/'mismatch.pt');flush();raise RuntimeError(f'LightHead runtime mismatch M={m} {bad=} {tb=} {hb=} {missing=} {bound=} {seedbad=} {seedbits=} {threshold=} {listbad=} {routebad=}')
         num_sampled,num_rejected=get_num_sampled_and_rejected(ib.seq_lens.new_ones(ib.num_reqs),ib.seq_lens,ib.cu_num_logits,ib.idx_mapping,s.req_states.prefill_len.gpu)
         result=SamplerOutput(sampled_token_ids=token.view(-1,1),logprobs_tensors=None,num_nans=None,num_sampled=num_sampled,num_rejected=num_rejected,sampling_mask_tensors=None)
+        if profile:
+            route,values=p.profile_timer.finish(p,m)
+            state['profile_samples'].add(m,bucket,route,values)
         if not explicit and (mode=='audit' or counts[f'lighthead_runtime_m{m}_attempted']%16==0):flush()
         return result,num_sampled,num_rejected
     GPUModelRunner.load_model=load;GPUModelRunner.execute_model=execute;GPUModelRunner.sample=runner;_installed=True;print('[native qualification] live hook',mode,flush=True)

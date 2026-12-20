@@ -74,11 +74,13 @@ def worker(config):
         if tp!=1 or mode!='speed' or not cfg.get('trace') or not cfg.get('shadow') or cfg.get('timed_benchmark'):
             raise ValueError('full head audit requires untimed TP1 same-state trace')
         os.environ['LIGHTHEAD_DEV_FULL_AUDIT']='1'
+    if a.get('tp_profile'):
+        if full_audit or cfg.get('trace') or cfg.get('verification'):raise ValueError('timed profiling cannot be combined with accuracy traces')
+        os.environ['LIGHTHEAD_DEV_TP_PROFILE']='1'
     if tp==2:
         os.environ['LIGHTHEAD_TP2_CAPACITY_POLICY']=a.get('tp2_capacity_policy','reference')
         os.environ['LIGHTHEAD_TP2_CAPACITY']=str(a.get('tp2_capacity',0))
         if a.get('tp2_assets'):os.environ['LIGHTHEAD_DEV_TP2_ASSETS']=a['tp2_assets']
-        if a.get('tp_profile'):os.environ['LIGHTHEAD_DEV_TP_PROFILE']='1'
         if a.get('tp2_query_fallback'):
             os.environ['LIGHTHEAD_TP2_QUERY_FALLBACK']='1'
             os.environ['LIGHTHEAD_TP2_QUERY_MODE']=a.get('tp2_query_mode','legacy')
@@ -124,6 +126,7 @@ def worker(config):
             raise RuntimeError('requested Head reference/mode not confirmed on every rank')
     if tp==1 and (z.get('rescore_backend','lt')!=backend or bool(z.get('full_head_audit'))!=full_audit or z.get('execution_mode')!=head_mode):raise RuntimeError('requested rescore backend/audit/execution mode not confirmed')
     if tp==1 and mode=='speed' and bool(z.get('padding_enabled'))!=padding_enabled(head_mode,tp):raise RuntimeError('requested M-padding policy not confirmed')
+    if tp==1 and bool(z.get('profile_enabled'))!=bool(a.get('tp_profile')):raise RuntimeError('requested TP1 profiling mode not confirmed')
     if mode=='speed' and any(bool(q.get('shared_workspace'))!=(workspace=='shared') for q in ([z] if tp==1 else [r['meta'] for r in d])):
         raise RuntimeError('requested workspace mode not confirmed on every rank')
     shapes=z.get('paths',[]) if tp==1 else z.get('collective_graph_shapes',[])
@@ -146,7 +149,7 @@ def worker(config):
             if (case['mode']!=mode or case.get('batch_invariant') or case.get('trace')
                     or bool(case.get('verification'))!=bool(cfg.get('verification'))
                     or bool(case.get('timed_benchmark'))!=bool(cfg.get('timed_benchmark'))
-                    or ca.get('rescore_backend','lt')!=backend or ca.get('workspace','private')!=workspace or ca.get('split_int8_high_bits')!=split_bits or ca.get('split_int8_mode','split')!=split_mode or ca.get('split_int8_tile',32)!=split_tile or bool(ca.get('tp2_query_fallback'))!=bool(a.get('tp2_query_fallback')) or ca.get('tp2_query_mode','legacy')!=a.get('tp2_query_mode','legacy') or ca.get('tp2_seed_mode','native')!=a.get('tp2_seed_mode','native') or bool(ca.get('tp2_query_shadow'))!=bool(a.get('tp2_query_shadow')) or ca['tp']!=tp or ca['concurrency']>a['concurrency']):
+                    or ca.get('rescore_backend','lt')!=backend or ca.get('workspace','private')!=workspace or ca.get('split_int8_high_bits')!=split_bits or ca.get('split_int8_mode','split')!=split_mode or ca.get('split_int8_tile',32)!=split_tile or bool(ca.get('tp2_query_fallback'))!=bool(a.get('tp2_query_fallback')) or ca.get('tp2_query_mode','legacy')!=a.get('tp2_query_mode','legacy') or ca.get('tp2_seed_mode','native')!=a.get('tp2_seed_mode','native') or bool(ca.get('tp2_query_shadow'))!=bool(a.get('tp2_query_shadow')) or bool(ca.get('tp_profile'))!=bool(a.get('tp_profile')) or ca['tp']!=tp or ca['concurrency']>a['concurrency']):
                 raise ValueError('incompatible reusable case')
             progress(f"Reusing engine for C={ca['concurrency']}")
             write(cr/'engine_args.json',kw);write(cr/'startup.json',d)
@@ -202,6 +205,11 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
             coverage={str(m):{**coverage[str(m)],**{key:z[str(m)].get(key,0) for key in fields}} for m in shapes}
             fast=sum(v['fast_rows'] for v in coverage.values());attempts=sum(v['attempted_rows'] for v in coverage.values())
     write(root/'diagnostics.json',d)
+    if tp==1 and a.get('tp_profile'):
+        from .tp1_profile_report import validate_profile,shape_rows
+        profile_rows=d['loaded']['lighthead_runtime'].get('profile',[])
+        validate_profile(profile_rows,mode,attempts,fast)
+        csvwrite(root/'profile_by_shape.csv',shape_rows(profile_rows,c=a['concurrency'],mode=mode,path='.'))
     if a.get('audit_head'):
         audited=sum(m*counts.get(f'lighthead_runtime_m{m}_audited',0) for m in shapes)
         if audited!=attempts or counts.get('lighthead_runtime_bad',0) or not audited:
@@ -255,7 +263,7 @@ def parser(verify, same_state=False):
     if verify:p.add_argument('--from-run',type=Path,help='Compare existing complete benchmark run without GPUs')
     p.add_argument('--model',help='Hugging Face model ID or local checkpoint directory');p.add_argument('--out',type=Path);p.add_argument('--tp',type=int,choices=[1,2],default=1);p.add_argument('--batch-sizes',type=int,nargs='+',default=[1,2,4,8,16]);p.add_argument('--max-m',type=int,choices=range(1,65),default=16);p.add_argument('--head-shapes',type=int,nargs='+',help='exact M shapes to qualify/capture; TP1 performance can pad intermediate M');p.add_argument('--dtype',choices=['half','bfloat16'],default='half');p.add_argument('--waves',type=int,default=4);p.add_argument('--input-len',type=int,default=128);p.add_argument('--output-len',type=int,default=512);p.add_argument('--warmup-output-len',type=int,default=64);p.add_argument('--max-model-len',type=int,default=None,help='default: TP1 8192; TP2 smallest legacy-comparable limit >=1024');p.add_argument('--seed',type=int,default=1270000);p.add_argument('--sample-k',type=int,default=20);p.add_argument('--seed-count',type=int,default=32);p.add_argument('--top-p',type=float,default=.95);p.add_argument('--temperature',type=float,default=.6);p.add_argument('--gpu-memory-utilization',type=float,default=.6);p.add_argument('--kv-cache-memory-bytes',type=int,default=4294967296);p.add_argument('--linear-backend',choices=['marlin','humming'],default='marlin');p.add_argument('--stock-repeats','--vanilla-repeats',dest='stock_repeats',type=int,default=2 if verify else 1) if not same_state else p.set_defaults(stock_repeats=1);p.add_argument('--speed-repeats',type=int,default=1);p.add_argument('--prompts',type=Path);p.add_argument('--random-input',action='store_true');p.add_argument('--fixed-m',action='store_true');p.add_argument('--assume-rn',action='store_true')
     p.add_argument('--lighthead-mode',choices=['performance','strict'],default=os.getenv('LIGHTHEAD_MODE','performance'),help='TP1 performance pads missing M; strict uses qualified exact M only')
-    p.add_argument('--tp2-capacity-policy',choices=['reference','adaptive'],default='reference');p.add_argument('--tp2-capacity',type=int,choices=[0,64,96,128,192,256,384,512,768,1024,1536,2048],default=0);p.add_argument('--tp2-assets',type=Path,help='developer-only: reuse exact prior rank assets');p.add_argument('--tp-profile',action='store_true',help='TP2 diagnostic CUDA event timing; not a normal throughput benchmark') if not same_state else p.set_defaults(tp_profile=False)
+    p.add_argument('--tp2-capacity-policy',choices=['reference','adaptive'],default='reference');p.add_argument('--tp2-capacity',type=int,choices=[0,64,96,128,192,256,384,512,768,1024,1536,2048],default=0);p.add_argument('--tp2-assets',type=Path,help='developer-only: reuse exact prior rank assets');p.add_argument('--tp-profile',action='store_true',help='TP1/TP2 diagnostic CUDA event timing; not a normal throughput benchmark') if not same_state else p.set_defaults(tp_profile=False)
     p.add_argument('--tp2-seed-mode',choices=['native','rowwise','rowwise_splitk'],default='native',help='Experimental per-query seed projection (requires optimized TP2 query mode)')
     p.add_argument('--tp2-query-mode',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global'],default='legacy',help='Query rescore experiment (with --tp2-query-fallback)')
     p.add_argument('--tp2-query-fallback',action='store_true',help='Experimental TP2 progressive INT5 query-local sparse/dense rescue, relaxed ties')
@@ -313,7 +321,9 @@ def run(a):
     if a.tp2_assets:a.tp2_assets=a.tp2_assets.resolve()
     out.mkdir(parents=True,exist_ok=False)
     # Profiling is a separate diagnostic, not a regular speed/equality run.
-    reuse=not (getattr(a,'per_c_engine',False) or a.tp_profile)
+    # TP1 profiles reset per case and reuse the same engine/captures as normal
+    # throughput runs. Preserve the existing TP2 per-C diagnostic behavior.
+    reuse=not (getattr(a,'per_c_engine',False) or (a.tp_profile and a.tp==2))
     jobs=[];rows=[];prepared=[]
     def save(complete=False):
         write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode','legacy'),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
@@ -351,7 +361,12 @@ def run(a):
                     row=dict(c=c,mode=mode,repeat=i,tok_s=z['tok_s'],speedup_vs_stock1=z['tok_s']/bases[c],compact_fast_tokens=z['compact_fast_tokens'],attempted_tokens=z['attempted_tokens'],total_tokens=z['tokens'],profile=z.get('profile',False),lighthead_mode=z.get('lighthead_mode',a.lighthead_mode),native_cache_hit_ms=';'.join(map(str,z.get('native_cache_hit_ms',[]))),native_fresh_ms=';'.join(map(str,z.get('native_fresh_ms',[]))));row.update(z.get('fallback',{}));rows.append(row);print(row,flush=True)
                     jobs.append(dict(c=c,mode=mode,repeat=i,path=str(root.relative_to(out)),engine_log=str(log.relative_to(out))))
                     save()
-    save(True);return out
+    save(True)
+    if a.tp_profile and a.tp==1:
+        from .tp1_profile_report import collect
+        detailed,summary=collect(out)
+        csvwrite(out/'profile_by_shape.csv',detailed);csvwrite(out/'profile_summary.csv',summary)
+    return out
 
 
 def verify_run(root,out=None):
@@ -440,12 +455,15 @@ def main(verify=False):
     if a.tp2_query_mode=='direct_fused_global' and a.tp2_seed_mode!='native':p.error('global threshold requires native seed')
     if a.tp2_query_mode!='legacy' and not a.tp2_query_fallback:p.error('--tp2-query-mode requires --tp2-query-fallback')
     if a.tp2_query_fallback and (a.tp!=2 or a.split_int8_high_bits is not None):p.error('--tp2-query-fallback requires TP2 progressive INT5')
-    if a.tp!=2 and (a.tp_profile or a.tp2_assets or a.tp2_capacity or a.tp2_capacity_policy!='reference'):p.error('TP2 options require --tp 2')
+    if a.tp!=2 and (a.tp2_assets or a.tp2_capacity or a.tp2_capacity_policy!='reference'):p.error('TP2 options require --tp 2')
+    if verify and a.tp_profile:p.error('use benchmark_speed.py for diagnostic profiling')
     if a.tp2_assets and not (a.tp2_assets/'manifest.json').is_file():p.error('missing rank assets manifest')
     if a.tp2_capacity and a.tp2_capacity<max(a.sample_k,min(max(a.batch_sizes),a.max_m)*a.seed_count):p.error('TP2 capacity too small for seed union')
     root=run(a)
     if a.tp_profile:
-        print('Diagnostic profiling run: not a normal throughput/equality result.',flush=True);return 0
+        print('Diagnostic profiling run: not a normal throughput/equality result.',flush=True)
+        if a.tp==1:print(f'TP1 GPU timing summaries: {root / "profile_summary.csv"} and {root / "profile_by_shape.csv"}',flush=True)
+        return 0
     matched=verify_run(root)
     if not matched:print('Observed E2E mismatch or incomplete fast-path coverage; see status.csv. This does not by itself establish a Head error.',flush=True)
     return 2 if (verify or getattr(a,'require_match',False)) and not matched else 0
