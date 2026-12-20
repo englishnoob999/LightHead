@@ -131,3 +131,29 @@ def test_branch_route_truth_table_without_cuda():
         assert observed[0]==observed[1]
         assert observed[1][0]==expected
         assert observed[1][1].count('stock')==(expected in (2,3,4))
+
+    # The new partial route must bypass both old dense branches, while the
+    # exact same overflow and malformed cases retain their original routes.
+    for head_good,reason,partial,tie,expected in (
+            (True,[1,0],True,True,5),(True,[1,0],False,True,2),
+            (True,[1,1],False,False,1),(False,[1,0],False,True,3),
+            (True,[1,4],False,True,4),(True,[0,0],False,False,0)):
+        calls=[]
+        sam=SimpleNamespace(scaled=V(0),route=V(0),reason=V(reason),dynamic=False)
+        sam.certify_and_draw=lambda *_:None
+        sam.native=lambda logits:calls.append(logits)
+        def plan(_):
+            sam.candidate_flag=V(head_good and 1 in reason and 4 not in reason and not partial)
+            return V(partial)
+        sam.plan_query_rescue=plan
+        def rescue(_):
+            calls.append('candidate');sam.route.fill_(2 if tie else 1)
+        def query(*_):
+            calls.append('query');sam.route.fill_(5)
+        sam.candidate_native=rescue;sam.query_native=query
+        ns['execute'](sam,None,0,V(head_good),'stock',lambda:'stock',
+                      lambda pred,body:body() if bool(pred) else None,compact_dense=True,query=(None,None))
+        assert sam.route.v==expected
+        assert calls.count('query')==(expected==5)
+        assert calls.count('stock')==(expected in (2,3,4))
+        if expected==5:assert calls==['query']

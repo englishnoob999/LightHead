@@ -542,3 +542,48 @@ sanitizes environment variables. Its fallback summary reports
 `mixed_prefill_attempted_steps`, `mixed_prefill_attempted_rows` and
 `skipped_padding_rows` (row slots skipped by row-local kernels, not GEMM
 rows eliminated). These are LM-head rows, not transformer prefill tokens.
+
+
+### TP1 performance: bounded query rescue and pruned screening
+
+For ordinary compact-memory TP1 performance captures M >= 16, a valid head
+with 1–4 inconclusive top-p certificates and at least one already-certified
+row now has a separate GPU conditional body. It gathers those queries into
+four slots, recomputes full-vocabulary FP16/BF16 logits and calls the same
+Native sampler with the corresponding RNG states and positions. Only those
+tokens are overwritten. The existing full-batch routes remain for invalid
+head/contracts or larger rescue counts. The partial sampler reuses the first
+four rows of the dense filter scratch. Its conditional body can still require
+additional private capture workspace. No new graph shapes are introduced.
+
+This is a **performance-mode** optimization: changing the dense GEMM and
+sort shape can change rounding or tie resolution. Strict mode retains its
+original fallback. Check accuracy with same-state verification, not just
+independent E2E text comparison.
+
+Fixed-cutoff performance graphs also suppress writes of initial bounds that
+are already strictly below the threshold (except seeds and invalid lanes).
+Final validation only loads live bounds. Full head audit, snapshot and
+dynamic large-K paths retain dense bounds.
+
+Ablations: `--no-tp1-query-rescue` / `LIGHTHEAD_TP1_QUERY_RESCUE=0`;
+`--no-tp1-prune-bounds` / `LIGHTHEAD_TP1_PRUNE_BOUNDS=0`. The worker logs enabled
+capture shapes. Route 5 means partial dense rescue. `dense_fallback_rows`
+counts actual dense queries, `query_saved_rows` counts certified rows spared
+by this route, and `query_rescue_steps` counts its invocations.
+`full_stock_rows` still counts whole-batch fallback rows.
+
+Run speed first, then separately use `--tp-profile` if stage timing is needed.
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py \
+  --model Qwen/Qwen3.5-35B-A3B-GPTQ-Int4 \
+  --tp 1 --batch-sizes 1 16 32 64 --max-m 64 \
+  --head-shapes $(seq 1 16) 32 64 \
+  --input-len 128 --output-len 128 --max-model-len 1024 \
+  --waves 1 --stock-repeats 1 --speed-repeats 1 --assume-rn \
+  --out runs/moe_tp1_query_rescue
+
+CUDA_VISIBLE_DEVICES=0 python scripts/verify_same_state.py \
+  --from-run runs/moe_tp1_query_rescue --batch-sizes 16 64 \
+  --out runs/moe_tp1_query_rescue_accuracy --assume-rn
+```

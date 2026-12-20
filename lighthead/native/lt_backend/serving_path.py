@@ -33,7 +33,7 @@ def candidate_argmax(Keys, Values, Targets, Tokens, Bad, N:tl.constexpr,
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False):
         if not dynamic:raise ValueError("dynamic serving only")
         self.policy=policy;self.layout=layout;self.dynamic=True
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
@@ -72,7 +72,10 @@ class DynamicServingPath(DynamicCapacityPath):
         self.enabled=torch.ones(len(self.active_caps),device=dev,dtype=torch.bool)
         self.init_stats(x,caps,padding)
         self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 and not greedy_logits else None
-        if not greedy_logits:self.sampler.actual_m=self.active_m
+        self.query_rescue=bool(query_rescue and self.compact_memory and not greedy_logits and m>=16 and getattr(head,'softcap',None) is None)
+        if not greedy_logits:
+            self.sampler.actual_m=self.active_m
+            if self.query_rescue:self.sampler.enable_query_rescue(4,x.dtype)
         BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph,keep_logits=not greedy_target,logits_buffer=logits,release_warm=self.compact_memory)
         self.reset_stats()
 
@@ -162,6 +165,6 @@ class DynamicServingPath(DynamicCapacityPath):
             return self.y
         # The ordinary serving plan has one final capacity and a fixed key buffer.
         candidate_keys = self._keys[self.capmax] if len(self.active_caps) == 1 else None
-        samp.finish_dynamic(head_good,full_fallback,if_body,keys=candidate_keys)
+        samp.finish_dynamic(head_good,full_fallback,if_body,keys=candidate_keys,query=(x,lambda rows:full_linear(rows,h.w)) if self.query_rescue else None)
         self.account_route(samp,uc)
         return samp.token

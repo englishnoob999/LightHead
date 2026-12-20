@@ -10,7 +10,7 @@ from functools import wraps
 import math
 
 ROUTES={0:'fast',1:'compact_sampler_rescue',2:'stock_split_tie',
-        3:'stock_head_reject',4:'stock_sampler_reject'}
+        3:'stock_head_reject',4:'stock_sampler_reject',5:'query_dense_rescue'}
 
 # Names mark ordered root-stream boundaries, not independent kernel timings.
 INTERVALS=(
@@ -43,7 +43,7 @@ COUNT_METRICS=('used_capacity_count','packed_union_count',
     'candidate_initial_mean_count','candidate_initial_max_count',
     'candidate_terminal_mean_count','candidate_terminal_max_count',
     'candidate_retained_mean_count','candidate_retained_max_count',
-    'stock_head_calls_count','stock_sampler_calls_count','scheduled_m_count')
+    'stock_head_calls_count','stock_sampler_calls_count','scheduled_m_count','query_dense_rows_count')
 
 
 def distribution(values):
@@ -115,6 +115,7 @@ class GraphProfile:
         if route not in ROUTES:raise RuntimeError(f'unrecognized TP1 sampler route {route}')
         values.update(used_capacity_count=int(path.used_capacity[0].item()),
                       packed_union_count=int(path.packed_count.item()))
+        if route==5:values['query_dense_rows_count']=int(path.sampler.rescue_count.item())
         # Read existing GPU-computed counts only after synchronization. The
         # per-row summaries exclude dummy rows; active-row paths also exclude
         # dummy candidates from the packed union.

@@ -176,3 +176,27 @@ def stage_request(hidden,indices,seeds,mapping,positions,x,out_seeds,out_pos,sam
 def dummy_finite(Logits,ActualM,N:tl.constexpr):
     row=tl.program_id(0)
     if row>=tl.load(ActualM):tl.store(Logits+row*N,0.)
+
+@tr.jit
+def plan_query_rescue(Reason,HeadGood,Ids,Count,Flag,Candidate,M:tl.constexpr,Q:tl.constexpr,B:tl.constexpr,ActualM=None):
+    # Select only inconclusive top-p certificates. Invalid head/contracts
+    # and excessive rescue counts retain the original whole-batch route.
+    i=tl.arange(0,B);active=i<M
+    if ActualM is not None:active=active&(i<tl.load(ActualM))
+    reason=tl.load(Reason+i,active,0)
+    retry=active&(reason==1)
+    n=tl.sum(retry.to(tl.int32),0)
+    other=tl.sum((active&(reason!=0)&(reason!=1)).to(tl.int32),0)
+    take=tl.load(HeadGood)&(other==0)&(n>0)&(n<=Q)&(n<tl.sum(active.to(tl.int32),0))
+    ordered=tl.sort(tl.where(retry,i,M),descending=False)
+    # Safe duplicate row zero for unused slots, including unconditional warmup.
+    tl.store(Ids+i,tl.where(take&(ordered<M),ordered,0).to(tl.int64),i<Q)
+    tl.store(Count,tl.where(take,n,0));tl.store(Flag,take)
+    malformed=tl.sum((active&(reason==4)).to(tl.int32),0)>0
+    tl.store(Candidate,tl.load(HeadGood)&(n>0)&~malformed&~take)
+
+@tr.jit
+def scatter_query_tokens(Ids,Count,Tokens,Out,Q:tl.constexpr,B:tl.constexpr):
+    i=tl.arange(0,B);valid=(i<Q)&(i<tl.load(Count))
+    row=tl.load(Ids+i,valid,0);token=tl.load(Tokens+i,valid,0)
+    tl.store(Out+row,token,valid)

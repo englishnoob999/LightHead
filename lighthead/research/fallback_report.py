@@ -9,6 +9,19 @@ def pct(n,d):
     return 100*n/d if d else None
 
 
+def tp1_row_counts(counts,m):
+    prefix=f'lighthead_runtime_m{m}_'
+    routes=[int(counts.get(prefix+f'route{i}',0))*m for i in range(6)]
+    partial=routes[5];dense=int(counts.get(prefix+'query_dense_rows',0))
+    # Every partial step rescues at least one and at most four rows, with
+    # at least one already-certified row remaining. Fail closed on counters.
+    steps=int(counts.get(prefix+'route5',0))
+    valid=(m>1 and steps<=dense<=min(4,m-1)*steps if steps else dense==0)
+    return dict(routes=routes,compact_fast_tokens=routes[0]+partial-dense,
+                query_rescue_steps=steps,query_dense_rows=dense,
+                query_saved_rows=partial-dense,query_accounting_valid=valid)
+
+
 def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
     shapes=[]
     if tp==1:
@@ -18,7 +31,7 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
         dispatch=diagnostics.get('loaded',{}).get('lighthead_runtime',{}).get('dispatch_m',{})
         for m in sorted(ms):
             prefix=f'lighthead_runtime_m{m}_'
-            routes=[int(counts.get(prefix+f'route{i}',0))*m for i in range(5)]
+            query_counts=tp1_row_counts(counts,m);routes=query_counts['routes']
             a=int(counts.get(prefix+'attempted',0))*m
             # Routes 0 and 1 both avoid the full head. Route 1 invokes the
             # native sampler on the retained logits, not the dense projection.
@@ -29,16 +42,17 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
                      skipped_padding_rows=int(counts.get(prefix+'skipped_padding_rows',0)),
                      mixed_prefill_attempted_steps=int(counts.get(prefix+'mixed_prefill_attempted',0)),
                      mixed_prefill_attempted_rows=m*int(counts.get(prefix+'mixed_prefill_attempted',0)),
-                     attempted_tokens=a,compact_fast_tokens=routes[0],
-                     compact_sampler_rescue_rows=routes[1],full_stock_rows=sum(routes[2:]),
-                     dense_fallback_rows=0,stock_split_tie_rows=routes[2],
+                     attempted_tokens=a,compact_fast_tokens=query_counts['compact_fast_tokens'],
+                     compact_sampler_rescue_rows=routes[1],full_stock_rows=sum(routes[2:5]),
+                     dense_fallback_rows=query_counts['query_dense_rows'],stock_split_tie_rows=routes[2],
+                     query_rescue_steps=query_counts['query_rescue_steps'],query_saved_rows=query_counts['query_saved_rows'],
                      stock_head_reject_rows=routes[3],stock_sampler_reject_rows=routes[4],
                      bypass_steps=counts.get(f'lighthead_runtime_bypass_m{m}',0),
                      bypass_unqualified_steps=counts.get(f'lighthead_runtime_bypass_unqualified_shape_m{m}',0),
                      bypass_request_policy_steps=counts.get(f'lighthead_runtime_bypass_request_policy_m{m}',0),
                      bypass_tensor_contract_steps=counts.get(f'lighthead_runtime_bypass_tensor_contract_m{m}',0),
                      bypass_workspace_steps=counts.get(f'lighthead_runtime_bypass_workspace_stream_m{m}',0))
-            row['route_accounting_complete']=sum(routes)==a
+            row['route_accounting_complete']=sum(routes)==a and query_counts['query_accounting_valid']
             steps=counts.get(prefix+'attempted',0)
             row['mean_packed_union']=counts.get(prefix+'candidate_sum',0)/steps if steps else None
             row['max_packed_union']=counts.get(prefix+'candidate_max',0)
@@ -92,7 +106,9 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
                  stock_head_reject_rows=sum(r['stock_head_reject_rows'] for r in shapes) if tp==1 else None,
                  stock_sampler_reject_rows=sum(r['stock_sampler_reject_rows'] for r in shapes) if tp==1 else None)
     if tp==1:
-        summary.update(padded_steps=sum(r['padded_steps'] for r in shapes),
+        summary.update(query_rescue_steps=sum(r['query_rescue_steps'] for r in shapes),
+                       query_saved_rows=sum(r['query_saved_rows'] for r in shapes),
+                       padded_steps=sum(r['padded_steps'] for r in shapes),
                        padded_actual_tokens=sum(r['padded_actual_tokens'] for r in shapes),
                        padding_rows=sum(r['padding_rows'] for r in shapes),
                        skipped_padding_rows=sum(r['skipped_padding_rows'] for r in shapes),

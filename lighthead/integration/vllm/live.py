@@ -36,24 +36,29 @@ def stats_views(p,m):
     return p.route_counts,p.capacity_counts,p.capacity_fast_counts,p.candidate_sum,p.candidate_max
 
 
+def route_metric(i):
+    # DynamicCapacityPath reserves slot 6 for a row count (not a step count).
+    return 'query_dense_rows' if i==6 else f'route{i}'
+
+
 class Snapshots:
     def __init__(self,paths):
         import torch
-        self.items={m:[torch.empty(5+2*(len(p.native)+1)+2,dtype=torch.int64,pin_memory=True),torch.cuda.Event(),False] for m,p in paths.items()};self.paths=paths
+        self.items={m:[torch.empty(stats_views(p,m)[0].numel()+2*(len(p.native)+1)+2,dtype=torch.int64,pin_memory=True),torch.cuda.Event(),False] for m,p in paths.items()};self.paths=paths
     def poll(self,counts):
         for m,(buf,event,pending) in self.items.items():
             if pending and event.query():
-                vs=buf.tolist();p=self.paths[m];l=len(p.native)+1
-                for i,v in enumerate(vs[:5]):counts[f'lighthead_runtime_m{m}_route{i}']=v
+                vs=buf.tolist();p=self.paths[m];l=len(p.native)+1;r=stats_views(p,m)[0].numel()
+                for i,v in enumerate(vs[:r]):counts[f'lighthead_runtime_m{m}_{route_metric(i)}']=v
                 for i,c in enumerate([0]+p.native):
-                    counts[f'lighthead_runtime_m{m}_cap{c}_selected']=vs[5+i]
-                    counts[f'lighthead_runtime_m{m}_cap{c}_fast']=vs[5+l+i]
+                    counts[f'lighthead_runtime_m{m}_cap{c}_selected']=vs[r+i]
+                    counts[f'lighthead_runtime_m{m}_cap{c}_fast']=vs[r+l+i]
                 counts[f'lighthead_runtime_m{m}_candidate_sum']=vs[-2];counts[f'lighthead_runtime_m{m}_candidate_max']=vs[-1]
                 self.items[m][2]=False
             if not self.items[m][2]:
                 p=self.paths[m];l=len(p.native)+1
                 routes,selected,fast,candidate_sum,candidate_max=stats_views(p,m)
-                buf[:5].copy_(routes,non_blocking=True);buf[5:5+l].copy_(selected,non_blocking=True);buf[5+l:5+2*l].copy_(fast,non_blocking=True);buf[-2:-1].copy_(candidate_sum,non_blocking=True);buf[-1:].copy_(candidate_max,non_blocking=True);event.record();self.items[m][2]=True
+                r=routes.numel();buf[:r].copy_(routes,non_blocking=True);buf[r:r+l].copy_(selected,non_blocking=True);buf[r+l:r+2*l].copy_(fast,non_blocking=True);buf[-2:-1].copy_(candidate_sum,non_blocking=True);buf[-1:].copy_(candidate_max,non_blocking=True);event.record();self.items[m][2]=True
 
 def install(runtime_config=None):
     global _installed,_flush_worker
@@ -92,6 +97,8 @@ def install(runtime_config=None):
     pad_m=bool(public and mode=='speed' and cfg.get('pad_m') and execution_mode=='performance' and not full_audit)
     mixed_prefill=bool(public and mode=='speed' and execution_mode=='performance' and cfg.get('mixed_prefill',True) and not full_audit and not dynamic)
     skip_padding_rows=bool(pad_m and cfg.get('skip_padding_rows',True))
+    query_rescue=bool(compact_memory and execution_mode=='performance' and cfg.get('tp1_query_rescue',True) and not full_audit)
+    prune_bounds=bool(public and mode=='speed' and execution_mode=='performance' and cfg.get('tp1_prune_bounds',True) and not full_audit and not dynamic)
     if full_audit and (not public or dynamic or mode!='speed'):
         raise RuntimeError('full head audit is TP1 diagnostic speed path only')
     if not str(vllm.__version__).startswith('0.34.0') or os.getenv('LIGHTHEAD_BASE_MODE')!='stock' or mode not in ('stock','audit','speed'):raise RuntimeError('LightHead runtime requires vLLM 0.34.0 V2 stock base')
@@ -133,7 +140,7 @@ def install(runtime_config=None):
             for m,bucket in state['dispatch'].items():
                 p=state['paths'][bucket]
                 routes,selected,fast,candidate_sum,candidate_max=stats_views(p,m)
-                for i,v in enumerate(routes.tolist()):counts[f'lighthead_runtime_m{m}_route{i}']=v
+                for i,v in enumerate(routes.tolist()):counts[f'lighthead_runtime_m{m}_{route_metric(i)}']=v
                 for i,c in enumerate([0]+p.native):
                     counts[f'lighthead_runtime_m{m}_cap{c}_selected']=selected[i].item()
                     counts[f'lighthead_runtime_m{m}_cap{c}_fast']=fast[i].item()
@@ -471,6 +478,8 @@ def install(runtime_config=None):
             if pad_m and not greedy_logits:
                 path_options['padding']=True
                 if skip_padding_rows and m>1 and m-1 not in paths:path_options['skip_padding_rows']=True
+            if query_rescue and not greedy_logits and len(enabled)==1 and m>=16:path_options['query_rescue']=True
+            if prune_bounds and len(enabled)==1:path_options['prune_bounds']=True
             if profile:path_options['profile']=True
             if compact:path_options['compact_memory']=True
             if compact:
@@ -596,7 +605,8 @@ def install(runtime_config=None):
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         state['dispatch']=dispatch_shapes(paths,padding=pad_m)
         if mode=='speed' and not explicit:state['snapshots']=Snapshots({m:paths[b] for m,b in state['dispatch'].items()})
-        plugin.LOADED['lighthead_runtime'].update(padding_enabled=pad_m,mixed_prefill_enabled=mixed_prefill,skip_padding_rows_enabled=skip_padding_rows,active_rows_checked_ms=active_rows_checked,graph_memory=graph_memory,compact_graph_memory=compact,dispatch_m={str(m):b for m,b in state['dispatch'].items()},capture_memory_by_m=shape_memory)
+        plugin.LOADED['lighthead_runtime'].update(padding_enabled=pad_m,mixed_prefill_enabled=mixed_prefill,skip_padding_rows_enabled=skip_padding_rows,query_rescue_ms=[m for m,p in paths.items() if getattr(p,'query_rescue',False)],pruned_bounds_ms=[m for m,p in paths.items() if getattr(p,'prune_bounds',False)],active_rows_checked_ms=active_rows_checked,graph_memory=graph_memory,compact_graph_memory=compact,dispatch_m={str(m):b for m,b in state['dispatch'].items()},capture_memory_by_m=shape_memory)
+        if query_rescue or prune_bounds:print(f"[LightHead] TP1 performance query rescue M={plugin.LOADED['lighthead_runtime']['query_rescue_ms']} pruned bounds M={plugin.LOADED['lighthead_runtime']['pruned_bounds_ms']}",flush=True)
         if active_rows_checked:print(f'[LightHead] active-row replay checks passed M={active_rows_checked}',flush=True)
         if public:print(f'[LightHead] TP1 ready M={sorted(paths)}; mode={execution_mode}; padding={pad_m}; mixed_prefill={mixed_prefill}; skip_padding_rows={skip_padding_rows}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
         plugin.LOADED['lighthead_runtime'].update(ready=True,paths=sorted(paths),fingerprint=key,qualification=qualification,selected_caps={str(m):p.native for m,p in paths.items()},additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,profiler_qualification=bool(profiled) and (not public),isolated_qualification=public,profiled_ms=profiled,cache_hit_ms=hits,missing_cache_ms=missing,fresh_selected_checks=checks,dynamic_capacity=True,lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuned_configs=plans,dispatch_by_m=dispatch_by_m,dispatch_planned_fp64_gumbel=planned_fp64,dispatch_live_fp64_gumbel=bool(fp64),enabled_caps=enabled_by_m,seed_caps={str(m):p.seed_cap for m,p in paths.items()});flush();return None

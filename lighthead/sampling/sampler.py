@@ -51,7 +51,38 @@ class BatchSampler:
         else:
             certify_rows[(self.m,)](self.scaled,keys,head_good,self.force,self.threshold,self.good,self.reason,self.cap,self.n,self.k,self.p,fp32(1.-self.p),b,ActualM=self.actual_m,num_warps=4,enable_fp_fusion=False)
             sample_rows[(self.m,)](self.scaled,keys,self.threshold,self.good,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,ActualM=self.actual_m,num_warps=4)
-    def finish_dynamic(self,head_good,stock,if_body,*,keys=None):
+    def enable_query_rescue(self,q,dtype):
+        # One bounded child graph, not M per-row CUDA graphs. Both dense
+        # routes are mutually exclusive, so reuse the prefix of filtered scratch.
+        # Compact candidate values and accepted draws remain independent.
+        if not 1<=q<self.m:raise ValueError('invalid TP1 query rescue geometry')
+        dev=self.scaled.device
+        self.rescue=BatchSampler(q,self.n,self.cap,dev,self.k,self.p,self.temp,self.fp64,self.dynamic,dtype,filtered_buffer=self.filtered[:q])
+        self.rescue_ids=torch.zeros(q,device=dev,dtype=torch.int64)
+        self.rescue_count=torch.zeros((),device=dev,dtype=torch.int32)
+        self.rescue_flag=torch.zeros((),device=dev,dtype=torch.bool)
+        self.candidate_flag=torch.zeros_like(self.rescue_flag)
+
+    def plan_query_rescue(self,head_good):
+        q=self.rescue.m
+        k.plan_query_rescue[(1,)](self.reason,head_good,self.rescue_ids,self.rescue_count,self.rescue_flag,self.candidate_flag,self.m,q,tr.next_power_of_2(self.m),self.actual_m,num_warps=1)
+        return self.rescue_flag
+
+    def query_native(self,x,project):
+        # Gather RNG metadata in the same order as packed hidden rows. Native
+        # filtering still sees the complete vocabulary and original token IDs.
+        q=self.rescue;ids=self.rescue_ids
+        req=self.mapping.index_select(0,ids).long()
+        q.seeds.copy_(self.seeds.index_select(0,req))
+        q.pos.copy_(self.pos.index_select(0,ids))
+        q.temperature.copy_(self.temperature.index_select(0,req))
+        q.K.copy_(self.K.index_select(0,ids))
+        if q.P is not None:q.P.copy_(self.P.index_select(0,ids))
+        q.native(project(x.index_select(0,ids)))
+        k.scatter_query_tokens[(1,)](ids,self.rescue_count,q.token,self.token,q.m,tr.next_power_of_2(q.m),num_warps=1)
+        self.route.fill_(5)
+
+    def finish_dynamic(self,head_good,stock,if_body,*,keys=None,query=None):
         """Finish a local serving draw without a host route decision.
 
         An inconclusive top-p cutoff can use the full-vocabulary sampler
@@ -62,24 +93,34 @@ class BatchSampler:
         """
         from lighthead.integration.tensor_parallel.sync_kernels import select_route
         select_route[(1,)](head_good,self.good,self.reason,self.route,self.m,tr.next_power_of_2(self.m),num_warps=1)
+        if query is not None:
+            flag=self.plan_query_rescue(head_good)
+            if_body(flag,lambda:self.query_native(*query))
         if keys is not None:
             if_body(self.route == 2, lambda: self.candidate_native(keys))
-            if_body(self.route >= 2, lambda: self.native(stock()))
+            if_body((self.route>=2)&(self.route<=4), lambda: self.native(stock()))
         else:
             if_body(self.route != 0, lambda: self.native(stock()))
         return self.token
-    def execute(self,keys,values,head_good,full,stock,if_body,*,transform_full=None,profile=None,compact_dense=False):
+    def execute(self,keys,values,head_good,full,stock,if_body,*,transform_full=None,profile=None,compact_dense=False,query=None):
         self.scaled.copy_(values)
         self.certify_and_draw(keys,head_good)
         self.route.zero_()
         if profile:profile.mark('compact_end')
         if self.dynamic:
             if profile:raise ValueError('TP1 timed diagnostics use the fixed-request sampler')
-            return self.finish_dynamic(head_good,stock,if_body,keys=keys)
+            return self.finish_dynamic(head_good,stock,if_body,keys=keys,query=query)
         def full_head():self.native(transform_full(full) if transform_full is not None else full);self.route.fill_(3)
         def full_recompute():
             self.native(stock());self.route.copy_(torch.where(self.route==2,2,4))
-        if_body(head_good&(self.reason==1).any()&(self.reason!=4).all(),lambda:self.candidate_native(keys))
+        if query is not None:
+            partial=self.plan_query_rescue(head_good)
+            candidate=self.candidate_flag
+        else:
+            candidate=head_good&(self.reason==1).any()&(self.reason!=4).all()
+        if_body(candidate,lambda:self.candidate_native(keys))
+        # Only selected queries are overwritten; already-certified draws survive.
+        if query is not None:if_body(partial,lambda:self.query_native(*query))
         if profile:profile.mark('candidate_rescue_end')
         if compact_dense:
             # Both head and sampler rejection require identical stock logits
@@ -111,7 +152,11 @@ class BatchSampler:
         self.route.copy_(torch.where(split,2,1))
 
     def materialize(self,keys):
-        if int(self.route.item())!=0:return self.filtered.clone()
+        route=int(self.route.item())
+        if route not in (0,5):return self.filtered.clone()
         out=torch.full_like(self.filtered,-torch.inf);vals=torch.where(self.scaled>=self.threshold[:,None],self.scaled,-torch.inf)
         k.scatter[(tr.cdiv(self.cap,128),self.m)](keys,vals,out,self.n,self.cap,128,num_warps=4)
+        if route==5:
+            count=int(self.rescue_count.item())
+            out.index_copy_(0,self.rescue_ids[:count],self.rescue.filtered[:count])
         return out

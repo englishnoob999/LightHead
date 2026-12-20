@@ -65,7 +65,7 @@ def options(tp, max_m=None, *, decode_widths=None):
     if cfg['profile'] and (speculative or audit):raise ValueError('timed profiling requires ordinary non-audit diagnostic sampling')
     cfg['execution_mode']=policy
     cfg['pad_m']=padding
-    for env,key in (('LIGHTHEAD_MIXED_PREFILL','mixed_prefill'),('LIGHTHEAD_SKIP_PADDING_ROWS','skip_padding_rows')):
+    for env,key in (('LIGHTHEAD_MIXED_PREFILL','mixed_prefill'),('LIGHTHEAD_SKIP_PADDING_ROWS','skip_padding_rows'),('LIGHTHEAD_TP1_QUERY_RESCUE','tp1_query_rescue'),('LIGHTHEAD_TP1_PRUNE_BOUNDS','tp1_prune_bounds')):
         flag=os.getenv(env,'1')
         if flag not in ('0','1'):raise ValueError(env+' must be 0 or 1')
         cfg[key]=bool(flag=='1' and tp==1 and policy=='performance' and not speculative and not audit)

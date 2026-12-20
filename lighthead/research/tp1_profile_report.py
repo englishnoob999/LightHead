@@ -27,6 +27,11 @@ def validate_profile(groups,mode,attempted,fast):
                 raise RuntimeError(f'unexpected captured route {route} in {mode}')
             graph_rows+=m*n
             if route=='fast':fast_rows+=m*n
+            elif route=='query_dense_rescue':
+                d=g['metrics'].get('query_dense_rows_count',{})
+                if d.get('count')!=n or not 1<=d.get('minimum',0)<=d.get('maximum',0)<=min(4,m-1):
+                    raise RuntimeError('invalid query rescue row counters')
+                fast_rows+=m*n-round(d['mean']*n)
         elif not (route.startswith('stock') or route.startswith('bypass_')):
             raise RuntimeError(f'unexpected stock route {route}')
         metrics=g['metrics']

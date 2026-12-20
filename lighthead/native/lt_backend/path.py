@@ -27,7 +27,7 @@ def plan(Count,OK,Force,Bad,Enabled,Flags,N:tl.constexpr,CAPS:tl.constexpr):
         tl.store(Flags+i,take);claimed=claimed|take
 
 @tr.jit
-def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS:tl.constexpr,ActualM=None,STRIDE:tl.constexpr=0):
+def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS:tl.constexpr,ActualM=None,STRIDE:tl.constexpr=0,RescueCount=None):
     if ActualM is not None:
         # The capture is fixed, but the stats row is selected by the staged real M.
         offset=tl.load(ActualM)*STRIDE
@@ -35,6 +35,8 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
         CandidateSum=CandidateSum+offset;CandidateMax=CandidateMax+offset
     r=tl.load(Route);c=tl.load(Used);n=tl.load(Count).to(tl.int64)
     tl.atomic_add(Routes+r,1,sem='relaxed')
+    if RescueCount is not None:
+        if r==5:tl.atomic_add(Routes+6,tl.load(RescueCount).to(tl.int64),sem='relaxed')
     # slot 0 = no sparse head selected; remaining slots correspond to caps.
     slot=tl.full((),0,tl.int32)
     for i in tl.static_range(len(CAPS)):
@@ -46,7 +48,7 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
 
 
 class DynamicCapacityPath(ProgressiveSamplingPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False):
         self.policy=policy;self.layout=layout
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
@@ -78,11 +80,14 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         self.init_stats(x,caps,padding)
         self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 else None
         self.sampler.actual_m=self.active_m
+        self.prune_bounds=bool(prune_bounds and len(self.active_caps)==1)
+        self.query_rescue=bool(query_rescue and self.compact_memory and m>=16)
+        if self.query_rescue:self.sampler.enable_query_rescue(4,x.dtype)
         BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph,logits_buffer=logits,release_warm=self.compact_memory)
         self.reset_stats()
 
     def init_stats(self,x,caps,padding):
-        self.stats_width=5+2*(len(caps)+1)+2
+        self.stats_width=7+2*(len(caps)+1)+2
         self.stats_cap_slots=len(caps)+1
         m=x.shape[0]
         self.stats_m=torch.full((),m,device=x.device,dtype=torch.int32) if padding else None
@@ -93,12 +98,12 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
     def stats_views(self,m):
         row=self.stats_buffer[m if self.stats_m is not None else 0]
         l=self.stats_cap_slots
-        return row[:5],row[5:5+l],row[5+l:5+2*l],row[-2:-1],row[-1:]
+        return row[:7],row[7:7+l],row[7+l:7+2*l],row[-2:-1],row[-1:]
 
     def account_route(self,samp,uc):
         views=self.stats_views(0)
         account[(1,)](samp.route,self.used_capacity,uc,*views,tuple(self.native),
-                      self.stats_m,self.stats_width,num_warps=1)
+                      self.stats_m,self.stats_width,getattr(samp,'rescue_count',None),num_warps=1)
 
     def reset_stats(self):
         self.stats_buffer.zero_()
@@ -139,6 +144,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         candidate_options={}
         if profile:candidate_options['profile']=profile
         if self.active_m is not None:candidate_options['actual_m']=self.active_m
+        if self.prune_bounds:candidate_options['prune_bounds']=True
         s=h.candidates(x,self.seed_cap,self.seed_count,**candidate_options)
         self.state=s;bad=s['bad'].clone();self.bad=bad
         self.route.zero_();self.used_capacity.zero_();samp.route.zero_();samp.reason.fill_(3)
@@ -181,10 +187,14 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
             c=self.active_caps[0]
             # Dense softcap is performed only inside the fallback branch.
             vals=self._values[c] if softcap is None else softcap.compact(self._values[c],self._keys[c],n)
+            def project_query(rows):
+                v=full_linear(rows,h.w)
+                return softcap.transform(v) if softcap is not None else v
+            query=(x,project_query) if self.query_rescue else None
             if softcap is None:
-                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,profile=profile,compact_dense=self.compact_memory)
+                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,profile=profile,compact_dense=self.compact_memory,query=query)
             else:
-                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,transform_full=softcap.transform,profile=profile,compact_dense=self.compact_memory)
+                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,transform_full=softcap.transform,profile=profile,compact_dense=self.compact_memory,query=query)
             self.account_route(samp,uc)
             if profile:profile.mark('graph_end')
             return samp.token
