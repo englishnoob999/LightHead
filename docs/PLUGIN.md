@@ -637,3 +637,16 @@ Qwen4 MoE requires a vLLM build whose registry recognizes
 vLLM 0.34.0 runner/API requirement. A compatible build and real GPU
 validation are required before claiming runtime support. TP2 and
 speculative acceleration for the new Qwen families are not qualified.
+
+
+To diagnose excessive Gemma 4 (or other TP1) candidate unions, pass
+`--tp-profile --tp1-candidate-oracle` to the benchmark. The oracle computes
+stock raw logits on the same captured hidden states **after** all GPU timing
+events. It records the true raw and transformed top-k unions (including
+cutoff ties), exact seed cutoff, seed lower-bound cutoff, widened cutoff,
+actual packed union, capacity overflow and validation flags. Intermediate
+union counts include the unconditional seeds. Unqualified/domain-invalid
+inputs are counted as skipped, not silently interpreted as candidate counts.
+Read `candidate_oracle.csv` for the per-actual-M/route means. This is an
+untimed diagnostic of candidate quality; the extra dense work may perturb
+subsequent scheduling/cache state. Do not use its throughput to rank kernels.

@@ -8,6 +8,7 @@ unless diagnostic profiling is enabled.
 from collections import defaultdict
 from functools import wraps
 import math
+from .candidate_oracle import ORACLE_METRICS
 
 ROUTES={0:'fast',1:'compact_sampler_rescue',2:'stock_split_tie',
         3:'stock_head_reject',4:'stock_sampler_reject',5:'query_dense_rescue'}
@@ -43,7 +44,7 @@ COUNT_METRICS=('used_capacity_count','packed_union_count',
     'candidate_initial_mean_count','candidate_initial_max_count',
     'candidate_terminal_mean_count','candidate_terminal_max_count',
     'candidate_retained_mean_count','candidate_retained_max_count',
-    'stock_head_calls_count','stock_sampler_calls_count','scheduled_m_count','query_dense_rows_count')
+    'stock_head_calls_count','stock_sampler_calls_count','scheduled_m_count','query_dense_rows_count')+ORACLE_METRICS
 
 
 def distribution(values):

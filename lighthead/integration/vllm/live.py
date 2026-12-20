@@ -89,6 +89,9 @@ def install(runtime_config=None):
     dynamic=bool(cfg.get('serving_dynamic'))
     full_audit=bool(cfg.get('dev_full_audit'))
     profile=bool(cfg.get('profile'))
+    candidate_oracle=os.getenv('LIGHTHEAD_DEV_TP1_CANDIDATE_ORACLE')=='1'
+    if candidate_oracle and not profile:
+        raise ValueError('candidate oracle requires TP1 diagnostic profiling')
     if profile and (not public or dynamic or full_audit or mode not in ('stock','speed')):
         raise ValueError('TP1 profiling requires ordinary fixed-request diagnostic stock/speed mode')
     execution_mode=cfg.get('execution_mode','strict')
@@ -713,6 +716,10 @@ def install(runtime_config=None):
         result=SamplerOutput(sampled_token_ids=token.view(-1,1),logprobs_tensors=None,num_nans=None,num_sampled=num_sampled,num_rejected=num_rejected,sampling_mask_tensors=None)
         if profile:
             route,values=p.profile_timer.finish(p,m)
+            if candidate_oracle:
+                # The dense oracle is deliberately outside all event spans.
+                from .candidate_oracle import observe
+                values.update(observe(p,m,state['raw_projection']))
             state['profile_samples'].add(m,bucket,route,values)
         if not explicit and (mode=='audit' or counts[f'lighthead_runtime_m{m}_attempted']%16==0):flush()
         return result,num_sampled,num_rejected

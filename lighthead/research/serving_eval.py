@@ -84,6 +84,9 @@ def worker(config):
     if a.get('tp_profile'):
         if full_audit or cfg.get('trace') or cfg.get('verification'):raise ValueError('timed profiling cannot be combined with accuracy traces')
         os.environ['LIGHTHEAD_DEV_TP_PROFILE']='1'
+    if a.get('tp1_candidate_oracle'):
+        if tp!=1 or not a.get('tp_profile'):raise ValueError('candidate oracle requires TP1 --tp-profile')
+        os.environ['LIGHTHEAD_DEV_TP1_CANDIDATE_ORACLE']='1'
     if tp==2:
         os.environ['LIGHTHEAD_TP2_CAPACITY_POLICY']=a.get('tp2_capacity_policy','reference')
         os.environ['LIGHTHEAD_TP2_CAPACITY']=str(a.get('tp2_capacity',0))
@@ -285,6 +288,8 @@ def parser(verify, same_state=False):
     p.add_argument('--no-tp1-query-rescue',dest='tp1_query_rescue',action='store_false',help='Disable bounded TP1 performance query rescue')
     p.add_argument('--no-tp1-prune-bounds',dest='tp1_prune_bounds',action='store_false',help='Disable fixed-cutoff TP1 performance bound write pruning')
     p.add_argument('--tp2-capacity-policy',choices=['reference','adaptive'],default='reference');p.add_argument('--tp2-capacity',type=int,choices=[0,64,96,128,192,256,384,512,768,1024,1536,2048],default=0);p.add_argument('--tp2-assets',type=Path,help='developer-only: reuse exact prior rank assets');p.add_argument('--tp-profile',action='store_true',help='TP1/TP2 diagnostic CUDA event timing; not a normal throughput benchmark') if not same_state else p.set_defaults(tp_profile=False)
+    if not verify and not same_state:
+        p.add_argument('--tp1-candidate-oracle',action='store_true',help='TP1 --tp-profile only: compare true raw/capped top-k and exact cutoff union sizes after timing')
     p.add_argument('--tp2-seed-mode',choices=['native','rowwise','rowwise_splitk'],default='native',help='Experimental per-query seed projection (requires optimized TP2 query mode)')
     p.add_argument('--tp2-query-mode',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global'],default='legacy',help='Query rescore experiment (with --tp2-query-fallback)')
     p.add_argument('--tp2-query-fallback',action='store_true',help='Experimental TP2 progressive INT5 query-local sparse/dense rescue, relaxed ties')
@@ -389,6 +394,11 @@ def run(a):
         from .tp1_profile_report import collect
         detailed,summary=collect(out)
         csvwrite(out/'profile_by_shape.csv',detailed);csvwrite(out/'profile_summary.csv',summary)
+        if getattr(a,'tp1_candidate_oracle',False):
+            from .tp1_profile_report import candidate_oracle_rows
+            rows=candidate_oracle_rows(detailed)
+            if not rows:raise RuntimeError('candidate oracle produced no samples')
+            csvwrite(out/'candidate_oracle.csv',rows)
     return out
 
 
@@ -479,6 +489,7 @@ def main(verify=False):
     if a.tp2_query_mode!='legacy' and not a.tp2_query_fallback:p.error('--tp2-query-mode requires --tp2-query-fallback')
     if a.tp2_query_fallback and (a.tp!=2 or a.split_int8_high_bits is not None):p.error('--tp2-query-fallback requires TP2 progressive INT5')
     if a.tp!=2 and (a.tp2_assets or a.tp2_capacity or a.tp2_capacity_policy!='reference'):p.error('TP2 options require --tp 2')
+    if getattr(a,'tp1_candidate_oracle',False) and (a.tp!=1 or not a.tp_profile):p.error('--tp1-candidate-oracle requires --tp 1 --tp-profile')
     if verify and a.tp_profile:p.error('use benchmark_speed.py for diagnostic profiling')
     if a.tp2_assets and not (a.tp2_assets/'manifest.json').is_file():p.error('missing rank assets manifest')
     if a.tp2_capacity and a.tp2_capacity<max(a.sample_k,min(max(a.batch_sizes),a.max_m)*a.seed_count):p.error('TP2 capacity too small for seed union')

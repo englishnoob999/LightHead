@@ -105,6 +105,15 @@ def collect(root):
     return details,summary
 
 
+def candidate_oracle_rows(detailed):
+    from lighthead.integration.vllm.candidate_oracle import ORACLE_METRICS
+    fields=('c','m','capture_m','route','samples','actual_rows','packed_union_count',
+            'candidate_initial_mean_count','candidate_terminal_mean_count',
+            'candidate_retained_mean_count')+ORACLE_METRICS
+    return [{k:r[k] for k in fields} for r in detailed
+            if r.get('mode')=='speed' and r.get('oracle_capacity_count_samples',0)]
+
+
 def main():
     import sys
     p=argparse.ArgumentParser(description=__doc__)
