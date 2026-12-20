@@ -86,7 +86,7 @@ def worker(config):
     from vllm import LLM,SamplingParams
     from vllm.engine.arg_utils import EngineArgs
     import torch
-    if torch.cuda.device_count()!=tp:raise RuntimeError(f'expose exactly {tp} CUDA devices')
+    if torch.cuda.device_count()!=tp:raise RuntimeError(f'TP={tp} requires exactly {tp} visible CUDA devices, found {torch.cuda.device_count()}; CUDA_VISIBLE_DEVICES={os.environ.get("CUDA_VISIBLE_DEVICES")!r}. Set CUDA_VISIBLE_DEVICES to {tp} available GPU IDs or change --tp.')
     from lighthead.integration.vllm.offline import engine_args,lengths,EXTENSION_CLASS as tp1_extension
     from lighthead.integration.tensor_parallel.worker_rpc import EXTENSION_CLASS as tp2_extension,flush_workers
     kw=engine_args(a,tp);fields=EngineArgs.__dataclass_fields__
@@ -279,9 +279,22 @@ def run(a):
         raise ValueError('--compare-qrita requires TP1, VLLM_ENABLE_V1_MULTIPROCESSING=0, active top-p and no profiling')
     from lighthead.integration.vllm.workload import bank_tokens
     from lighthead.integration.vllm.contract import resolve_evaluation_model
-    from .e2e_accuracy import shared_settings, visible_gpu_error, run_worker
-    error=visible_gpu_error(a.tp,os.environ.get('CUDA_VISIBLE_DEVICES'))
-    if error:raise ValueError(error)
+    from .e2e_accuracy import shared_settings, run_worker
+    # Probe in a child so CUDA is not initialized in the benchmark parent.
+    previous=os.environ.get('CUDA_VISIBLE_DEVICES')
+    probe=subprocess.run([sys.executable,'-c','import torch; print(torch.cuda.device_count())'],capture_output=True,text=True)
+    if probe.returncode:
+        raise RuntimeError('CUDA device discovery failed: '+probe.stderr.strip())
+    count=int(probe.stdout.strip().splitlines()[-1])
+    if count<a.tp:
+        raise RuntimeError(f'TP={a.tp} requires {a.tp} GPUs, but only {count} are visible. CUDA_VISIBLE_DEVICES={previous!r}. Expose more GPUs or reduce --tp.')
+    if count>a.tp or previous is None:
+        devices=previous.split(',') if previous is not None else list(map(str,range(count)))
+        selected=','.join(devices[:a.tp])
+        os.environ['CUDA_VISIBLE_DEVICES']=selected
+        print(f'[benchmark] TP={a.tp}: CUDA_VISIBLE_DEVICES automatically adjusted: {previous!r} -> {selected}',flush=True)
+    else:
+        print(f'[benchmark] TP={a.tp}: CUDA_VISIBLE_DEVICES={previous}',flush=True)
     out=a.out.resolve()
     if out.exists():raise FileExistsError(f'Output directory already exists: {out}')
     a.model,config=resolve_evaluation_model(a.model)
