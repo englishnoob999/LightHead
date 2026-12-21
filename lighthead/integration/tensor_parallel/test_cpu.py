@@ -1,7 +1,6 @@
 import unittest,torch
 from .packet import encode,decode
-from .contract import geometry,choose_cap,validate_evidence,centralized_fallback
-from .plan import shared_capacity
+from .contract import geometry,choose_cap
 
 class TestCPU(unittest.TestCase):
     def test_speculative_winner_merge_and_fallback(self):
@@ -123,19 +122,6 @@ class TestCPU(unittest.TestCase):
         with self.assertRaises(RuntimeError):flush_workers(llm,'audit')
         llm.collective_rpc.return_value=[dict(rank=0,mode='stock',scope='timed_waves')]*2
         with self.assertRaises(RuntimeError):flush_workers(llm,'stock')
-    def test_centralized_control(self):
-        for route in range(-1,6):
-            for ranks in range(3):
-                self.assertEqual(centralized_fallback(route,ranks),not(route in (0,1) and ranks==2))
-    def test_strategy_cli(self):
-        from lighthead.evaluate import parser
-        p=parser();self.assertEqual(p.parse_args(['--tp','2']).tp_strategy,'full_gather_graph')
-        self.assertEqual(p.parse_args(['--tp','2','--tp-strategy','single_gather_graph']).tp_strategy,'single_gather_graph')
-        self.assertEqual(p.parse_args(['--tp','2','--tp-strategy','representative']).tp_strategy,'representative')
-        self.assertEqual(p.parse_args(['--tp','2','--tp-strategy','local_topk']).tp_strategy,'local_topk')
-        self.assertEqual(p.parse_args(['--tp','2','--tp-strategy','distributed_refinement']).tp_strategy,'distributed_refinement')
-        self.assertFalse(p.parse_args(['--tp','2']).tp_staggered)
-        self.assertTrue(p.parse_args(['--tp','2','--tp-strategy','single_gather','--tp-staggered']).tp_staggered)
     def test_approximate_gather_bit_layout(self):
         # Real shard sizes need not be 128 aligned; no padded IDs are transmitted.
         a=torch.arange(128,dtype=torch.int16).view(torch.float16).reshape(2,64)
@@ -150,9 +136,7 @@ class TestCPU(unittest.TestCase):
             self.assertEqual(geometry(dict(model_type=model,vocab_size=n,hidden_size=d,tie_word_embeddings=False)),(n,d,n//2))
         self.assertEqual(geometry(dict(model_type="qwen3",vocab_size=151936,hidden_size=4096,tie_word_embeddings=True)),(151936,4096,75968))
     def test_capacity(self):
-        self.assertEqual(shared_capacity([64,96,128,192,256,384,512,768,1024,1536,2048],200),256)
         self.assertEqual(choose_cap([64,128,512],8,32,128),(512,128))
-        with self.assertRaises(ValueError):shared_capacity([64,128,2048],2049)
     def test_roundtrip(self):
         n=128;m=2;c=4;keys=torch.tensor([[1,3,n,0],[2,5,0,n]],dtype=torch.int32);v=torch.tensor([[1.,-0.,-torch.inf,-2.],[65504.,-65504.,0.,-torch.inf]],dtype=torch.float16);good=torch.tensor(True)
         p0=encode(keys,v,good,n);p1=encode(torch.where(keys<n,keys+64,n),v,good,n);ids,val,ok=decode(torch.cat((p0,p1),1),n,c)
@@ -172,62 +156,12 @@ class TestCPU(unittest.TestCase):
         z=torch.randint(-4,5,(128,160),generator=torch.Generator().manual_seed(1)).half()
         for k in (1,5,20,64):
             mask=torch.cat([x>=x.topk(k,dim=1).values[:,-1:] for x in z.chunk(2,dim=1)],dim=1);self.assertFalse(bool(((z>=z.topk(k,dim=1).values[:,-1:])&~mask).any()))
-    def test_half_sort_key_order_exhaustive(self):
-        v=torch.arange(65536,dtype=torch.int32).to(torch.int16).view(torch.float16)
-        v=v[torch.isfinite(v)].sort().values
-        raw=v.view(torch.int16).to(torch.int32)&65535
-        raw=torch.where(v==0,0,raw)
-        order=torch.where((raw&32768)!=0,raw^65535,raw^32768)
-        self.assertTrue(bool(((order[1:]>order[:-1])|(v[1:]==v[:-1])).all()))
-        self.assertTrue(bool(((order[1:]==order[:-1])==(v[1:]==v[:-1])).all()))
-    def test_local_topk_packet_contract(self):
-        from .local_topk import reference_packet
-        n=128;k=20;c=64
-        # All values distinct within/across shards. Random permutations of IDs.
-        g=torch.Generator().manual_seed(20)
-        for m in (1,2,4,8,16):
-            dense=torch.stack([torch.randperm(2*n,generator=g) for _ in range(m)]).half()
-            packets=[]
-            for rank in (0,1):
-                ref=dense[:,rank*n:(rank+1)*n]
-                vals,ids=ref.topk(c,dim=1)
-                perm=torch.randperm(c,generator=g)
-                packets.append(reference_packet(ids[:,perm],vals[:,perm].float(),torch.tensor(1),n,rank,k))
-            combined=torch.cat(packets,dim=1)
-            keys,values,good=decode(combined,2*n,k)
-            self.assertTrue(bool(good));self.assertEqual(combined.numel()*8,16*m*(k+1))
-            idx=values.topk(k,dim=1).indices;expected=dense.topk(k,dim=1).indices
-            self.assertTrue(torch.equal(keys.gather(1,idx).long(),expected))
-            self.assertTrue(torch.equal(values,dense.gather(1,keys.long())))
-    def test_local_cutoff_ties_and_signed_zero(self):
-        from .local_topk import reference_packet
-        keys=torch.arange(6)[None,:].expand(3,-1)
-        vals=torch.tensor([[5.,4.,3.,3.,1.,0.],[5.,1.,-0.,0.,-1.,-2.],[5.,4.,-0.,-1.,-2.,-3.]])
-        p=reference_packet(keys,vals,torch.tensor(1),8,0,3)
-        self.assertEqual(p[:,0].tolist(),[0,0,1]);self.assertEqual(int(p[2,3]&65535),32768)
-        self.assertTrue(bool(((p[:2,1:]>>16)==16).all()))
-    def test_local_packet_padding_failure_and_exact_capacity(self):
-        from .local_topk import reference_packet
-        ids=torch.tensor([[0,1,8,8],[0,1,2,8],[0,1,8,8],[0,1,2,3]])
-        v=torch.tensor([[1.,0.,-torch.inf,-torch.inf],[3.,2.,1.,-torch.inf],[1.,2.,0.,-torch.inf],[1.,2.,float('nan'),4.]])
-        p=reference_packet(ids,v,torch.tensor(1),8,1,3)
-        self.assertEqual(p[:,0].tolist(),[0,1,0,0]);self.assertEqual(p[1,1:].bitwise_right_shift(16).tolist(),[8,9,10])
-        self.assertTrue(bool((reference_packet(ids,v,torch.tensor(0),8,1,3)[:,0]==0).all()))
-        # If C==K, all certified candidates are sent, including ties.
-        p=reference_packet(torch.tensor([[0,1]]),torch.tensor([[2.,2.]]),torch.tensor(1),8,0,2)
-        self.assertEqual(int(p[0,0]),1)
-    def test_local_ties_above_cutoff(self):
-        from .local_topk import reference_packet
-        ids=torch.arange(5)[None,:];v=torch.tensor([[8.,8.,6.,5.,4.]])
-        p=reference_packet(ids,v,torch.tensor(1),8,0,3)
-        self.assertEqual(int(p[0,0]),1);self.assertEqual(set((p[0,1:]>>16).tolist()),{0,1,2})
     def test_single_gather_metadata_bit_roundtrip(self):
         from .sync_wire import reference_attach,reference_ready,payload
-        from .local_topk import reference_packet
         for m in (1,2,4,8,16):
             n=64;k=20;ids=torch.arange(k)[None,:].expand(m,-1);v=torch.arange(k).float()[None,:].expand(m,-1)
             seeds=torch.arange(m,dtype=torch.int64)-(2**63);pos=torch.arange(m,dtype=torch.int64)+2**40
-            a,b=(reference_packet(ids,v,torch.tensor(1),n,r,k) for r in (0,1))
+            a,b=(encode((ids+r*n).to(torch.int32),v.half(),torch.tensor(True),2*n) for r in (0,1))
             w0,w1=(reference_attach(x,seeds,pos,16) for x in (a,b))
             g=torch.cat((w0,w1),1)
             self.assertTrue(bool(reference_ready(g,m,k)))
@@ -259,7 +193,7 @@ class TestCPU(unittest.TestCase):
         b=a.clone();b[2,0]=0;g=torch.cat((a,b),1)
         self.assertTrue(bool(reference_ready(g,m,k)))
     def test_graph_rank_major_layout(self):
-        from .sync_wire import rank_major_to_rows,reference_attach,reference_ready,payload
+        from .sync_wire import rank_major_to_rows,reference_attach,reference_ready
         for m in (1,2,4,8,16):
             k=20;w=k+4
             a=reference_attach(torch.arange(m*(k+1)).reshape(m,k+1),torch.arange(m)-2**62,torch.arange(m)+2**40,m)
@@ -272,76 +206,8 @@ class TestCPU(unittest.TestCase):
                 bad=raw.clone();bad[rank*m:(rank+1)*m].zero_()
                 self.assertFalse(bool(reference_ready(rank_major_to_rows(bad,m,w),m,k)))
             with self.assertRaises(ValueError):rank_major_to_rows(raw.float(),m,w)
-    def test_representative_wire_and_commit(self):
-        from .representative import pack,merge,commit
-        k=20;rows=16
-        a=torch.empty(1+rows*(k+1),dtype=torch.int64);b=torch.empty_like(a);out=torch.empty(rows+2,dtype=torch.int64)
-        for m in (1,2,3,5,8,16,2,1):
-            pa=torch.arange(m*(k+1)).reshape(m,k+1);pb=pa+123456
-            pack(a,pa,m,k);pack(b,pb,m,k)
-            ready,p=merge([a,b],m,k);self.assertTrue(bool(ready));self.assertTrue(torch.equal(p,torch.cat((pa,pb),1)))
-            self.assertFalse(bool(a[1+m*(k+1):].any()));self.assertEqual(a.numel()*8,8*(1+rows*(k+1)))
-            ids=torch.arange(m)+300
-            for r in (0,1,2,3,4):
-                commit(out,ready,m,torch.tensor(r),ids)
-                self.assertEqual(out[:2].tolist(),[m,r]);self.assertEqual(out[2:2+m].tolist(),ids.tolist() if r in (0,1) else [-1]*m)
-            pack(b,None,0,k);ready,_=merge([a,b],m,k);self.assertFalse(bool(ready))
-            commit(out,ready,m,torch.tensor(0),ids);self.assertEqual(out[:2].tolist(),[0,3])
-            other=1 if m!=1 else 2;pack(b,torch.ones(other,k+1,dtype=torch.int64),other,k)
-            self.assertFalse(bool(merge([a,b],m,k)[0]))
-    def test_representative_staggered_lengths(self):
-        from .representative import lengths_for_wave
-        for c in (1,2,4,8,16):
-            lengths=lengths_for_wave(c,512);self.assertEqual(len(lengths),c);self.assertEqual(lengths[-1],512);self.assertEqual(len(set(lengths)),c)
-            self.assertGreaterEqual(min(b-a for a,b in zip([0]+lengths,lengths)),32)
-    def test_new_strategy_geometry(self):
-        from .strategies import packet_geometry,select_graph
-        from lighthead.evaluate import parser
-        for strategy in ('full_gather','full_gather_graph','support_gather','support_gather_graph'):
-            args=parser().parse_args(['--tp','2','--tp-strategy',strategy,'--tp-staggered','--tp-profile','--tp-wire-capacity','48'])
-            self.assertEqual(args.tp_strategy,strategy);self.assertTrue(args.tp_staggered and args.tp_profile)
-            self.assertEqual(packet_geometry(strategy,256,20,48),(48,True) if strategy.startswith('support') else (256,False))
-        for m in (0,1,3,4,7,16,17):self.assertEqual(select_graph(m,[1,3,4,16]),m if m in (1,3,4,16) else 1)
-        with self.assertRaises(ValueError):packet_geometry('support_gather_graph',64,20,65)
 
-    def test_support_wire_ties_overflow_padding(self):
-        from .local_topk import reference_support_packet
-        n=128;k=20;w=32;c=64
-        ids=torch.arange(c)[None,:].expand(4,-1).clone();vals=torch.arange(c).float()[None,:].expand(4,-1).clone()
-        vals[1,c-k-2:c-k+1]=vals[1,c-k];vals[2,:]=1;ids[3,k+3:]=n;vals[3,k+3:]=-torch.inf
-        a=reference_support_packet(ids,vals,torch.tensor(1),n,0,k,w)
-        b=reference_support_packet(ids,vals+1,torch.tensor(1),n,1,k,w)
-        self.assertEqual(a[:,0].tolist(),[1,1,0,1])
-        self.assertEqual(((a[:,1:]>>16)<2*n).sum(1).tolist(),[20,22,0,20])
-        self.assertEqual(((b[:,1:]>>16)<2*n).sum(1).tolist(),[20,22,0,20])
-        self.assertTrue(bool((a[2,1:]>>16==2*n).all()))
-        self.assertTrue(bool((reference_support_packet(ids,vals,torch.tensor(0),n,0,k,w)[:,0]==0).all()))
 
-    def test_support_global_containment_random_ties(self):
-        from .local_topk import reference_support_packet
-        from .sync_wire import reference_attach,reference_ready,payload,rank_major_to_rows
-        g=torch.Generator().manual_seed(81);n=128;k=20;w=48
-        for m in (1,2,3,4,8,16):
-            z=torch.randint(-16,17,(m,2*n),generator=g).half()
-            packets=[]
-            for rank in (0,1):
-                zz=z[:,rank*n:(rank+1)*n];keep=zz>=zz.topk(k,dim=1).values[:,-1:]
-                ids=torch.arange(n)[None,:].expand(m,-1).clone();ids[~keep]=n;vv=zz.masked_fill(~keep,-torch.inf)
-                packet=reference_support_packet(ids,vv,torch.tensor(1),n,rank,k,w)
-                packets.append(reference_attach(packet,torch.arange(m),torch.arange(m),m))
-            wire=rank_major_to_rows(torch.cat(packets,0),m,w+4);self.assertTrue(bool(reference_ready(wire,m,w)))
-            keys,values,good=decode(payload(wire,m,w),2*n,w);self.assertTrue(bool(good))
-            full=torch.full_like(z,-torch.inf);rr,cc=torch.where(keys<2*n);full[rr,keys[rr,cc].long()]=values[rr,cc]
-            self.assertFalse(bool(((z>=z.topk(k,dim=1).values[:,-1:])&~torch.isfinite(full)).any()))
-            self.assertTrue(torch.equal(full[rr,keys[rr,cc].long()].view(torch.int16),z[rr,keys[rr,cc].long()].view(torch.int16)))
-
-    def test_support_signed_zero_and_nonfinite(self):
-        from .local_topk import reference_support_packet
-        ids=torch.arange(5)[None,:];vals=torch.tensor([[1.,0.,-0.,-1.,-2.]])
-        a=reference_support_packet(ids,vals,torch.tensor(1),8,0,2,3)
-        self.assertEqual(int(a[0,0]),1);self.assertEqual(set((a[0,1:]>>16).tolist()),{0,1,2})
-        self.assertIn(32768,(a[0,1:]&65535).tolist())
-        vals[0,4]=torch.nan;self.assertEqual(int(reference_support_packet(ids,vals,torch.tensor(1),8,0,2,3)[0,0]),0)
 
     def test_profile_summary(self):
         from collections import Counter
@@ -358,10 +224,11 @@ class TestCPU(unittest.TestCase):
         self.assertEqual(st['shapes']['1'],dict(cap=256,packet_cap=32,seed_cap=64,qualification={'ok':True},audited=0,sparse=0,global_fast=0,global_fallback=0,local_cutoff_tie_rows=0,sampler_reason3_rows=0))
         st['bad']=1
         with self.assertRaises(RuntimeError):reset_counters(st)
-    def test_evidence(self):
-        key={'tp':2,'rank':0};record=dict(key=key,complete=True,bad=0,shapes={'1':dict(audited=16,sparse=8,global_fast=7,sparse_global_fast=7,both_sparse_global_fast=6,compact_certified=5)})
-        self.assertEqual(validate_evidence(record,key,[1],16),record['shapes'])
-        for bad in (dict(record,bad=1),dict(record,complete=False),dict(record,key={'tp':2,'rank':1}),dict(record,shapes={'1':dict(audited=16,sparse=8,global_fast=7,sparse_global_fast=7,both_sparse_global_fast=6,compact_certified=0)})):
-            with self.assertRaises(RuntimeError):validate_evidence(bad,key,[1],16)
+    def test_collective_graph_selection(self):
+        from .strategies import STRATEGY,select_graph
+        self.assertEqual(STRATEGY,'full_gather_graph')
+        for m in (0,1,3,4,7,16,17):
+            self.assertEqual(select_graph(m,[1,3,4,16]),m if m in (1,3,4,16) else 1)
+        with self.assertRaises(ValueError):select_graph(1,[])
 
 if __name__=='__main__':unittest.main(verbosity=2)

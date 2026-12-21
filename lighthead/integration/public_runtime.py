@@ -13,6 +13,7 @@ from lighthead.integration.bootstrap import rn_assumptions_accepted
 from lighthead.integration.shape_policy import MAX_M,MAX_SPEC_M,MAX_TP_SPEC_M,MAX_SPEC_SEED_UNION,shapes,geometry_ok,execution_mode,padding_enabled
 
 from .defaults import BASE_BITS,REFINEMENTS,DEFAULT_MAX_M,serving_query_defaults
+from .tensor_parallel.strategies import STRATEGY
 
 _registered=False
 
@@ -47,12 +48,15 @@ def options(tp, max_m=None, *, decode_widths=None):
     padding=padding_enabled(policy,tp,speculative=speculative,audit=audit)
     requested=os.getenv('LIGHTHEAD_BATCH_SIZES')
     selected=shapes(m,[int(v) for v in requested.split(',')] if requested else None,decode_widths=decode_widths,split_seeds=split_seeds,padding=padding)
-    cache=Path(os.getenv('LIGHTHEAD_CACHE_DIR',str(Path(os.getenv('XDG_CACHE_HOME',str(Path.home()/'.cache')))/'lighthead'))).expanduser().resolve()
+    cache_dir=os.getenv('LIGHTHEAD_CACHE_DIR')
+    if cache_dir is None:
+        cache_dir=Path(os.getenv('XDG_CACHE_HOME') or Path.home()/'.cache')/'lighthead'
+    cache=Path(cache_dir).expanduser().resolve()
     cache.mkdir(parents=True,exist_ok=True)
     diag=os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR');root=Path(diag or tempfile.mkdtemp(prefix='runtime-',dir=cache)).resolve();root.mkdir(parents=True,exist_ok=True)
     if not diag:atexit.register(shutil.rmtree,root,ignore_errors=True)
     mode='stock' if diag and os.getenv('LIGHTHEAD_DEV_REFERENCE')=='1' else 'speed'
-    cfg=dict(public_startup=True,mode=mode,root=str(root),cache_dir=str(cache/'native_startup'),asset_cache=str(cache/'assets'),batch_sizes=selected,variant='progressive_int5',bound_group=256,ctas=512,warps=4,pipeline='optimized',seed_backend='hierarchical',policy='qualified',seed_count=s,sampler=dict(k=k,p=p,temperature=t),probes=8,assume_native_rn=True,assume_humming_rn=True,capacity_policy='all',dynamic_capacity=True,lt_native=True,lt_workspace_mib=4,lt_full_algos=32,humming_tune=False,humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuning_plan=None,tuning_plan_sha='humming_default_heuristics',dispatch_plan=None,dispatch_plan_sha=None,linear_backend='runtime',strategy='full_gather_graph',adaptive_capacity=True,capacity=1024,wire_capacity=32,profile=False,workspace_mib=4,full_algos=32)
+    cfg=dict(public_startup=True,mode=mode,root=str(root),cache_dir=str(cache/'native_startup'),asset_cache=str(cache/'assets'),batch_sizes=selected,variant='progressive_int5',bound_group=256,ctas=512,warps=4,pipeline='optimized',seed_backend='hierarchical',policy='qualified',seed_count=s,sampler=dict(k=k,p=p,temperature=t),probes=8,assume_native_rn=True,assume_humming_rn=True,capacity_policy='all',dynamic_capacity=True,lt_native=True,lt_workspace_mib=4,lt_full_algos=32,humming_tune=False,humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuning_plan=None,tuning_plan_sha='humming_default_heuristics',dispatch_plan=None,dispatch_plan_sha=None,linear_backend='runtime',strategy=STRATEGY,adaptive_capacity=True,capacity=1024,wire_capacity=32,profile=False,workspace_mib=4,full_algos=32)
 
     split_bits=os.getenv('LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
     progressive_bits=int(os.getenv('LIGHTHEAD_PROGRESSIVE_BASE_BITS',str(BASE_BITS)))

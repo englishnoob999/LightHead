@@ -6,7 +6,6 @@ LightHead. No paired independent generation is used for the accuracy verdict.
 This diagnostic intentionally produces no throughput measurement.
 """
 import argparse
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -152,7 +151,8 @@ def source_workloads(base, batch_sizes):
 def direct_workloads(a):
     from lighthead.integration.vllm.workload import bank_tokens
     from lighthead.integration.vllm.contract import resolve_evaluation_model
-    a.model,config=resolve_evaluation_model(a.model,performance=a.lighthead_mode=='performance' and not a.audit_head)
+    resolve_benchmark_defaults(a)
+    a.model,config=resolve_evaluation_model(a.model,performance=a.lighthead_mode=='performance' and not getattr(a,'audit_head',False))
     if a.tp2_assets:a.tp2_assets=a.tp2_assets.resolve()
     resolve_checkpoint_dtype(a,config)
     for c in sorted(set(a.batch_sizes)):

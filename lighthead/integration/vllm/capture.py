@@ -13,7 +13,7 @@ def main():
     if min(ms)<1 or max(ms)>16 or min(limit,a.tokens,a.waves_per_shape)<1 or n%(64*a.tp):p.error('unsupported geometry')
     # No inherited experimental hook is allowed. The capture plugin exits before stock stock instrumentation patches.
     for k in list(os.environ):
-        if k.startswith('HS') or k in ('LIGHTHEAD_RUNTIME_CONFIG','LIGHTHEAD_TRACE_FILE','LIGHTHEAD_CAPTURE_DIR') or k=='VLLM_BATCH_INVARIANT':os.environ.pop(k,None)
+        if k.startswith('HS') or k in ('LIGHTHEAD_PLUGIN_CONFIG','LIGHTHEAD_RUNTIME_CONFIG','LIGHTHEAD_TP_CONFIG','LIGHTHEAD_TRACE_FILE','LIGHTHEAD_CAPTURE_DIR') or k=='VLLM_BATCH_INVARIANT':os.environ.pop(k,None)
     os.environ.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',VLLM_PLUGINS='lighthead',LIGHTHEAD_CAPTURE_DIR=str(a.out),VLLM_USE_FLASHINFER_SAMPLER='0',LIGHTHEAD_FORCE_PYTORCH_SAMPLER='1',CUBLAS_WORKSPACE_CONFIG=':4096:8',VLLM_MARLIN_USE_ATOMIC_ADD='0',VLLM_WORKER_MULTIPROC_METHOD='spawn')
     from transformers import AutoTokenizer
     from vllm import LLM,SamplingParams

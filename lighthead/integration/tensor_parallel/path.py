@@ -5,19 +5,18 @@ from lighthead.core.batch.path import BatchPath
 from lighthead.bounds.screening.kernels import union_compact,route_plan
 from lighthead.bounds.directed.kernels import native_rows
 from lighthead.core.metadata.kernels import pack_union
-from .wire import encode_local,encode_local_topk,encode_local_support
+from .wire import encode_local
 from .speculative_wire import encode_union_winners
 
 class LocalPath(BatchPath):
-    def __init__(self,head,x,native,cap,seed_count,stock,policy='qualified',rank=0,external_projection=False,packet_topk=None,graph=True,packet_support=None,dynamic=False,greedy_vocab_start=None,seed_rows=None):
+    def __init__(self,head,x,native,cap,seed_count,stock,policy='qualified',rank=0,packet_width=None,graph=True,dynamic=False,greedy_vocab_start=None,seed_rows=None):
         self.cap=cap;self.stock=stock;self.policy=policy;self.rank=rank;self.dynamic=dynamic
         self.greedy_vocab_start=greedy_vocab_start
         self.seed_rows=seed_rows
         self.runtime_k=torch.full((x.shape[0],),head.sample_k,device=x.device,dtype=torch.int32) if dynamic and greedy_vocab_start is None else None
-        self.packet_topk=packet_topk;self.packet_support=packet_support;self.packet_cap=packet_support if packet_support is not None else cap if packet_topk is None else packet_topk
+        self.packet_cap=cap if packet_width is None else packet_width
         if not 1<=self.packet_cap<=cap:raise ValueError('invalid wire capacity')
         self.stats=torch.zeros(3,device=x.device,dtype=torch.int64)
-        self.approximate_input=torch.zeros((x.shape[0],head.n),device=x.device,dtype=x.dtype) if external_projection else None
         super().__init__(head,x,'union',native,{cap:x.shape[0]},seed_count,graph=graph,
                          keep_logits=greedy_vocab_start is None,seed_rows=seed_rows)
         self.stats.zero_()
@@ -25,12 +24,12 @@ class LocalPath(BatchPath):
         h,x,m,n,c=self.head,self.x,self.m,self.n,self.cap
         if self.dynamic:
             s=h.candidates_dynamic(
-                x,self.seed_cap,self.seed_count,approximate_logits=self.approximate_input,
+                x,self.seed_cap,self.seed_count,
                 runtime_k=self.runtime_k,max_k=c,if_body=if_body,seed_rows=self.seed_rows,
                 prune_bounds=self.greedy_vocab_start is not None,
             )
         else:
-            s=h.candidates(x,self.seed_cap,self.seed_count,approximate_logits=self.approximate_input)
+            s=h.candidates(x,self.seed_cap,self.seed_count)
         self.state=s
         bad=s['bad'].clone();self.bad=bad
         self.route.zero_();self.used_capacity.zero_()
@@ -59,13 +58,6 @@ class LocalPath(BatchPath):
         # A failure sends only a status and sentinel slots; the distributed caller
         # performs the original full projection on BOTH ranks outside this graph.
         if self.greedy_vocab_start is None:
-            self.y=(encode_local_support(self.keys,self.values,self.route,n,self.rank,h.sample_k,self.packet_support,dtype=x.dtype) if self.packet_support is not None else encode_local(self.keys,self.values,self.route,n,self.rank,dtype=x.dtype) if self.packet_topk is None
-                    else encode_local_topk(self.keys,self.values,self.route,n,self.rank,self.packet_topk,dtype=x.dtype))
+            self.y=encode_local(self.keys,self.values,self.route,n,self.rank,dtype=x.dtype)
         self.stats[0].add_(1);self.stats[1].add_(self.route.to(torch.int64));self.stats[2].add_(ct.reshape(()).to(torch.int64))
         return self.y
-
-    def run_projected(self,x,approximate):
-        if self.approximate_input is None or approximate.shape!=self.approximate_input.shape or approximate.dtype!=self.approximate_input.dtype or approximate.device!=self.approximate_input.device:
-            raise ValueError('external INT5 projection geometry mismatch')
-        self.approximate_input.copy_(approximate)
-        return self.run(x)

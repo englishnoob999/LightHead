@@ -2,7 +2,7 @@
 import contextlib,csv,io,json,os,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
-from lighthead.evaluate import parser,selection,e2e_modes,external_identity
+from lighthead.evaluate import parser,selection,external_identity
 from lighthead.hardware import profile
 from lighthead.tuning.runtime import plan_digest,load_plan
 from lighthead.core.variant.spec import parse_variant
@@ -22,12 +22,14 @@ class WorkflowTests(unittest.TestCase):
     def test_head_only(self):
         jobs,skip=selection(['stock','lighthead'],'head','topk');self.assertEqual(jobs,[('head','stock','topk'),('head','lighthead','topk')]);self.assertEqual(skip,[])
     def test_all(self):
-        jobs,skip=selection(['all'],'all','all');self.assertIn(('head','qrita','filtered'),jobs);self.assertIn(('head','flashsampling','categorical'),jobs);self.assertNotIn(('e2e','flashsampling','filtered'),jobs);self.assertTrue(any(x['target']=='e2e' and x['method']=='flashsampling' for x in skip))
+        jobs,skip=selection(['all'],'head','all');self.assertIn(('head','qrita','filtered'),jobs);self.assertIn(('head','flashsampling','categorical'),jobs);self.assertTrue(all(j[0]=='head' for j in jobs));self.assertTrue(all(x['target']=='head' for x in skip))
     def test_unsupported(self):
         with self.assertRaises(ValueError):selection(['flashsampling'],'e2e','auto')
         with self.assertRaises(ValueError):selection(['all','stock'],'head','auto')
-    def test_e2e_modes(self):
-        self.assertEqual(e2e_modes('speed',True),'stock,speed');self.assertEqual(e2e_modes('accuracy',True),'stock,audit');self.assertEqual(e2e_modes('all',False),'stock')
+    def test_legacy_e2e_options_rejected(self):
+        self.assertEqual(parser().parse_args([]).target,'head')
+        for args in (['--target','e2e'],['--tp','2'],['--tp-strategy','representative']):
+            with self.assertRaises(SystemExit):parser().parse_args(args)
     def test_no_tuning(self):
         self.assertEqual(load_plan(None,None,None,None,[1]),{});self.assertEqual(plan_digest(None),'humming_default_heuristics')
     def test_names(self):

@@ -47,7 +47,7 @@ class QritaTests(unittest.TestCase):
                     if mode=='qrita':write(root/'qrita_evidence.json',dict(confirmed=True,restored_before_timing=True,dispatches=[{'shape':[c,100]}]))
                 return 0
             a=s.parser(False).parse_args(['--compare-qrita','--model','model','--out',d+'/out','--batch-sizes','1','2','--waves','1','--output-len','4','--vanilla-repeats','2','--speed-repeats','2'])
-            with patch('lighthead.integration.vllm.contract.resolve_evaluation_model',return_value=(Path(d),{})),patch('lighthead.integration.vllm.workload.bank_tokens',side_effect=lambda a,c,n:[[1]]*n),patch('lighthead.research.e2e_accuracy.run_worker',side_effect=fake_worker),patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0','VLLM_ENABLE_V1_MULTIPROCESSING':'0'}):
+            with patch('lighthead.research.serving_eval.subprocess.run',return_value=NS(returncode=0,stdout='1\n',stderr='')),patch('lighthead.integration.vllm.contract.resolve_evaluation_model',return_value=(Path(d),{})),patch('lighthead.integration.vllm.workload.bank_tokens',side_effect=lambda a,c,n:[[1]]*n),patch('lighthead.research.e2e_accuracy.run_worker',side_effect=fake_worker),patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0','VLLM_ENABLE_V1_MULTIPROCESSING':'0'}):
                 root=s.run(a)
             self.assertEqual(seen,['stock','stock','speed','speed','qrita','qrita']);self.assertTrue(s.verify_run(root))
             with (root/'qrita_comparison.csv').open() as f:rows=list(csv.DictReader(f))

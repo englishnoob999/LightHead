@@ -1,1 +1,0 @@
-"""LightHead implementation package."""

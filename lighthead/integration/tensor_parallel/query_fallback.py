@@ -148,7 +148,7 @@ class QueryFallbackPath(LocalPath):
         # Width is independent of the union capacity. Dynamic requests with
         # K>seed_count bypass this experimental route at the serving guard.
         super().__init__(head,x,native,cap,seed_count,stock,rank=rank,
-                         packet_topk=seed_count,graph=False,dynamic=dynamic)
+                         packet_width=seed_count,graph=False,dynamic=dynamic)
         self.fixed_k=torch.full((self.m,),head.sample_k,device=x.device,dtype=torch.int32)
         self.rescue_cap=min(self.n,max(512,seed_count))
         self.row_fallback=True

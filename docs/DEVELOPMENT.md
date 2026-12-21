@@ -384,7 +384,7 @@ prompt strings.
 
 ## Research tools
 
-Historical quantization, tuning and strict deployment-profile evaluations
+Standalone quantization, tuning and historical evaluation results
 are documented in [TP1 research](research/TP1.md#legacy-research-tools),
 [TP2 research](research/TP2.md) and [split INT8](SPLIT_INT8.md).
 The [technical report](TECHNICAL_REPORT.md) and

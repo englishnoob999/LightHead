@@ -5,7 +5,6 @@ A paired result is observational, not a proof of Head equivalence.
 """
 import argparse
 import contextlib
-import functools
 import os
 from pathlib import Path
 import subprocess
@@ -14,7 +13,7 @@ import time
 from lighthead.utils.common import read, write, csvwrite
 from lighthead.integration.bootstrap import rn_assumptions_accepted
 from .same_state import source_workloads, direct_workloads, requests_for
-from .serving_eval import compare, parser as evaluation_parser
+from .serving_eval import compare, parser as evaluation_parser, resolve_benchmark_defaults
 from .divergence import load_trace
 
 
@@ -422,6 +421,7 @@ def main(argv=None, demo=False):
 
     else:
         if a.model is None or a.out is None:p.error('--model and --out required')
+        resolve_benchmark_defaults(a)
         if not all(1<=c<=a.max_m<=64 for c in a.batch_sizes) or min(a.waves,a.input_len,a.output_len,a.warmup_output_len)<1:p.error('invalid workload')
         if a.tp_profile:p.error('profiling is not permitted for E2E accuracy')
         if not (1<=a.sample_k<=a.seed_count<=256 and a.seed_count*a.max_m<=2048 and 0<a.top_p<=1 and 0<a.temperature<float('inf') and (a.max_model_len is None or a.max_model_len>=a.input_len+max(a.output_len,a.warmup_output_len))):p.error('invalid sampling/length settings')

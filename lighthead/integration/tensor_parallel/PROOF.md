@@ -1,6 +1,8 @@
 # Tensor parallel conditional correctness contract
 
-This document describes the historical communication strategy contracts.
+This document records historical communication strategy contracts. Ordinary TP2
+now uses full-gather collective graphs; the alternate communication strategies
+and old E2E evaluation harness have been retired.
 See [current TP2 runtime defaults and experiments](../../../docs/research/TP2.md)
 for the ordinary query-local paths and relaxed packet policy. The sections
 below retain their original numerical assumptions and strategy names.

@@ -103,61 +103,6 @@ def residual_step(h,a,stock,j,g,r,P,S,R,zl,zh,l,u,D:tl.constexpr,QG:tl.constexpr
     return zl,zh,l,u,ok
 
 @tr.jit
-def refine_two(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,WN,ZL,ZH,L,U,T,NextIds,NextCount,MidL,MidU,MidIds,MidCount,Bad,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,CTA:tl.constexpr,SNAP:tl.constexpr):
-    t=tl.program_id(1);p0=tl.program_id(0);j=tl.arange(0,B);g=tl.arange(0,G)
-    raw=tl.load(Count+t)
-    if (raw<0)|(raw>N):tl.atomic_or(Bad,1,sem='relaxed')
-    count=tl.maximum(0,tl.minimum(raw,N))
-    h=tl.load(H+t*D+j,j<D,0).to(tl.float32)
-    a=tl.load(A+t*NG+g,g<NG,0);hn=tl.load(HN+t);threshold=tl.load(T+t)
-    # One bounded loop; second stage only for surviving row. No inter-CTA dependency.
-    for p in range(p0,count,CTA):
-        r=tl.load(Ids+t*N+p).to(tl.int64)
-        if (r>=0)&(r<N):
-            idx=t*N+r;stock=mu(mu(hn,tl.load(WN+r)),ACC)
-            zl=tl.load(ZL+idx);zh=tl.load(ZH+idx);l=tl.load(L+idx);u=tl.load(U+idx)
-            zl,zh,l,u,ok=residual_step(h,a,stock,j,g,r,P0,S0,R0,zl,zh,l,u,D,QG,NG)
-            if ~ok:tl.atomic_or(Bad,1,sem='relaxed')
-            survive=(u>=threshold)|~ok
-            if SNAP:
-                tl.store(MidL+idx,l);tl.store(MidU+idx,u)
-                if survive:
-                    dest=tl.atomic_add(MidCount+t,1,sem='relaxed')
-                    if (dest>=0)&(dest<N):tl.store(MidIds+t*N+dest,r.to(tl.int32))
-                    else:tl.atomic_or(Bad,1,sem='relaxed')
-            if survive:
-                zl,zh,l,u,ok2=residual_step(h,a,stock,j,g,r,P1,S1,R1,zl,zh,l,u,D,QG,NG)
-                ok=ok&ok2
-                if ~ok:tl.atomic_or(Bad,1,sem='relaxed')
-                if (u>=threshold)|~ok:
-                    dest=tl.atomic_add(NextCount+t,1,sem='relaxed')
-                    if (dest>=0)&(dest<N):tl.store(NextIds+t*N+dest,r.to(tl.int32))
-                    else:tl.atomic_or(Bad,1,sem='relaxed')
-            tl.store(ZL+idx,zl);tl.store(ZH+idx,zh);tl.store(L+idx,l);tl.store(U+idx,u)
-        else:tl.atomic_or(Bad,1,sem='relaxed')
-
-@tr.jit
-def seed_tiles(C,Keys,N:tl.constexpr,K:tl.constexpr,B:tl.constexpr,NT:tl.constexpr):
-    t=tl.program_id(1);j=tl.arange(0,B);tile=tl.program_id(0);i=tile*B+j
-    c=tl.load(C+t*N+i,i<N,float('-inf')).to(tl.float32)
-    c=tl.where(c==c,c,float('-inf'));c=tl.where(c==0,0.,c)
-    b=c.to(tl.int32,bitcast=True);ordered=tl.where(b<0,(~b)^(-2147483648),b).to(tl.int64)
-    key=(ordered<<32)|(0xffffffff-i.to(tl.int64))
-    key=tl.where(i<N,key,-9223372036854775808)
-    sorted_key=tl.sort(key,descending=True)
-    tl.store(Keys+(t*NT+tile)*K+j,sorted_key,j<K)
-
-@tr.jit
-def seed_finish(Seed,SL,SU,T,SM,Bad,N:tl.constexpr,S:tl.constexpr,K:tl.constexpr,B:tl.constexpr):
-    t=tl.program_id(0);j=tl.arange(0,B)
-    r=tl.load(Seed+t*S+j,j<S,0).to(tl.int32);l=tl.load(SL+t*S+j,j<S,-float('inf'));u=tl.load(SU+t*S+j,j<S,0)
-    valid=(r>=0)&(r<N);good=valid&finite(l)&finite(u)&(l<=u)
-    # IDs unique by construction: topk of unique (value,id) keys or torch.topk.
-    if tl.sum(((j<S)&~good).to(tl.int32),0)>0:tl.atomic_or(Bad,1,sem='relaxed')
-    vals=tl.sort(l,descending=True);threshold=tl.sum(tl.where(j==K-1,vals,0.),0)
-    tl.store(T+t,threshold);tl.store(SM+t*N+r,True,(j<S)&valid)
-
-@tr.jit
 def validate_mask(L,U,SM,T,Mask,Counts,Bad,N:tl.constexpr,B:tl.constexpr,ROW_BAD:tl.constexpr=False,PRUNED:tl.constexpr=False,ActualM=None):
     t=tl.program_id(1);i=tl.program_id(0)*B+tl.arange(0,B);valid=i<N;idx=t*N+i
     row_active=True

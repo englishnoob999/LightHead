@@ -30,7 +30,14 @@ class PublicRuntimeTests(unittest.TestCase):
     def test_tp2_profile_developer_only(self):
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'LIGHTHEAD_CACHE_DIR':d,'LIGHTHEAD_DEV_TP_PROFILE':'1','LIGHTHEAD_DEV_TP2_ASSETS':'old'},clear=True):
             c=options(2);self.assertFalse(c['profile']);self.assertIsNone(c['tp2_assets_override'])
-            os.environ['LIGHTHEAD_DEV_DIAGNOSTICS_DIR']=d+'/run';c=options(2);self.assertTrue(c['profile']);self.assertEqual(c['tp2_assets_override'],'old');self.assertFalse(options(1)['profile'])
+            os.environ['LIGHTHEAD_DEV_DIAGNOSTICS_DIR']=d+'/run';c=options(2);self.assertTrue(c['profile']);self.assertEqual(c['tp2_assets_override'],'old');self.assertTrue(options(1)['profile'])
+    def test_tp2_query_seed_ablations_preserved(self):
+        for seed_mode in ('native','rowwise','rowwise_splitk'):
+            with self.subTest(seed_mode=seed_mode), tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{'LIGHTHEAD_CACHE_DIR':d,'LIGHTHEAD_TP2_QUERY_MODE':'direct_fused','LIGHTHEAD_TP2_SEED_MODE':seed_mode},clear=True):
+                c=options(2,8)
+                self.assertEqual(c['strategy'],'full_gather_graph')
+                self.assertTrue(c['tp2_query_fallback'])
+                self.assertEqual(c['tp2_seed_mode'],seed_mode)
     def test_tp2_bench_geometry(self):
         from lighthead.research.serving_eval import parser
         from lighthead.integration.vllm.offline import engine_args
@@ -92,9 +99,11 @@ class PublicRuntimeTests(unittest.TestCase):
         vllm=ModuleType('vllm');vllm.__version__='0.34.0';vllm.envs=NS(VLLM_USE_FLASHINFER_SAMPLER=False)
         dist=ModuleType('vllm.distributed');dist.get_tensor_model_parallel_world_size=lambda:1;dist.get_pp_group=lambda:NS(world_size=1)
         mr=ModuleType('vllm.v1.worker.gpu.model_runner');mr.GPUModelRunner=Runner
+        sampler=ModuleType('vllm.v1.worker.gpu.sample.sampler');sampler.Sampler=type('Sampler',(),{})
+        Runner.model_config=NS(dtype=torch.float16)
         env=dict(USE_LIGHTHEAD='1',VLLM_USE_FLASHINFER_SAMPLER='1')
-        with patch.dict(sys.modules,{'vllm':vllm,'vllm.distributed':dist,'vllm.v1.worker.gpu.model_runner':mr}),patch.dict(os.environ,env,clear=True),patch.object(pr,'_registered',False),patch.object(pr,'eligible_runner',return_value=(None,32)),patch.object(pr,'options',return_value={'public_startup':True}) as opts,patch('lighthead.integration.bootstrap.plugin.install'),patch('lighthead.integration.vllm.live.install') as hook:
-            pr.register();self.assertEqual(Runner().load_model(),'loaded');opts.assert_called_once_with(1,16);hook.assert_called_once_with({'public_startup':True})
+        with patch.dict(sys.modules,{'vllm':vllm,'vllm.distributed':dist,'vllm.v1.worker.gpu.model_runner':mr,'vllm.v1.worker.gpu.sample.sampler':sampler}),patch('lighthead.integration.runtime_compat.runner_api_issue',return_value=None),patch.dict(os.environ,env,clear=True),patch.object(pr,'_registered',False),patch.object(pr,'eligible_runner',return_value=(None,32)),patch.object(pr,'options',return_value={'public_startup':True,'variant':'progressive_int5','batch_sizes':[1]}) as opts,patch('lighthead.integration.bootstrap.plugin.install'),patch('lighthead.integration.vllm.live.install') as hook:
+            pr.register();self.assertEqual(Runner().load_model(),'loaded');opts.assert_called_once_with(1,16);hook.assert_called_once_with({'public_startup':True,'variant':'progressive_int5','batch_sizes':[1],'speculative_runtime':False})
             self.assertNotIn('CUBLAS_WORKSPACE_CONFIG',os.environ);self.assertNotIn('VLLM_MARLIN_USE_ATOMIC_ADD',os.environ);self.assertEqual(os.environ['VLLM_USE_FLASHINFER_SAMPLER'],'1');self.assertNotIn('LIGHTHEAD_FORCE_PYTORCH_SAMPLER',os.environ)
             runner=Runner()
             runner.speculative_config=NS(num_speculative_tokens=3)
@@ -104,7 +113,7 @@ class PublicRuntimeTests(unittest.TestCase):
             pr.register();self.assertEqual(runner.load_model(),'loaded')
             resolve_widths.assert_called_once_with(4)
             opts.assert_called_once_with(1,decode_widths={1:32,2:16,4:32})
-            hook.assert_called_once_with({'public_startup':True})
+            hook.assert_called_once_with({'public_startup':True,'variant':'progressive_int5','batch_sizes':[1],'speculative_runtime':True})
 
     def test_runner_contract(self):
         import torch
@@ -125,9 +134,11 @@ class PublicRuntimeTests(unittest.TestCase):
         vllm=ModuleType('vllm');vllm.__version__='0.34.0'
         dist=ModuleType('vllm.distributed');dist.get_tensor_model_parallel_world_size=lambda:1;dist.get_pp_group=lambda:NS(world_size=1)
         mr=ModuleType('vllm.v1.worker.gpu.model_runner');mr.GPUModelRunner=Runner
+        sampler=ModuleType('vllm.v1.worker.gpu.sample.sampler');sampler.Sampler=type('Sampler',(),{})
+        Runner.model_config=NS(dtype=torch.float16)
         env=dict(LIGHTHEAD_DEV_DIAGNOSTICS_DIR='/tmp/test-lighthead-dev',LIGHTHEAD_ACCEPT_RN_ASSUMPTIONS='1',VLLM_USE_FLASHINFER_SAMPLER='0',CUBLAS_WORKSPACE_CONFIG=':4096:8',VLLM_MARLIN_USE_ATOMIC_ADD='0')
-        with patch.dict(sys.modules,{'vllm':vllm,'vllm.distributed':dist,'vllm.v1.worker.gpu.model_runner':mr}),patch.dict(os.environ,env,clear=True),patch.object(pr,'_registered',False),patch.object(pr,'eligible_runner',return_value=(None,4)),patch.object(pr,'options',return_value={'public_startup':True,'root':'/tmp/test-lighthead-dev'}) as opts,patch('lighthead.integration.bootstrap.plugin.install') as base,patch('lighthead.integration.vllm.live.install') as hook:
-            pr.register();hook.assert_not_called();self.assertEqual(Runner().load_model(),'loaded');opts.assert_called_once_with(1,4);base.assert_called_once();hook.assert_called_once_with({'public_startup':True,'root':'/tmp/test-lighthead-dev'})
+        with patch.dict(sys.modules,{'vllm':vllm,'vllm.distributed':dist,'vllm.v1.worker.gpu.model_runner':mr,'vllm.v1.worker.gpu.sample.sampler':sampler}),patch('lighthead.integration.runtime_compat.runner_api_issue',return_value=None),patch.dict(os.environ,env,clear=True),patch.object(pr,'_registered',False),patch.object(pr,'eligible_runner',return_value=(None,4)),patch.object(pr,'options',return_value={'public_startup':True,'root':'/tmp/test-lighthead-dev','variant':'progressive_int5','batch_sizes':[1]}) as opts,patch('lighthead.integration.bootstrap.plugin.install') as base,patch('lighthead.integration.vllm.live.install') as hook:
+            pr.register();hook.assert_not_called();self.assertEqual(Runner().load_model(),'loaded');opts.assert_called_once_with(1,4);base.assert_called_once();hook.assert_called_once_with({'public_startup':True,'root':'/tmp/test-lighthead-dev','variant':'progressive_int5','batch_sizes':[1],'speculative_runtime':False})
     def test_fatal_gpu_errors_not_swallowed(self):
         self.assertTrue(recoverable_native(RuntimeError('cached Lt descriptor mismatch')))
         self.assertFalse(recoverable_native(RuntimeError('CUDA error: illegal memory access')))

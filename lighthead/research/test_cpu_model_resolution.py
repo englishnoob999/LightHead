@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace as NS
 from unittest.mock import patch
 from . import serving_eval as speed, same_state, e2e_accuracy
 from lighthead.integration.vllm.contract import resolve_evaluation_model
@@ -17,7 +18,7 @@ class ResolutionTests(unittest.TestCase):
             with patch('lighthead.data.model_cache.resolve_model',return_value=path) as resolve, patch('lighthead.integration.vllm.contract.preflight',return_value={'vocab_size':4096}) as preflight:
                 self.assertEqual(resolve_evaluation_model('org/model'),(path,{'vocab_size':4096}))
                 resolve.assert_called_once_with('org/model','test-commit',local_only=True,refresh=False)
-                preflight.assert_called_once_with(path)
+                preflight.assert_called_once_with(path,performance=False)
 
     def test_direct_workloads_for_verification_and_demo(self):
         self.assertIs(e2e_accuracy.direct_workloads,same_state.direct_workloads)
@@ -27,7 +28,7 @@ class ResolutionTests(unittest.TestCase):
                 self.assertEqual(a.model,'org/model')
                 with patch('lighthead.integration.vllm.contract.resolve_evaluation_model',return_value=(Path(d),{})) as resolve, patch('lighthead.integration.vllm.workload.bank_tokens',side_effect=lambda a,c,n:[[1]]*n):
                     cases=list(same_state.direct_workloads(a))
-                    resolve.assert_called_once_with('org/model')
+                    resolve.assert_called_once_with('org/model',performance=True)
                     self.assertEqual(len(cases),2)
                     self.assertTrue(all(s['model']==d for s,_ in cases))
 
@@ -35,7 +36,7 @@ class ResolutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             out=Path(d)/'out'
             a=speed.parser(False).parse_args(['--model','org/model','--out',str(out)])
-            with patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0'}), patch('lighthead.integration.vllm.contract.resolve_evaluation_model',side_effect=ValueError('missing model')):
+            with patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0'}), patch('lighthead.research.serving_eval.subprocess.run',return_value=NS(returncode=0,stdout='1\n',stderr='')), patch('lighthead.integration.vllm.contract.resolve_evaluation_model',side_effect=ValueError('missing model')):
                 with self.assertRaisesRegex(ValueError,'missing model'):speed.run(a)
             self.assertFalse(out.exists())
 

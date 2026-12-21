@@ -34,7 +34,7 @@ class CombinedTests(unittest.TestCase):
                 write(root/'result.json',dict(complete=True,diagnostic_only=False,profile=False,mode=mode,tokens=n,tok_s=100.,compact_fast_tokens=n if mode=='speed' else 0,attempted_tokens=n if mode=='speed' else 0,coverage={str(c):dict(compact_fast=1)}))
                 return 0
             a=s.parser(False).parse_args(['--fixed-m','--per-c-engine','--vanilla-repeats','2','--require-match','--model','model','--out',d+'/out','--batch-sizes','1','2','--waves','1','--input-len','1','--output-len','4'])
-            with patch('lighthead.integration.vllm.contract.resolve_evaluation_model',return_value=(Path(d),{})),patch('lighthead.integration.vllm.workload.bank_tokens',side_effect=lambda a,c,n:[[1]]*n),patch('lighthead.research.e2e_accuracy.run_worker',side_effect=fake_worker),patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0'}):
+            with patch('lighthead.research.serving_eval.subprocess.run',return_value=NS(returncode=0,stdout='1\n',stderr='')),patch('lighthead.integration.vllm.contract.resolve_evaluation_model',return_value=(Path(d),{})),patch('lighthead.integration.vllm.workload.bank_tokens',side_effect=lambda a,c,n:[[1]]*n),patch('lighthead.research.e2e_accuracy.run_worker',side_effect=fake_worker),patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0'}):
                 root=s.run(a)
             self.assertEqual(seen,['stock','stock','speed']*2)
             self.assertTrue(s.verify_run(root));self.assertEqual(read(root/'manifest.json')['benchmark_mode'],'speed')
@@ -67,9 +67,9 @@ class CombinedTests(unittest.TestCase):
                     return 0
                 a=s.parser(False).parse_args(['--model','JunHowie/Qwen3-8B-GPTQ-Int4','--out',d+'/out','--batch-sizes','1','2','4','--waves','1','--output-len','4','--max-model-len','1024','--warmup-output-len','2'])
                 a.per_c_engine=legacy
-                with patch('lighthead.integration.vllm.contract.resolve_evaluation_model',return_value=(Path(d),{})) as resolve,patch('lighthead.integration.vllm.workload.bank_tokens',side_effect=lambda a,c,n:[[1]]*n),patch('lighthead.research.e2e_accuracy.run_worker',side_effect=fake_worker),patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0'}),contextlib.redirect_stdout(io.StringIO()):
+                with patch('lighthead.research.serving_eval.subprocess.run',return_value=NS(returncode=0,stdout='1\n',stderr='')),patch('lighthead.integration.vllm.contract.resolve_evaluation_model',return_value=(Path(d),{})) as resolve,patch('lighthead.integration.vllm.workload.bank_tokens',side_effect=lambda a,c,n:[[1]]*n),patch('lighthead.research.e2e_accuracy.run_worker',side_effect=fake_worker),patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0'}),contextlib.redirect_stdout(io.StringIO()):
                     root=s.run(a);self.assertTrue(s.verify_run(root))
-                    resolve.assert_called_once_with('JunHowie/Qwen3-8B-GPTQ-Int4')
+                    resolve.assert_called_once_with('JunHowie/Qwen3-8B-GPTQ-Int4',performance=True)
                     self.assertTrue(all(c['settings']['model']==d for c in calls))
                     self.assertEqual(len(calls),6 if legacy else 2)
                     self.assertEqual(len(read(root/'manifest.json')['jobs']),6)

@@ -1,12 +1,11 @@
-"""Opt-in vLLM 0.34 V2 integration. Research uses live audit evidence; public startup uses independent Native qualification.
+"""Opt-in vLLM 0.34 V2 integration. Startup uses independent Native qualification; detailed head audit is an explicit diagnostic.
 Experimental neutral FP16 TP1 model-family extension; all original live guards remain.
 """
-import functools,inspect,json,os
+import functools,inspect,os
 from pathlib import Path
-from lighthead.sampling.policy import Policy,allowed,f32,serving_rows,MIXED_SCHEDULE
+from lighthead.sampling.policy import Policy,allowed,serving_rows,MIXED_SCHEDULE
 from lighthead.integration.shape_policy import dispatch_shapes
-from lighthead.native.lt_backend.gate import validated_caps
-from lighthead.native.lt_backend.cache import identity_config,read_entry,revoke
+from lighthead.native.lt_backend.cache import identity_config,revoke
 from lighthead.utils.common import sha
 _installed=False
 _flush_worker=None
@@ -62,18 +61,18 @@ class Snapshots:
                 routes,selected,fast,candidate_sum,candidate_max=stats_views(p,m)
                 r=routes.numel();buf[:r].copy_(routes,non_blocking=True);buf[r:r+l].copy_(selected,non_blocking=True);buf[r+l:r+2*l].copy_(fast,non_blocking=True);buf[-2:-1].copy_(candidate_sum,non_blocking=True);buf[-1:].copy_(candidate_max,non_blocking=True);event.record();self.items[m][2]=True
 
-def install(runtime_config=None):
+def install(runtime_config):
     global _installed,_flush_worker
     if _installed:return
     import torch,vllm,triton as tr
     import torch.nn.functional as F
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-    from vllm.v1.worker.gpu.sample import sampler as mod,states as stmod
+    from vllm.v1.worker.gpu.sample import sampler as mod
     from vllm.v1.sample.ops import topk_topp_sampler as fmod
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-    from .contract import model_class_ok,head_model,validate_config,model_state_ok,model_class_issue,projection_issues,class_name,GEMMA4_TYPES,QWEN4_TYPES
+    from .contract import head_model,validate_config,model_state_ok,model_class_issue,projection_issues,class_name,GEMMA4_TYPES,QWEN4_TYPES
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.distributed import get_tensor_model_parallel_world_size,get_pp_group
@@ -81,39 +80,41 @@ def install(runtime_config=None):
     from .speculative import GreedyProjection, draft_enabled, row_fallback_enabled, valid_draft_targets, verification_allowed
     from .greedy_target import sample_target
     from lighthead.data.checkpoint_tools.capture import digest
-    from lighthead.native.lt_backend.native import open_library,qualify,restore
+    from lighthead.native.lt_backend.native import open_library
     from lighthead.native.lt_backend.head import NativeRescoreHead
-    from lighthead.dispatch.policy import make_path,load_dispatch,live_settings,check_choice,node_count
+    from lighthead.dispatch.policy import make_path,check_choice,node_count
     from lighthead.sampling.sampler import check_native
     from lighthead.sampling.kernels import stage_inputs
     from lighthead.bounds.directed.audit import audit_list
-    cfg=runtime_config if runtime_config is not None else json.loads(Path(os.environ['LIGHTHEAD_RUNTIME_CONFIG']).read_text());public=cfg.get('public_startup',False);mode=cfg['mode'];opt=cfg['sampler'];counts=plugin.COUNTS
+    cfg=runtime_config
+    if not cfg.get('public_startup'):
+        raise ValueError('TP1 requires public runtime configuration')
+    mode=cfg['mode'];opt=cfg['sampler'];counts=plugin.COUNTS
     dynamic=bool(cfg.get('serving_dynamic'))
     full_audit=bool(cfg.get('dev_full_audit'))
     profile=bool(cfg.get('profile'))
     candidate_oracle=os.getenv('LIGHTHEAD_DEV_TP1_CANDIDATE_ORACLE')=='1'
     if candidate_oracle and not profile:
         raise ValueError('candidate oracle requires TP1 diagnostic profiling')
-    if profile and (not public or dynamic or full_audit or mode not in ('stock','speed')):
+    if profile and (dynamic or full_audit or mode not in ('stock','speed')):
         raise ValueError('TP1 profiling requires ordinary fixed-request diagnostic stock/speed mode')
     execution_mode=cfg.get('execution_mode','strict')
     graph_memory=cfg.get('graph_memory','legacy')
-    compact_memory=bool(public and mode=='speed' and graph_memory=='compact')
-    pad_m=bool(public and mode=='speed' and cfg.get('pad_m') and execution_mode=='performance' and not full_audit)
-    mixed_prefill=bool(public and mode=='speed' and execution_mode=='performance' and cfg.get('mixed_prefill',True) and not full_audit and not dynamic)
+    compact_memory=bool(mode=='speed' and graph_memory=='compact')
+    pad_m=bool(mode=='speed' and cfg.get('pad_m') and execution_mode=='performance' and not full_audit)
+    mixed_prefill=bool(mode=='speed' and execution_mode=='performance' and cfg.get('mixed_prefill',True) and not full_audit and not dynamic)
     skip_padding_rows=bool(pad_m and cfg.get('skip_padding_rows',True))
     query_rescue=bool(compact_memory and execution_mode=='performance' and cfg.get('tp1_query_rescue',True) and not full_audit)
-    prune_bounds=bool(public and mode=='speed' and execution_mode=='performance' and cfg.get('tp1_prune_bounds',True) and not full_audit and not dynamic)
-    if full_audit and (not public or dynamic or mode!='speed'):
+    prune_bounds=bool(mode=='speed' and execution_mode=='performance' and cfg.get('tp1_prune_bounds',True) and not full_audit and not dynamic)
+    if full_audit and (dynamic or mode!='speed'):
         raise RuntimeError('full head audit is TP1 diagnostic speed path only')
     from lighthead.integration.runtime_compat import relaxed_runtime,version_issue,configure_reference_sampler,runner_api_issue
     relaxed=relaxed_runtime(cfg)
     issue=version_issue(vllm.__version__,relaxed=relaxed)
     if issue:raise RuntimeError(issue)
-    if os.getenv('LIGHTHEAD_BASE_MODE')!='stock' or mode not in ('stock','audit','speed'):raise RuntimeError('LightHead runtime requires V2 stock base')
+    if os.getenv('LIGHTHEAD_BASE_MODE')!='stock' or mode not in ('stock','speed'):raise RuntimeError('LightHead runtime requires V2 stock base')
     if not cfg.get('assume_native_rn') or not cfg.get('assume_humming_rn'):raise RuntimeError('read PROOF.md: explicit RN assumptions required')
     if cfg.get('dynamic_capacity') is not True or cfg.get('lt_native') is not True:raise RuntimeError('native rescore config required')
-    from lighthead.tuning.runtime import load_plan,startup_check,bind,plan_digest
     if cfg.get('multimodel_support') is not True or cfg.get('humming_native_path') is not True or cfg.get('conditional_dispatch') is not True:raise RuntimeError('conditional dispatch config required')
     check_native(strict=not relaxed);native=fmod.apply_top_k_top_p_pytorch
     old_runner=GPUModelRunner.sample;old_sample=mod.Sampler.sample;old_load=GPUModelRunner.load_model;old_execute=GPUModelRunner.execute_model
@@ -166,17 +167,13 @@ def install(runtime_config=None):
         spec = getattr(self, 'speculative_config', None)
         if spec is not None or getattr(self, 'speculator', None) is not None:
             if profile:raise ValueError('TP1 profiling does not support speculative sampling')
-            if public and dynamic and spec is not None:
+            if dynamic and spec is not None:
                 prepare_speculative(self, spec)
-            elif not public:
-                raise RuntimeError('LightHead runtime unsupported speculative configuration; use stock')
             return out
         if (model_state_ok(self.model_state,self.model_config.hf_config,performance=relaxed) and type(self.sampler) is mod.Sampler
-                and (not public or dynamic or getattr(self, 'batch_sharder', None) is None)):
+                and (dynamic or getattr(self, 'batch_sharder', None) is None)):
             prepare(self, cfg, self.model, self.model_config,
                     self.model_state.compute_sample_logits, self.sampler.use_fp64_gumbel)
-        elif not public:
-            raise RuntimeError('LightHead runtime unsupported model/state/layout; use stock')
         else:
             reject_startup(f'unsupported model state or sampler: state={class_name(self.model_state)}, sampler={class_name(self.sampler)}, batch_sharder={class_name(getattr(self,"batch_sharder",None))}')
         if profile:install_stock_hooks(state,self)
@@ -325,7 +322,7 @@ def install(runtime_config=None):
             issues.append('Qwen3.8/Qwen4 speculative acceleration is not qualified')
         lm=getattr(model,'lm_head',None);lp=getattr(model,'logits_processor',None);w=getattr(lm,'weight',None)
         gemma_softcap=((relaxed or hf.model_type in GEMMA4_TYPES) and getattr(lp,'soft_cap',None) is not None
-                       and public and not greedy_logits and w is not None
+                       and not greedy_logits and w is not None
                        and w.dtype in (torch.float16,torch.bfloat16)
                        and cfg['variant'] in ('int8_direct',)+tuple(f'progressive_int{b}{suffix}' for b in (5,6,7) for suffix in ('','_one_residual','_two_residuals')))
         if vocab is not None:
@@ -334,9 +331,7 @@ def install(runtime_config=None):
                 quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),require_tied=not mapped_draft,allow_softcap=gemma_softcap,performance=relaxed and not greedy_logits))
         if issues:
             reason=f'unsupported {role or "target"} model/head layout: '+'; '.join(issues)
-            if public:
-                reject_startup(reason);return None
-            raise RuntimeError(reason)
+            reject_startup(reason);return None
         if w.dtype==torch.bfloat16:
             from lighthead.core.metadata.split_variant import parse_split_variant,validate_variant_dtype
             split=parse_split_variant(cfg['variant'])
@@ -345,7 +340,7 @@ def install(runtime_config=None):
                 reject_startup(str(e));return None
             from lighthead.bounds.bf16 import weight_domain_ok
             from lighthead.integration.runtime_compat import bf16_enabled
-            if not public or not bf16_enabled(performance=relaxed and not greedy_logits) or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w):
+            if not bf16_enabled(performance=relaxed and not greedy_logits) or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w):
                 reject_startup('unsupported BF16 arithmetic domain/backend');return None
         before=torch.cuda.memory_allocated(w.device);reserved=torch.cuda.memory_reserved(w.device);wh=digest(w)
         def startup_memory():
@@ -355,10 +350,8 @@ def install(runtime_config=None):
             snapshot=startup_memory()
             print(f'[LightHead] {label}: '+', '.join(f'{k}={v/1024**3:.2f} GiB' for k,v in snapshot.items()),flush=True)
             return snapshot
-        if public:
-            from lighthead.integration.public_runtime import asset_for,final_norm,capacities,native_startup,prime_native
-            file,asset=asset_for(w,final_norm(model,hf,performance=relaxed and not greedy_logits),wh,cfg['asset_cache']);cfg['asset']=str(file)
-        else:asset=torch.load(cfg['asset'],map_location='cpu',weights_only=True)
+        from lighthead.integration.public_runtime import asset_for,final_norm,capacities,native_startup,prime_native
+        file,asset=asset_for(w,final_norm(model,hf,performance=relaxed and not greedy_logits),wh,cfg['asset_cache']);cfg['asset']=str(file)
         if not asset.get('data_free') or any(asset['meta'].get(k)!=v for k,v in dict(n=w.shape[0],k=w.shape[1],vocab=w.shape[0],sha256_fp16=wh).items()):raise RuntimeError('asset mismatch')
         projection=F.linear
         softcap=None
@@ -386,21 +379,19 @@ def install(runtime_config=None):
             key['model_projection_source'] = sha(inspect.getsourcefile(model.compute_logits))
         key['fp64_gumbel']=bool(fp64)
         key['precision_env']={k:os.getenv(k) for k in ('CUBLAS_WORKSPACE_CONFIG','VLLM_MARLIN_USE_ATOMIC_ADD','VLLM_BATCH_INVARIANT','VLLM_USE_FLASHINFER_SAMPLER','LIGHTHEAD_FORCE_PYTORCH_SAMPLER','NVIDIA_TF32_OVERRIDE')}
-        if public:
-            startup_shapes={m:capacities(m,cfg['seed_count'],opt['k'],1,speculative=greedy_logits) for m in cfg['batch_sizes']}
-            report_memory(f'Native qualification start M={sorted(startup_shapes)}')
-            prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],budget,algos)
-            report_memory('Native qualification complete')
+        startup_shapes={m:capacities(m,cfg['seed_count'],opt['k'],1,speculative=greedy_logits) for m in cfg['batch_sizes']}
+        report_memory(f'Native qualification start M={sorted(startup_shapes)}')
+        prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],budget,algos)
+        report_memory('Native qualification complete')
         metadata_guard=None
-        if public:
-            # This is before any persistent LightHead graph capture. Keep the
-            # 512-row quantization and certificate math exactly as before.
-            from lighthead.core.metadata.memory import MetadataMemoryGuard
-            metadata_guard=MetadataMemoryGuard(w.device)
+        # This is before any persistent LightHead graph capture. Keep the
+        # 512-row quantization and certificate math exactly as before.
+        from lighthead.core.metadata.memory import MetadataMemoryGuard
+        metadata_guard=MetadataMemoryGuard(w.device)
         try:
             h=NativeRescoreHead(w,asset,cfg['variant'],cfg['bound_group'],9,3,cfg['ctas'],'humming',pipeline=cfg['pipeline'],warps=cfg['warps'],seed_backend=cfg['seed_backend'],memory_guard=metadata_guard)
         except ValueError as e:
-            if public and w.dtype==torch.bfloat16:
+            if w.dtype==torch.bfloat16:
                 print(f'[LightHead] Stock only: BF16 metadata rejected: {e}',flush=True);return None
             raise
         h.sample_k=opt['k'];h.softcap=softcap;del asset
@@ -409,54 +400,25 @@ def install(runtime_config=None):
             plugin.LOADED['lighthead_runtime']['metadata_memory']=metadata_guard.summary()
             report_memory('Head metadata complete')
         plugin.LOADED['lighthead_runtime']['variant']=cfg['variant']
-        if plan_digest(cfg['tuning_plan'])!=cfg['tuning_plan_sha']:raise RuntimeError('tuning plan changed')
-        plans=load_plan(cfg['tuning_plan'],h,sha(cfg['asset']),cfg['variant'],cfg['batch_sizes'])
-        if public:
-            dispatch={};planned_fp64=bool(fp64)
-        else:
-            if sha(cfg['dispatch_plan'])!=cfg['dispatch_plan_sha']:raise RuntimeError('dispatch plan changed')
-            from lighthead.hardware import signature
-            dispatch=load_dispatch(cfg['dispatch_plan'],cfg['tuning_plan_sha'],sha(cfg['asset']),live_settings(cfg),cfg['batch_sizes'],hardware=signature())
-            planned_fp64=json.loads(Path(cfg['dispatch_plan']).read_text())['fp64_gumbel']
-            if planned_fp64!=bool(fp64):print('[dispatch] standalone/live Gumbel precision differs; live audit still required',flush=True)
-        startup_check(h,plans);bind(h,plans)
+        plans={}
+        dispatch={};planned_fp64=bool(fp64)
         # Never alias speculative/verification buffers between independently
         # invoked projections. The ordinary TP1 runner owns serial replay.
         compact=compact_memory and role is None and not greedy_logits
         scratch=None
-        if public and cfg.get('share_workspace'):
+        if cfg.get('share_workspace'):
             from lighthead.native.lt_backend.workspace import SharedWorkspace
             scratch=SharedWorkspace(w,max(cfg['batch_sizes']),max(c for cs,_ in startup_shapes.values() for c in cs),budget,dense_scratch=compact)
             h.shared_workspace=scratch
         paths={};qualification={};hits=[];profiled=[];missing=[];checks={};enabled_by_m={};dispatch_by_m={};shape_memory={};replay_probes={};active_rows_checked=[]
         for m in cfg['batch_sizes']:
-            if public:
-                memory_start=report_memory(f'M={m} Native restore start')
-                requested,final=startup_shapes[m]
-                backend,q,caps,hit,fresh=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],raw_projection,budget,algos,final,prepared=prepared,scratch=scratch)
-                if not caps:missing.append(m);continue
-                qualification[str(m)]=q;checks[str(m)]=fresh
-                (hits if hit else profiled).append(m);entry=None
-                dispatch[str(m)]=dict(mode='fixed_capacity',caps=[final])
-            else:
-                entry=None if mode=='audit' and cfg.get('refresh_qualification') else read_entry(cfg['cache_dir'],key,m,cfg)
-                if entry is None and mode=='speed':
-                    missing.append(m);continue
-                if entry is None:
-                    if mode!='audit':raise RuntimeError('LightHead runtime profiler forbidden outside audit')
-                    backend,q=qualify(lib,w,m,cfg['capacities'],cfg['seed_count'],cfg['probes'],stock_projection,budget,algos);profiled.append(m)
-                else:
-                    q=entry['qualification'];hits.append(m);print(f'[runtime] cache hit M={m}; no qualification profiler',flush=True)
-                caps=validated_caps(q,m,cfg['capacities'],cfg['seed_count'],cfg['capacity_policy']);qualification[str(m)]=q
-                if not caps:
-                    if entry is None:backend.close()
-                    continue
-                if entry is not None:
-                    if caps!=entry['selected_caps']:raise RuntimeError('cached capacity mismatch')
-                    try:
-                        backend,checks[str(m)]=restore(lib,w,m,caps,q,cfg['seed_count'],cfg['probes'],stock_projection,budget,algos)
-                    except RuntimeError:
-                        revoke(cfg['cache_dir'],key,m);raise
+            memory_start=report_memory(f'M={m} Native restore start')
+            requested,final=startup_shapes[m]
+            backend,q,caps,hit,fresh=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],raw_projection,budget,algos,final,prepared=prepared,scratch=scratch)
+            if not caps:missing.append(m);continue
+            qualification[str(m)]=q;checks[str(m)]=fresh
+            (hits if hit else profiled).append(m)
+            dispatch[str(m)]=dict(mode='fixed_capacity',caps=[final])
             x=torch.zeros((m,w.shape[1]),device=w.device,dtype=w.dtype)
             # Verify actual stock model-state projection and F.linear on more than one input.
             projection_ok=True
@@ -468,18 +430,13 @@ def install(runtime_config=None):
                     ref=softcap.transform(ref)
                 if actual.dtype!=ref.dtype or actual.shape!=ref.shape or not torch.equal(actual.view(torch.int16),ref.view(torch.int16)):projection_ok=False
             if not projection_ok:
-                if public:
-                    backend.close();missing.append(m);print(f'[LightHead] M={m} Stock only: projection mismatch',flush=True);continue
-                raise RuntimeError('live stock projection mismatch')
+                backend.close();missing.append(m);print(f'[LightHead] M={m} Stock only: projection mismatch',flush=True);continue
             if compact:
                 del actual,ref
                 if softcap is not None:del raw
             dispatch_mode,planned=check_choice(dispatch[str(m)],caps)
-            enabled=[c for c in planned if c in entry['enabled_caps']] if mode=='speed' and entry is not None else planned
+            enabled=planned
             if not enabled:backend.close();continue
-            if dispatch_mode=='shared_if' and len(enabled)>1:
-                from lighthead.dispatch.path import probe_pad
-                probe_pad(m,enabled,w.shape[0],w.device)
             h.bind_native(backend)
             if dynamic:dispatch_mode='dynamic_if'
             path_options = dict(
@@ -498,7 +455,7 @@ def install(runtime_config=None):
                 # Native recheck graphs are temporary. Return their inactive
                 # allocator blocks before building another persistent graph.
                 torch.cuda.synchronize(w.device);torch.cuda.empty_cache()
-            if public:memory_capture=report_memory(f'M={m} CUDA Graph capture start')
+            memory_capture=report_memory(f'M={m} CUDA Graph capture start')
             p=make_path(dispatch_mode,h,x,caps,cfg['seed_count'],cfg['policy'],'legacy',opt['p'],opt['temperature'],fp64,enabled=enabled,**path_options)
             enabled_by_m[str(m)]=enabled
             dispatch_by_m[str(m)]=dict(mode=dispatch_mode,planned=planned,enabled=enabled,conditional_nodes=node_count(dispatch_mode,enabled))
@@ -567,15 +524,12 @@ def install(runtime_config=None):
                 # Release ordinary eager/qualification cache, not live graph
                 # storage. Startup only; never call on decode.
                 torch.cuda.synchronize(w.device);torch.cuda.empty_cache()
-            if public:
-                memory_end=report_memory(f'M={m} CUDA Graph ready')
-                shape_memory[str(m)]=dict(before_native=memory_start,before_capture=memory_capture,after_capture=memory_end,
+            memory_end=report_memory(f'M={m} CUDA Graph ready')
+            shape_memory[str(m)]=dict(before_native=memory_start,before_capture=memory_capture,after_capture=memory_end,
                     allocated_delta_bytes=memory_end['allocated_bytes']-memory_start['allocated_bytes'],
                     reserved_delta_bytes=memory_end['reserved_bytes']-memory_start['reserved_bytes'])
         if not paths:
-            if public:
-                reject_startup(f'no Native-qualified shape; requested={cfg["batch_sizes"]}, missing={missing}');return None
-            raise RuntimeError('LightHead runtime no qualified shape/cache hit; run audit first or refresh qualification')
+            reject_startup(f'no Native-qualified shape; requested={cfg["batch_sizes"]}, missing={missing}');return None
         if compact:
             # Revisit captured graphs in reverse order after the larger shapes
             # have used the same scratch. Recheck native bits and deterministic
@@ -603,7 +557,7 @@ def install(runtime_config=None):
             print(f'[LightHead] compact graph cross-shape checks passed M={sorted(paths)}',flush=True)
         torch.cuda.synchronize(w.device)
         if compact:torch.cuda.empty_cache()
-        if public:plugin.LOADED['lighthead_runtime']['graph_memory_final']=report_memory(f'TP1 {graph_memory} graph memory final')
+        plugin.LOADED['lighthead_runtime']['graph_memory_final']=report_memory(f'TP1 {graph_memory} graph memory final')
         extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
         if isinstance(getattr(runner,'model_memory_usage',None),(int,float)):runner.model_memory_usage+=extra
         if greedy_logits:
@@ -620,8 +574,8 @@ def install(runtime_config=None):
         plugin.LOADED['lighthead_runtime'].update(padding_enabled=pad_m,mixed_prefill_enabled=mixed_prefill,skip_padding_rows_enabled=skip_padding_rows,query_rescue_ms=[m for m,p in paths.items() if getattr(p,'query_rescue',False)],pruned_bounds_ms=[m for m,p in paths.items() if getattr(p,'prune_bounds',False)],active_rows_checked_ms=active_rows_checked,graph_memory=graph_memory,compact_graph_memory=compact,dispatch_m={str(m):b for m,b in state['dispatch'].items()},capture_memory_by_m=shape_memory)
         if query_rescue or prune_bounds:print(f"[LightHead] TP1 performance query rescue M={plugin.LOADED['lighthead_runtime']['query_rescue_ms']} pruned bounds M={plugin.LOADED['lighthead_runtime']['pruned_bounds_ms']}",flush=True)
         if active_rows_checked:print(f'[LightHead] active-row replay checks passed M={active_rows_checked}',flush=True)
-        if public:print(f'[LightHead] TP1 ready M={sorted(paths)}; mode={execution_mode}; padding={pad_m}; mixed_prefill={mixed_prefill}; skip_padding_rows={skip_padding_rows}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
-        plugin.LOADED['lighthead_runtime'].update(ready=True,paths=sorted(paths),fingerprint=key,qualification=qualification,selected_caps={str(m):p.native for m,p in paths.items()},additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,profiler_qualification=bool(profiled) and (not public),isolated_qualification=public,profiled_ms=profiled,cache_hit_ms=hits,missing_cache_ms=missing,fresh_selected_checks=checks,dynamic_capacity=True,lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuned_configs=plans,dispatch_by_m=dispatch_by_m,dispatch_planned_fp64_gumbel=planned_fp64,dispatch_live_fp64_gumbel=bool(fp64),enabled_caps=enabled_by_m,seed_caps={str(m):p.seed_cap for m,p in paths.items()});flush();return None
+        print(f'[LightHead] TP1 ready M={sorted(paths)}; mode={execution_mode}; padding={pad_m}; mixed_prefill={mixed_prefill}; skip_padding_rows={skip_padding_rows}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
+        plugin.LOADED['lighthead_runtime'].update(ready=True,paths=sorted(paths),fingerprint=key,qualification=qualification,selected_caps={str(m):p.native for m,p in paths.items()},additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,profiler_qualification=False,isolated_qualification=True,profiled_ms=profiled,cache_hit_ms=hits,missing_cache_ms=missing,fresh_selected_checks=checks,dynamic_capacity=True,lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuned_configs=plans,dispatch_by_m=dispatch_by_m,dispatch_planned_fp64_gumbel=planned_fp64,dispatch_live_fp64_gumbel=bool(fp64),enabled_caps=enabled_by_m,seed_caps={str(m):p.seed_cap for m,p in paths.items()});flush();return None
     @functools.wraps(old_execute)
     def execute(self,*a,**kw):
         state['m'] = 0
@@ -692,7 +646,7 @@ def install(runtime_config=None):
             if getattr(p,'active_m',None) is not None:counts[f'lighthead_runtime_m{m}_skipped_padding_rows']+=bucket-m
         # Only actual requests leave the head; duplicated rows never reach vLLM.
         token=p.sampler.token[:m].clone()
-        if mode=='audit' or full_audit:
+        if full_audit:
             ref_logits=self.model_state.compute_sample_logits(p.x);ref_token,ref=old_sample(s,ref_logits.clone(),ib.expanded_idx_mapping,ib.idx_mapping,ib.idx_mapping_np,positions[inds],ib.input_ids[inds],ib.expanded_local_pos,ib.seq_lens_cpu_upper_bound.numpy(),return_logprobs=False)
             actual=p.sampler.materialize(p.keys);bad=int((actual.contiguous().view(torch.int32)!=ref.contiguous().view(torch.int32)).sum().item());tb=int((token.reshape(-1)!=ref_token.reshape(-1)).sum().item());route=int(p.sampler.route.item())
             # Audit membership and retained FP16 bits independently before sampling.
@@ -728,6 +682,6 @@ def install(runtime_config=None):
                 from .candidate_oracle import observe
                 values.update(observe(p,m,state['raw_projection']))
             state['profile_samples'].add(m,bucket,route,values)
-        if not explicit and (mode=='audit' or counts[f'lighthead_runtime_m{m}_attempted']%16==0):flush()
+        if not explicit and counts[f'lighthead_runtime_m{m}_attempted']%16==0:flush()
         return result,num_sampled,num_rejected
     GPUModelRunner.load_model=load;GPUModelRunner.execute_model=execute;GPUModelRunner.sample=runner;_installed=True;print('[native qualification] live hook',mode,flush=True)

@@ -330,204 +330,21 @@ Additional regressions:
 
 ## Earlier collective strategy experiments
 
-The following commands use the historical `lighthead evaluate` research
-harness and its audit/Native evidence gates. Their `--tp-strategy` flags
-control the older communication variants, and do not select the ordinary
-query-local serving default. The reported older local_topk family had
-approximately 7.6% fallback versus approximately 0.24% with a full wire;
-cutoff ties were a plausible cause and required audit counters for confirmation.
+Ordinary TP2 uses the full-gather collective graph. The previous rank-zero,
+representative, eager and support/top-k gather serving strategies and their
+legacy offline harness have been retired. The full historical recipes, wire
+comparisons and results remain available in the
+[previous TP2 research notes](https://github.com/englishnoob999/LightHead/blob/e44dd99e6ee380620baca48206f57b5bc35ead63/docs/research/TP2.md#earlier-collective-strategy-experiments).
+Those experiments reported approximately 7.6% fallback with the former
+local top-k wire and 0.24% with the full wire. See the
+[communication proof](../../lighthead/integration/tensor_parallel/PROOF.md)
+for the historical contracts.
 
-| strategy | wire | collective capture | dynamic M with --tp-staggered |
-|---|---|---|---|
-| full_gather_graph | full certified candidate set | one exact-M graph | yes, replicated scheduler contract |
-| support_gather_graph | local kth support incl. ties | one exact-M graph | yes, replicated scheduler contract |
-| full_gather | full certified candidate set | eager gather | yes, fixed maximum-M wire |
-| support_gather | local kth support incl. ties | eager gather | yes, fixed maximum-M wire |
+For startup tracing see [TP2 startup diagnostics](../DEVELOPMENT.md#tp2-startup-diagnostics).
 
-Full wire removes local top-k truncation; support wire retains cutoff ties
-until its capacity overflows. See the [communication proof](../../lighthead/integration/tensor_parallel/PROOF.md)
-for all legacy strategies. The old `single_gather` default belonged to
-the research harness. The current ordinary serving defaults are listed above.
-
-### Setup and earlier fixed/dynamic comparisons
-
-Use the [container setup](../DEVELOPMENT.md#container-optional) with two GPUs
-and the matching vLLM 0.34.0/Humming/PyTorch environment. The legacy smoke
-recipes are retained below for reproduction.
-
-Read the [directed bounds proof](../bounds_directed_proof.md) before accepting the RN assumptions.
+To check the supported full-wire multi-shape collective graph on two CUDA GPUs:
 
 ```bash
-export CUDA_VISIBLE_DEVICES=0,1
-export HF_HUB_OFFLINE=1 LIGHTHEAD_HF_LOCAL_ONLY=1 USE_LIGHTHEAD=1
-export MODEL_ID=JunHowie/Qwen3-8B-GPTQ-Int4
-export MODEL="$(python3 -m lighthead.data.model_cache "$MODEL_ID" --local-only)"
-python3 -m lighthead gpu-info --tensor-parallel-size 2 --require-conditional
-python3 -m torch.distributed.run --standalone --nproc-per-node=2 \
-  -m lighthead.integration.tensor_parallel.representative_smoke --batch-sizes 1 2 3 4 8 16
-python3 -m torch.distributed.run --standalone --nproc-per-node=2 \
-  -m lighthead.integration.tensor_parallel.graph_smoke --batch-sizes 1 2 4 8 16
+CUDA_VISIBLE_DEVICES=0,1 python -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m lighthead.integration.tensor_parallel.adaptive_graph_smoke
 ```
-
-Run the actual model smoke first. The synthetic test is not a model-specific
-certificate. Keep the same model, temperature, top-k, top-p, and Marlin
-backend for paired comparisons.
-
-```bash
-bash scripts/evaluate.sh "$MODEL" runs/rep_smoke --tp 2 --tp-strategy representative \
-  --target e2e --metric all --method stock lighthead --batch-sizes 1 \
-  --waves 1 --input-len 128 --output-len 64 --tp-capacity 256 --seed 1270000
-```
-
-### Fixed C=1: isolate synchronization improvements
-
-All strategies below have the same one-request workload. Use a separate run
-root per strategy. Compare the speed row to its own Stock row; audit timing
-is not performance. Run graph_smoke before single_gather_graph.
-
-```bash
-for strategy in distributed_refinement local_topk single_gather single_gather_graph representative; do
-  bash scripts/evaluate.sh "$MODEL" "runs/fixed_${strategy}" \
-    --tp 2 --tp-strategy "$strategy" --target e2e --metric all \
-    --method stock lighthead --batch-sizes 1 --waves 4 --input-len 128 \
-    --output-len 512 --tp-capacity 256 --seed 1270000 || break
-done
-python3 scripts/report_tp2.py runs/fixed_*
-```
-
-Optional `rank0_refinement` comparison needs extra FP16 weights and metadata
-on rank 0; not necessary for the primary distributed comparison.
-
-### Matched dynamic M: representative versus single_gather
-
-Both use every exact M=1..C and the same staggered lengths. No GEMM padding.
-Start with C=4, then sweep C=1,2,4,8,16. For example C=4 at output-len 512
-uses 128/256/384/512 tokens per request, not 512 tokens for all requests.
-This tests shrinking batches; it is not a streaming online arrival benchmark.
-C=16 has a bigger CUDA Graph memory footprint. Monitor memory and use the same
-capacity and memory options for both strategies.
-
-```bash
-for strategy in representative single_gather; do
-  bash scripts/evaluate.sh "$MODEL" "runs/dynamic_${strategy}" \
-    --tp 2 --tp-strategy "$strategy" --tp-staggered --target e2e --metric all \
-    --method stock lighthead --batch-sizes 1 2 4 8 16 --waves 4 \
-    --input-len 128 --output-len 512 --tp-capacity 1024 --seed 1270000 || break
-done
-python3 scripts/report_tp2.py runs/dynamic_*
-```
-
-The `single_gather_graph` strategy remains fixed-M per process; do not use
-`--tp-staggered` with it. Equal-length C>1 measurements are not directly
-comparable to staggered measurements. Both audit and speed runs must have
-matching strategy, shapes, workload and native evidence. `--metric all`
-handles this automatically. `--metric speed` alone requires existing matching
-audit evidence. Existing completed evaluations may use `--resume`; move an
-incomplete result directory aside before retrying. Do not delete model cache.
-
-### Interpreting the legacy harness results
-
-- Audit: every configured M must have at least 16 audited calls and successful
-  certified sparse paths; `audit_bad=0` is mandatory. Compare both ranks' FP16
-  bits, containment, filter and token checks. Qualification is conditional on
-  arithmetic assumptions, not a general proof for all GPU implementations.
-- Generation: `matching_token_positions`, `exact_sequences` vs separate
-  Stock generation. C=1 mismatch revokes the evidence. For C>1, same-state
-  audit is separate from cross-run output equality; investigate divergences.
-- Speed: `tok_s` and ratio to paired Stock, per-wave `waves.csv`, global fast
-  and fallback counts, per-M audit coverage, graph placement and additional
-  memory. The older harness recorded periodic snapshots including warmup. Recent adaptive-harness counters are measured-wave only; check the source
-  version. No TP2 standalone head or TPOT/TTFT measurement
-  is implemented in this offline harness.
-- Report: `python3 -m lighthead results runs/<name>` and
-  `python3 scripts/report_tp2.py runs/<name>`; `comparison.csv`, `rank*.json`,
-  and `worker.log` under the per-concurrency result directory provide detail.
-
-The earlier integrated experiment reported CPU testing, including two-process
-Gloo transport. CUDA, Triton, Humming, cuBLASLt, NCCL and E2E performance
-still require validation on the target hardware for these historical strategies.
-
-### Full/support wire and adaptive graph experiments
-
-```bash
-export USE_LIGHTHEAD=1
-export HF_HUB_OFFLINE=1 LIGHTHEAD_HF_LOCAL_ONLY=1
-export MODEL="$(python3 -m lighthead.data.model_cache JunHowie/Qwen3-8B-GPTQ-Int4 --local-only)"
-python3 -m torch.distributed.run --standalone --nproc-per-node=2 \
-  -m lighthead.integration.tensor_parallel.adaptive_graph_smoke \
-  --batch-sizes 1 2 3 4 8 16 --candidate-capacity 256 --wire-capacity 32
-```
-
-Reuse existing rank assets if their manifest and checkpoint digests match,
-or build once and share between jobs:
-
-```bash
-export ASSET=runs/tp2_qwen3_rank_assets
-if [ ! -f "$ASSET/manifest.json" ]; then
-  python3 -m lighthead.integration.tensor_parallel.prepare \
-    --model "$MODEL" --out "$ASSET"
-fi
-```
-
-Initial E2E and fair fixed-M comparison:
-
-```bash
-bash scripts/evaluate.sh "$MODEL" runs/adaptive_smoke --tp 2 \
-  --tp-strategy full_gather_graph --asset "$ASSET" --target e2e --metric all \
-  --method stock lighthead --batch-sizes 1 --waves 1 --output-len 64 \
-  --tp-capacity 256 --assume-rn
-for strategy in single_gather_graph full_gather_graph support_gather_graph distributed_refinement; do
-  bash scripts/evaluate.sh "$MODEL" "runs/improved_${strategy}" --tp 2 \
-    --tp-strategy "$strategy" --asset "$ASSET" --target e2e --metric all \
-    --method stock lighthead --batch-sizes 1 --waves 4 --input-len 128 \
-    --output-len 512 --seed 1270000 --tp-capacity 256 --tp-wire-capacity 32 \
-    --assume-rn || break
-done
-python3 scripts/report_tp2.py runs/improved_*
-```
-
-Profile separately (not a throughput comparison):
-
-```bash
-bash scripts/evaluate.sh "$MODEL" runs/profile_full_graph --tp 2 \
-  --tp-strategy full_gather_graph --tp-profile --asset "$ASSET" \
-  --target e2e --metric all --method stock lighthead --batch-sizes 1 \
-  --waves 2 --output-len 256 --tp-capacity 256 --assume-rn
-python3 scripts/report_tp2.py runs/profile_full_graph
-```
-
-`readback_wait_host` includes GPU work still in flight, not just CPU sync
- overhead; `graph_gpu` measures GPU span inside the composite capture.
-`stock_runner_gpu` includes the entire Stock sample runner, while the graph
-span excludes input staging and final runner output construction. Do not
-subtract blindly. Fallback spans are separately reported. Profile events
-and explicit synchronization perturb performance. External event nodes and NCCL multi-capture require GPU validation; start with the smoke.
-
-Dynamic M test (C=4 before C=8/16):
-
-```bash
-bash scripts/evaluate.sh "$MODEL" runs/dynamic_full_graph --tp 2 \
-  --tp-strategy full_gather_graph --tp-staggered --asset "$ASSET" \
-  --target e2e --metric all --method stock lighthead --batch-sizes 4 \
-  --waves 4 --output-len 512 --tp-capacity 512 --assume-rn
-python3 scripts/report_tp2.py runs/dynamic_full_graph
-```
-
-`full_gather` is the safe alternative for dynamic dispatch without multiple
-NCCL graph captures. The multi-M graph fast path relies on replicated
-scheduler state; a divergent scheduler in speed could launch mismatched
-collectives, so audit checks dispatch and no claim of arbitrary worker
-fault tolerance is made. The staggered benchmark decreases M; it is not a
-full online arrival workload. CUDA graph memory increases with shape bank.
-
-After picking the fastest wire, tune the Native rescore capacity and residual
-CTA count (one parameter at a time). For example `--tp-capacity 128` at M1,
-then `--ctas 256`, `512`, `1024`. Every new geometry is freshly qualified.
-Don't reuse evidence across strategy/source/shape changes. Normal speed
-counters now cover measured waves only; audit must have zero errors and
-sufficient per-M certified coverage. C1 paired sequences must match exactly;
-for C>1 per-step same-hidden-state audit is authoritative and paired sequence
-agreement is reported (native batching can change hidden-state trajectories).
-
-For modern cold/warm startup timing, see
-[TP2 startup diagnostics](../DEVELOPMENT.md#tp2-startup-diagnostics).

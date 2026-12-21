@@ -1,12 +1,9 @@
 """Public commands; legacy schema keys stay internal for reproducibility."""
-import argparse
-import os
 import runpy
 import sys
-from pathlib import Path
 
 COMMANDS = {
-    "evaluate": ("lighthead.evaluate", "Run independent development evaluations by target, method and metric."),
+    "evaluate": ("lighthead.evaluate", "Run standalone head evaluations by task, method and metric."),
     "results": ("lighthead.benchmarks.results", "Report independent evaluation results."),
     "gpu-info": ("lighthead.hardware", "Detect visible GPU and architecture-specific defaults."),
     "evaluate-head": ("lighthead.benchmarks.head_eval", "One head benchmark task/method/shape."),
@@ -15,15 +12,8 @@ COMMANDS = {
     "capture": ("lighthead.integration.vllm.capture", "Capture stock FP16-head decode hidden states."),
     "tune": ("lighthead.tuning.run", "Tune Humming Native kernels and audit the bounds."),
     "dispatch": ("lighthead.dispatch.run", "Tune candidate capacities and conditional graphs."),
-    "benchmark": ("lighthead.integration.vllm.e2e", "Run paired vLLM stock/audit/speed benchmark."),
-    "trace": ("lighthead.integration.vllm.trace_run", "Same-input token/FP16 audit and stock repeat diagnostics."),
-    "report": ("lighthead.integration.vllm.report", "Summarize live model benchmark outputs."),
-    "compare-qrita": ("lighthead.benchmarks.qrita.run", "Compare with stock vLLM Qrita sampler."),
     "compare-head": ("lighthead.benchmarks.head_compare.run", "Head/greedy/filtered/categorical capture benchmarks."),
     "report-head": ("lighthead.benchmarks.head_compare.report", "Summarize capture benchmark outputs."),
-    "configure": ("lighthead.integration.configure", "Legacy research: benchmark and export an audit-qualified profile."),
-    "export-plugin": ("lighthead.integration.export_plugin", "Legacy research: export a completed dynamic benchmark profile."),
-    "serve": ("lighthead.integration.plugin_serve", "Legacy research: launch an audit-qualified profile."),
     "ablation": ("lighthead.research.cli", "Run optional research experiments."),
 }
 

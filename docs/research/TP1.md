@@ -487,20 +487,9 @@ lighthead evaluate MODEL runs/int3-l4 --target head --method lighthead stock \
 - `--quant-objective {l2,l3,l4,maxabs}` selects the base-scale fitting objective. `--no-activation-weighting` uses a uniform fitting proxy in place of RMSNorm weights. `--no-diagonal-scaling` uses the identity diagonal in the screening bound.
 - Runtime screening uses L2. For initial-bound diagnostics, `lighthead ablation joint` accepts `--holder-steps 32 --holder-residual-norms 2 3 4` and reports alternatives with dual activation norms alongside the L2 baseline.
 
-`lighthead evaluate`, `lighthead benchmark`, `lighthead trace`, `lighthead tune`,
-`lighthead dispatch`, and `scripts/evaluate.sh` retain the original native and
-per-step audit/accuracy and dispatch/tuning pipeline. Their strict evidence
-gates are unchanged; they are not called by the public startup. The old
-`configure`, `export-plugin`, and `serve` commands remain for reproducing
-legacy audited profiles. Those commands are no longer the default deployment
-procedure. The old E2E audit checks candidate bounds and same-input FP16/sampler
-agreement, whereas the combined benchmark compares generated sequences across runs. They address different properties.
-
-```bash
-bash scripts/evaluate.sh JunHowie/Qwen3-8B-GPTQ-Int4 runs/research_audit \
-  --tp 1 --target e2e --metric all --method stock lighthead \
-  --dynamic-m --batch-sizes 1 2 4 8 16 --assume-rn
-```
-
-Persistent Native/E2E evidence must be regenerated when the source fingerprint changes; existing compatible model assets can be reused. Public startup stores a separate Native cache and does not
-publish fake E2E audit results.
+The standalone `lighthead evaluate --target head` command retains the native head
+and quantization research workflow. The old E2E audit/profile, HTTP benchmark
+and profile launcher have been retired. Use the current
+[benchmark and same-state verification scripts](../DEVELOPMENT.md) for E2E
+evaluation. The original recipes and evidence requirements are preserved in
+the [previous TP1 research notes](https://github.com/englishnoob999/LightHead/blob/e44dd99e6ee380620baca48206f57b5bc35ead63/docs/research/TP1.md#legacy-research-tools).

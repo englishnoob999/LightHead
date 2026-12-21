@@ -17,7 +17,7 @@ def new_graph_group(rank):
     # Dedicated communicator: avoid mixing vLLM transformer/stock collectives
     # with a separately captured head collective on the same communicator.
     if not dist.is_initialized() or dist.get_world_size()!=2 or dist.get_rank()!=rank:
-        raise RuntimeError('single_gather_graph requires exactly two world ranks in vocabulary order')
+        raise RuntimeError('full_gather_graph requires exactly two world ranks in vocabulary order')
     return dist.new_group(ranks=[0,1],backend='nccl',timeout=timedelta(seconds=180))
 
 

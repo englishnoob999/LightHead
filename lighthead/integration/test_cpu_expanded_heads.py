@@ -21,7 +21,7 @@ class Expanded(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'LIGHTHEAD_CACHE_DIR':d,'LIGHTHEAD_MAX_M':'64','LIGHTHEAD_BATCH_SIZES':'1,8,32,64'},clear=True):
             self.assertEqual(options(1)['batch_sizes'],[1,8,32,64]);self.assertEqual(options(1,32)['batch_sizes'],[1,8,32])
     def test_tied_alias(self):
-        w=torch.zeros(4096,256,dtype=torch.bfloat16);hf=NS(tie_word_embeddings=True);model=NS(model=NS(embed_tokens=NS(weight=w)))
+        w=torch.zeros(4096,256,dtype=torch.bfloat16);hf=NS(to_dict=lambda:dict(tie_word_embeddings=True));model=NS(model=NS(embed_tokens=NS(weight=w)))
         self.assertTrue(tied_storage_ok(model,hf,NS(weight=w.view_as(w))));self.assertFalse(tied_storage_ok(model,hf,NS(weight=w.clone())));self.assertFalse(tied_storage_ok(model,hf,NS(weight=w.T)))
     def test_tied_checkpoint(self):
         from safetensors.torch import save_file
