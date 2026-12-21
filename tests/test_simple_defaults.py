@@ -14,7 +14,7 @@ from lighthead.research.serving_eval import parser, resolve_benchmark_defaults
 def test_benchmark_defaults_and_ablation():
     with patch.dict(os.environ, {}, clear=True):
         p=parser(False)
-        a=resolve_benchmark_defaults(p.parse_args(['--tp','2','--batch-sizes','1','64','--fixed-m']))
+        a=resolve_benchmark_defaults(p.parse_args(['--tp','2','--batch-sizes','1','64']))
         assert (a.progressive_base_bits,a.progressive_refinements)==(5,3)
         assert (a.dtype,a.linear_backend,a.waves,a.stock_repeats,a.speed_repeats)==('auto','auto',1,1,1)
         assert (a.max_m,a.head_shapes,a.tp2_query_fallback,a.tp2_query_mode)==(64,[1,64],True,'direct_fused_global')
@@ -26,7 +26,9 @@ def test_benchmark_defaults_and_ablation():
         with pytest.raises(ValueError,match='requires query fallback'):
             tp2_query_defaults(2,fallback=False,mode='direct_fused')
         a=resolve_benchmark_defaults(p.parse_args(['--tp','1']))
-        assert not a.tp2_query_fallback and a.head_shapes is None
+        assert not a.tp2_query_fallback and a.fixed_m and a.head_shapes==[1,2,4,8,16]
+        assert not parser(False,same_state=True).parse_args([]).fixed_m
+        assert not parser(True).parse_args([]).fixed_m
         for flags,expected in [(['--no-tp2-query-fallback'],(False,None)),(['--tp2-query-fallback'],(True,'direct_fused_global')),(['--tp2-query-mode','direct_fused'],(True,'direct_fused')),(['--split-int8-high-bits','8'],(False,None))]:
             a=resolve_benchmark_defaults(p.parse_args(['--tp','2',*flags]))
             assert (a.tp2_query_fallback,a.tp2_query_mode)==expected

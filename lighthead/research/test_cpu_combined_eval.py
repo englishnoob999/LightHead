@@ -18,7 +18,7 @@ from lighthead.integration.vllm.offline import lengths
 class CombinedTests(unittest.TestCase):
     def test_mode_presets(self):
         speed=s.apply_benchmark_mode(s.parser(False).parse_args([]))
-        self.assertEqual((speed.rescore_backend,speed.fixed_m,speed.per_c_engine,speed.stock_repeats,speed.require_match),('lt',False,False,1,False))
+        self.assertEqual((speed.rescore_backend,speed.fixed_m,speed.per_c_engine,speed.stock_repeats,speed.require_match),('lt',True,False,1,False))
         for args in (['--mode','match'],['--rescore-backend','torch-native']):
             with self.assertRaises(SystemExit):s.parser(False).parse_args(args)
 
@@ -102,7 +102,9 @@ class CombinedTests(unittest.TestCase):
                     self.assertFalse(cfg.get('stream',False))
                     for f in cfg.get('cases',[path]):
                         case=read(f);a=case['settings'];root=Path(case['root']);c=a['concurrency'];mode=case['mode']
-                        n=lengths(c,a['output_len'],a['staggered']);ids=[[7]*x for x in n];total=sum(n)
+                        self.assertTrue(a['fixed_m']);self.assertFalse(a['staggered'])
+                        self.assertEqual(a['head_shapes'],[1,2,4])
+                        n=lengths(c,a['output_len'],a['staggered']);self.assertEqual(n,[a['output_len']]*c);ids=[[7]*x for x in n];total=sum(n)
                         write(root/'tokens.json',ids);write(root/'texts.json',['answer']*c)
                         write(root/'result.json',dict(complete=True,diagnostic_only=False,profile=False,mode=mode,tokens=total,
                             tok_s=110.0 if mode=='speed' else 100.0,compact_fast_tokens=total if mode=='speed' else 0,
@@ -115,6 +117,7 @@ class CombinedTests(unittest.TestCase):
                     root=s.run(a);self.assertTrue(s.verify_run(root))
                     manifest=read(root/'manifest.json')
                     self.assertEqual(manifest['multiprocessing_override'],legacy)
+                    self.assertTrue(manifest['fixed_m'])
                     self.assertEqual(manifest['vllm_enable_v1_multiprocessing'],'1' if legacy else '0')
                     self.assertEqual(read(root/'token_comparison.json')['multiprocessing_override'],legacy)
                     resolve.assert_called_once_with('JunHowie/Qwen3-8B-GPTQ-Int4',performance=True)

@@ -48,10 +48,10 @@ to require a complete cached snapshot.
 
 One Stock and one LightHead engine are reused across concurrency settings by
 default. Use `--per-c-engine` to isolate each case and restore the older
-per-C capacity policy. Default output lengths are staggered, so the workload
-tests shrinking batches. Use `--fixed-m` for equal output lengths and exact
-capture shapes, or `--head-shapes` to specify them explicitly. The default
-`--max-m` is the largest requested concurrency. Choose a fresh output
+per-C capacity policy. Benchmarks use equal output lengths by default to
+isolate the requested decode batch sizes (`--fixed-m`). Capture shapes
+default to the tested concurrency values, and `--head-shapes` can override
+them. The default `--max-m` is the largest requested concurrency. Choose a fresh output
 directory for each invocation.
 
 ### Reference settings

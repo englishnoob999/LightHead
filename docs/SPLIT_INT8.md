@@ -106,8 +106,8 @@ progressive plus high bits 5, 6, 7, 8 (non-fused); four measured waves
 within each repeat are retained. Override `--speed-repeats` and
 `--stock-repeats` for more observations, or use `--waves 2` for a shorter run.
 Fusion/persistent sweeps remain available explicitly via `--modes`.
-The default uses fixed output lengths to isolate exact decode M (use
-`--staggered` for the dynamic M workload). Each arm saves its own native
+The matrix uses fixed output lengths to isolate the requested decode M.
+Each arm saves its own native
 reference and throughput runs. The controller pins the checkpoint once,
 checks workload equality and token IDs across arms, and writes
 `comparison.csv` (mean/median throughput, gain versus progressive, token

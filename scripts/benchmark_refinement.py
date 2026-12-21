@@ -142,7 +142,6 @@ def main():
     p.add_argument('--linear-backend',choices=['marlin','humming'],default='marlin')
     p.add_argument('--gpu-memory-utilization',type=float,default=.6)
     p.add_argument('--kv-cache-memory-bytes',type=int,default=4294967296)
-    p.add_argument('--staggered',action='store_true',help='Default fixed lengths isolate exact M; staggered needs all intermediate shapes')
     p.add_argument('--audit',action='store_true',help='After each E2E arm run separate same-state full Head audit')
     p.add_argument('--assume-rn',action='store_true',required=True)
     a=p.parse_args()
@@ -172,8 +171,7 @@ def main():
             '--max-m',str(maximum)]
     if a.allow_multiprocessing:common+=['--allow-multiprocessing']
     if not a.multiprocessing_override:common+=['--require-match']
-    if not a.staggered:common+=['--fixed-m','--head-shapes',*map(str,bs)]
-    else:common+=['--head-shapes',*map(str,range(1,maximum+1))]
+    common+=['--fixed-m','--head-shapes',*map(str,bs)]
     for k in ('input_len','output_len','max_model_len','waves','stock_repeats','speed_repeats','seed','seed_count','sample_k','top_p','temperature','linear_backend','gpu_memory_utilization','kv_cache_memory_bytes','tp2_capacity_policy','tp2_capacity'):
         common+=['--'+k.replace('_','-'),str(getattr(a,k))]
     if a.workspace is not None:common+=['--workspace',a.workspace]

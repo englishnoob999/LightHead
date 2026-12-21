@@ -37,8 +37,8 @@ Use the existing `--tp-profile` switch with TP1. It is diagnostic only: CUDA
 events and replay-end synchronization change host scheduling, so do not use
 the resulting tok/s as normal throughput measurements. The default unprofiled
 serving/benchmark path creates no timing events and does not synchronize for
-this feature. Example with a staggered MoE workload and the same qualification
-buckets as a padding experiment:
+this feature. Example with a fixed-length MoE workload and explicit
+qualification buckets:
 
 ```bash
 VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py \
@@ -73,7 +73,7 @@ capture rows). Routes distinguish compact success, compact sampler rescue,
 split-tie recomputation, head rejection, sampler rejection and bypasses.
 `all_observed` includes stock bypass/prefill sampling invocations, not the
 transformer body. The profiler checks captured attempts and compact success
-against the normal counters. Use `--fixed-m` for a separate fixed-M benchmark.
+against the normal counters. Both benchmark runs use fixed output lengths by default.
 TP1 timed diagnostics currently support fixed-capacity fixed-request graphs,
 not speculative or full-head audit execution. TP2 profiling is unchanged.
 
