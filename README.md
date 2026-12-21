@@ -37,6 +37,11 @@ Throughput values are means of three timed runs per configuration.
 All 744 generated sequences (372 per GPU) matched the Qrita-disabled
 vLLM reference token-for-token. See the [benchmark setup and verification commands](docs/DEVELOPMENT.md#reported-tp1-results).
 
+With matched model, precision, workload and sampling seeds, and repeatable
+Stock execution, exact E2E token agreement is expected against vLLM without
+Qrita for TP=1, or TP=2 at concurrency 1. At higher TP2 concurrency, use
+[same-state accuracy checks](docs/research/TP2.md#accuracy-and-reproducibility).
+
 ## How it works
 
 1. Use Humming Native INT5 for a fast approximate projection over the full vocabulary.
@@ -63,6 +68,9 @@ USE_LIGHTHEAD=1 \
 
 FP16 acceleration supports TP=1 and TP=2. For experimental BF16 at TP=1,
 larger batch shapes, and model compatibility, see the [serving guide](docs/PLUGIN.md).
+
+Ordinary TP2 serving defaults to fused per-query rescore (`direct_fused`)
+with native seed GEMM. See [TP2 settings](docs/research/TP2.md#current-defaults).
 
 ### Speculative decoding with EAGLE-3
 
