@@ -41,7 +41,7 @@ this feature. Example with a staggered MoE workload and the same qualification
 buckets as a padding experiment:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py \
   --model Qwen/Qwen3.5-35B-A3B-GPTQ-Int4 --dtype half --tp 1 \
   --assume-rn --max-m 64 --batch-sizes 1 16 32 64 \
   --head-shapes $(seq 1 16) 24 32 40 48 56 64 \
@@ -263,7 +263,7 @@ by this route, and `query_rescue_steps` counts its invocations.
 
 Run speed first, then separately use `--tp-profile` if stage timing is needed.
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py \
   --model Qwen/Qwen3.5-35B-A3B-GPTQ-Int4 \
   --tp 1 --batch-sizes 1 16 32 64 --max-m 64 \
   --head-shapes $(seq 1 16) 32 64 \
@@ -289,7 +289,7 @@ over-capacity list triggers the existing full-batch Stock fallback.
 Compare both modes on identical workloads (one GPU):
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_refinement.py \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_refinement.py \
   --model JunHowie/Qwen3-8B-GPTQ-Int4 --tp 1 --tp1-rescore-optimize \
   --batch-sizes 1 16 32 64 --waves 2 --output-len 128 \
   --stock-repeats 2 --speed-repeats 2 --assume-rn \

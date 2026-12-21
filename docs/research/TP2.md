@@ -8,6 +8,10 @@ explains the conditional correctness assumptions of the communication paths.
 
 ## Accuracy and reproducibility
 
+Set `VLLM_ENABLE_V1_MULTIPROCESSING=0` for benchmark reproducibility.
+If the TP2 environment requires multiprocessing, use `--allow-multiprocessing`
+for throughput-only runs.
+
 Compare the same checkpoint revision, dtype, linear backend, software/GPU
 configuration, fixed workload and batch shapes, sampler parameters, request
 seeds, and effective matmul precision.
@@ -100,7 +104,7 @@ The `direct_fused_global` mode builds on `direct_fused` and adds the
 ### Compare query modes
 
 ```bash
-python scripts/benchmark_refinement.py \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 python scripts/benchmark_refinement.py \
   --model InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
   --tp 2 --tp2-query-optimize \
   --tp2-query-modes direct_fused direct_fused_global \
@@ -178,7 +182,7 @@ and seed geometry checks still apply; no new autotune is introduced.
 ### Seed comparison
 
 ```bash
-python scripts/benchmark_refinement.py \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 python scripts/benchmark_refinement.py \
   --model InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
   --tp 2 --tp2-seed-optimize --assume-rn \
   --batch-sizes 1 2 4 8 16 32 64 --waves 2 \
@@ -255,7 +259,7 @@ Run the same command twice with `--tp2-query-mode direct_fused` and
 `--tp2-query-mode direct_fused_global`, changing the output path.
 
 ```bash
-python scripts/benchmark_speed.py \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 python scripts/benchmark_speed.py \
   --model InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
   --tp 2 --tp2-query-fallback --tp2-query-mode direct_fused \
   --tp-profile --batch-sizes 1 16 32 64 --head-shapes 1 16 32 64 \
@@ -276,7 +280,7 @@ claim uninstrumented E2E speed.
 Run a separate uninstrumented matrix for the two modes:
 
 ```bash
-python scripts/benchmark_refinement.py \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 python scripts/benchmark_refinement.py \
   --model InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
   --tp 2 --tp2-query-optimize \
   --tp2-query-modes direct_fused direct_fused_global \

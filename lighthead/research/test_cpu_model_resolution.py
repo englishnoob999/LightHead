@@ -36,7 +36,7 @@ class ResolutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             out=Path(d)/'out'
             a=speed.parser(False).parse_args(['--model','org/model','--out',str(out)])
-            with patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0'}), patch('lighthead.research.serving_eval.subprocess.run',return_value=NS(returncode=0,stdout='1\n',stderr='')), patch('lighthead.integration.vllm.contract.resolve_evaluation_model',side_effect=ValueError('missing model')):
+            with patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0','VLLM_ENABLE_V1_MULTIPROCESSING':'0'}), patch('lighthead.research.serving_eval.subprocess.run',return_value=NS(returncode=0,stdout='1\n',stderr='')), patch('lighthead.integration.vllm.contract.resolve_evaluation_model',side_effect=ValueError('missing model')):
                 with self.assertRaisesRegex(ValueError,'missing model'):speed.run(a)
             self.assertFalse(out.exists())
 

@@ -65,6 +65,7 @@ def test_tp1_rescore_matrix_dispatch(tmp_path,monkeypatch):
     def fake_collect(folder,arm,baseline):
         return [dict(c=16,variant=arm,speed_repeats=1,token_match_vs_progressive_pct=100,
                      stock_matches_progressive=True,mean_tok_s=100,gain_vs_progressive_pct=0,fast_coverage_pct=100)]
+    monkeypatch.setenv('VLLM_ENABLE_V1_MULTIPROCESSING','0')
     monkeypatch.setattr(matrix.subprocess,'run',fake_run)
     monkeypatch.setattr(matrix,'collect',fake_collect)
     monkeypatch.setattr('lighthead.integration.vllm.contract.resolve_evaluation_model',lambda model:(tmp_path,{}))
@@ -78,6 +79,31 @@ def test_tp1_rescore_matrix_dispatch(tmp_path,monkeypatch):
     assert all('--fixed-m' in c and '--require-match' in c for c in calls)
     assert [r['variant'] for r in json.loads((out/'matrix.json').read_text())['runs']]==[
         'progressive','progressive_direct_fused']
+
+    # Without the explicit setting, stop before model resolution / launching
+    # any arm. The timing-only option permits the same comparison.
+    monkeypatch.delenv('VLLM_ENABLE_V1_MULTIPROCESSING')
+    calls.clear()
+    blocked=tmp_path/'blocked'
+    monkeypatch.setattr(sys,'argv',['benchmark_refinement.py','--model','model','--out',str(blocked),
+        '--tp','1','--tp1-rescore-optimize','--batch-sizes','16','--assume-rn'])
+    with pytest.raises(SystemExit) as exc:
+        matrix.main()
+    assert exc.value.code==2 and not calls and not blocked.exists()
+
+    def mismatching_collect(folder,arm,baseline):
+        rows=fake_collect(folder,arm,baseline)
+        rows[0]['token_match_vs_progressive_pct']=99
+        rows[0]['stock_matches_progressive']=False
+        return rows
+    monkeypatch.setattr(matrix,'collect',mismatching_collect)
+    monkeypatch.setattr(sys,'argv',[*sys.argv,'--allow-multiprocessing'])
+    assert matrix.main()==0
+    assert len(calls)==2 and all('--allow-multiprocessing' in c for c in calls)
+    assert all('--require-match' not in c for c in calls)
+    report=json.loads((blocked/'matrix.json').read_text())
+    assert report['settings']['multiprocessing_override']
+    assert all(r['cross_arm_mismatch'] for r in report['runs'])
 
 
 def test_serving_defaults():

@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from lighthead.utils.common import write,csvwrite
 from lighthead.integration.bootstrap import rn_assumptions_accepted
-from lighthead.integration.defaults import BASE_BITS,REFINEMENTS,TP1_RESCORE_MODES,TP2_QUERY_MODES,tp2_query_defaults,validate_tp1_rescore,resolve_dtype
+from lighthead.integration.defaults import BASE_BITS,REFINEMENTS,TP1_RESCORE_MODES,TP2_QUERY_MODES,tp2_query_defaults,validate_tp1_rescore,resolve_dtype,benchmark_multiprocessing_override,BENCHMARK_MP_ENV,BENCHMARK_MP_HELP
 
 
 def compare(reference,actual):
@@ -348,6 +348,7 @@ def parser(verify, same_state=False):
     p.add_argument('--no-tp1-query-rescue',dest='tp1_query_rescue',action='store_false',help='Disable bounded TP1 performance query rescue')
     p.add_argument('--no-tp1-prune-bounds',dest='tp1_prune_bounds',action='store_false',help='Disable fixed-cutoff TP1 performance bound write pruning')
     p.add_argument('--tp2-capacity-policy',choices=['reference','adaptive'],default='reference');p.add_argument('--tp2-capacity',type=int,choices=[0,64,96,128,192,256,384,512,768,1024,1536,2048],default=0);p.add_argument('--tp2-assets',type=Path,help='developer-only: reuse exact prior rank assets');p.add_argument('--tp-profile',action='store_true',help='TP1/TP2 diagnostic CUDA event timing; not a normal throughput benchmark') if not same_state else p.set_defaults(tp_profile=False)
+    if not same_state:p.add_argument('--allow-multiprocessing',action='store_true',help=BENCHMARK_MP_HELP)
     if not verify and not same_state:
         p.add_argument('--tp1-candidate-oracle',action='store_true',help='TP1 --tp-profile only: compare true raw/capped top-k and exact cutoff union sizes after timing')
     p.add_argument('--tp2-seed-mode',choices=['native','rowwise','rowwise_splitk'],default='native',help='Experimental per-query seed projection (requires optimized TP2 query mode)')
@@ -421,6 +422,11 @@ def apply_benchmark_mode(a):
 
 
 def run(a):
+    a.multiprocessing_override=benchmark_multiprocessing_override(getattr(a,'allow_multiprocessing',False))
+    a.vllm_enable_v1_multiprocessing=os.getenv(BENCHMARK_MP_ENV)
+    if a.multiprocessing_override:
+        print('[benchmark] WARNING: multiprocessing reproducibility check bypassed. '
+              'Use throughput results for performance comparison; independent token agreement may vary.',flush=True)
     apply_benchmark_mode(a)
     resolve_benchmark_defaults(a)
     startup_diag=bool(getattr(a,'startup_diagnostics',False))
@@ -463,7 +469,7 @@ def run(a):
     reuse=not (getattr(a,'per_c_engine',False) or (a.tp_profile and a.tp==2))
     jobs=[];rows=[];prepared=[]
     def save(complete=False):
-        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),startup_diagnostics=startup_diag,native_cache_dir=str(a.native_cache_dir) if native_cache is not None else None,combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),graph_memory=a.graph_memory,mixed_prefill=getattr(a,'mixed_prefill',True),skip_padding_rows=getattr(a,'skip_padding_rows',True),tp1_rescore_mode=getattr(a,'tp1_rescore_mode','native'),tp1_query_rescue=getattr(a,'tp1_query_rescue',True),tp1_prune_bounds=getattr(a,'tp1_prune_bounds',True),progressive_base_bits=getattr(a,'progressive_base_bits',5),progressive_refinements=getattr(a,'progressive_refinements',3),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode',None),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
+        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,multiprocessing_override=a.multiprocessing_override,vllm_enable_v1_multiprocessing=a.vllm_enable_v1_multiprocessing,profile=bool(a.tp_profile),startup_diagnostics=startup_diag,native_cache_dir=str(a.native_cache_dir) if native_cache is not None else None,combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),graph_memory=a.graph_memory,mixed_prefill=getattr(a,'mixed_prefill',True),skip_padding_rows=getattr(a,'skip_padding_rows',True),tp1_rescore_mode=getattr(a,'tp1_rescore_mode','native'),tp1_query_rescue=getattr(a,'tp1_query_rescue',True),tp1_prune_bounds=getattr(a,'tp1_prune_bounds',True),progressive_base_bits=getattr(a,'progressive_base_bits',5),progressive_refinements=getattr(a,'progressive_refinements',3),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode',None),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
         fields=list(dict.fromkeys(k for r in rows for k in r))
         csvwrite(out/'speed.csv',[{k:r.get(k) for k in fields} for r in sorted(rows,key=lambda r:(r['c'],r['mode']!='stock',r['repeat']))])
         reports=[r for r in rows if r['mode']=='speed']
@@ -576,7 +582,7 @@ def verify_run(root,out=None):
         status='STOCK_NONDETERMINISTIC' if stock_checks and not all(stock_checks) else 'MISMATCH' if not all(speed_checks) else 'INCOMPLETE' if missing_ms else 'MATCH_OBSERVED' if stock_checks else 'MATCH_NO_STOCK_REPEAT'
         ok &= all(stock_checks) and all(speed_checks) and not missing_ms
         summary=dict(c=c,status=status,stock_repeat_count=len(stock_checks),missing_fast_ms=';'.join(map(str,sorted(missing_ms))));statuses.append(summary);details.append(summary)
-    dst=Path(out) if out else root;dst.mkdir(parents=True,exist_ok=True);csvwrite(dst/'token_comparison.csv',rows);write(dst/'token_comparison.json',dict(complete=True,all_observed_exact=bool(ok),details=details,note='Paired observation only, not an all-input guarantee; stock repeats can be non-deterministic.'))
+    dst=Path(out) if out else root;dst.mkdir(parents=True,exist_ok=True);csvwrite(dst/'token_comparison.csv',rows);write(dst/'token_comparison.json',dict(complete=True,all_observed_exact=bool(ok),multiprocessing_override=bool(man.get('multiprocessing_override')),details=details,note='Paired observation only, not an all-input guarantee; stock repeats can be non-deterministic.'))
     csvwrite(dst/'accuracy.csv',rows);csvwrite(dst/'status.csv',statuses)
     if man.get('combined_e2e') and not man.get('profile'):
         report=[]
@@ -608,7 +614,9 @@ def main(verify=False):
     if verify and a.from_run:
         return 0 if verify_run(a.from_run,a.out) else 2
     if a.model is None or a.out is None:p.error('--model and --out required')
-    try:resolve_benchmark_defaults(a)
+    try:
+        benchmark_multiprocessing_override(a.allow_multiprocessing)
+        resolve_benchmark_defaults(a)
     except ValueError as exc:p.error(str(exc))
     if a.dtype=='bfloat16' and ((a.tp==2 and (not a.tp2_query_fallback or a.tp2_seed_mode!='native')) or not 2.**-20<=a.temperature<=2.**20):p.error('experimental BF16 requires Lt, temperature 2^-20..2^20 and (for TP2) query fallback with native seed')
     if a.head_shapes is not None and (any(not 1<=m<=a.max_m for m in a.head_shapes) or not set(a.batch_sizes)<=set(a.head_shapes)):p.error('head shapes must include each tested concurrency and fit max-m')

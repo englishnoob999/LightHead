@@ -13,6 +13,7 @@ import statistics
 import subprocess
 import sys
 from pathlib import Path
+from lighthead.integration.defaults import benchmark_multiprocessing_override,BENCHMARK_MP_HELP
 
 def read(path):
     return json.loads(path.read_text())
@@ -118,6 +119,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
     p.add_argument('--model',required=True);p.add_argument('--out',type=Path,required=True)
     p.add_argument('--tp',type=int,choices=[1,2],default=1)
+    p.add_argument('--allow-multiprocessing',action='store_true',help=BENCHMARK_MP_HELP)
     p.add_argument('--batch-sizes',nargs='+',type=int,default=[1,2,4,8,16,32,64])
     p.add_argument('--high-bits',nargs='+',type=int,choices=range(3,9),default=[5,6,7,8],help='8 = direct INT8, no refinement')
     p.add_argument('--tp1-rescore-optimize',action='store_true',help='Compare TP1 native union and experimental direct fused rescore')
@@ -144,6 +146,11 @@ def main():
     p.add_argument('--audit',action='store_true',help='After each E2E arm run separate same-state full Head audit')
     p.add_argument('--assume-rn',action='store_true',required=True)
     a=p.parse_args()
+    try:
+        a.multiprocessing_override=benchmark_multiprocessing_override(a.allow_multiprocessing)
+    except ValueError as exc:p.error(str(exc))
+    if a.multiprocessing_override:
+        print('[refinement matrix] WARNING: timing-only override; token mismatches remain reported.',flush=True)
     if a.tp2_query_modes and not a.tp2_query_optimize:p.error('--tp2-query-modes requires --tp2-query-optimize')
     if (a.tp2_seed_query_mode or a.tp2_seed_modes) and not a.tp2_seed_optimize:p.error('seed settings require --tp2-seed-optimize')
     matrix_count=sum((a.tp1_rescore_optimize,a.tp2_query_fallback_only,a.tp2_query_optimize,a.tp2_seed_optimize))
@@ -162,7 +169,9 @@ def main():
     bench=Path(__file__).resolve().with_name('benchmark_speed.py')
     audit=bench.with_name('verify_same_state.py')
     common=[sys.executable,str(bench),'--model',str(model),'--assume-rn','--tp',str(a.tp),'--dtype','half','--batch-sizes',*map(str,bs),
-            '--max-m',str(maximum),'--require-match']
+            '--max-m',str(maximum)]
+    if a.allow_multiprocessing:common+=['--allow-multiprocessing']
+    if not a.multiprocessing_override:common+=['--require-match']
     if not a.staggered:common+=['--fixed-m','--head-shapes',*map(str,bs)]
     else:common+=['--head-shapes',*map(str,range(1,maximum+1))]
     for k in ('input_len','output_len','max_model_len','waves','stock_repeats','speed_repeats','seed','seed_count','sample_k','top_p','temperature','linear_backend','gpu_memory_utilization','kv_cache_memory_bytes','tp2_capacity_policy','tp2_capacity'):
@@ -206,7 +215,8 @@ def main():
             if len(result)!=len(bs) or any(r['speed_repeats']!=a.speed_repeats for r in result):
                 raise ValueError('incomplete matrix coverage')
             if any(r['token_match_vs_progressive_pct']!=100 or not r['stock_matches_progressive'] for r in result):
-                entry['cross_arm_mismatch']=True;failed=True
+                entry['cross_arm_mismatch']=True
+                if not a.multiprocessing_override:failed=True
             for r in result:
                 print(f"{arm:30s} C={r['c']:2d} {r['mean_tok_s']:8.2f} tok/s | vs progressive {r['gain_vs_progressive_pct']}% | fast {r['fast_coverage_pct']:.2f}%",flush=True)
         except (OSError,ValueError,KeyError,TypeError) as exc:

@@ -42,6 +42,10 @@ Stock execution, exact E2E token agreement is expected against vLLM without
 Qrita for TP=1, or TP=2 at concurrency 1. At higher TP2 concurrency, use
 [same-state accuracy checks](docs/research/TP2.md#accuracy-and-reproducibility).
 
+Set `VLLM_ENABLE_V1_MULTIPROCESSING=0` before running
+`benchmark_speed.py` for reproducible comparisons. For throughput-only
+measurements with multiprocessing, explicitly pass `--allow-multiprocessing`.
+
 ## How it works
 
 1. Use Humming Native INT5 for a fast approximate projection over the full vocabulary.

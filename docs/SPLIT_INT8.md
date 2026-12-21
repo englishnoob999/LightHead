@@ -146,9 +146,9 @@ python3 scripts/benchmark_refinement.py --model "$MODEL" --tp 1 --assume-rn \
   --batch-sizes 1 2 4 8 16 --high-bits 5 6 7 8 --waves 2 \
   --out runs/qwen35_tp1
 
-# Two visible GPUs; do not carry TP1's multiprocess override into this run.
+# Two visible GPUs on a runtime requiring multiprocessing (throughput-only).
 env -u VLLM_ENABLE_V1_MULTIPROCESSING CUDA_VISIBLE_DEVICES=0,1 \
-python3 scripts/benchmark_refinement.py --model "$MODEL" --tp 2 --assume-rn \
+python3 scripts/benchmark_refinement.py --model "$MODEL" --tp 2 --assume-rn --allow-multiprocessing \
   --batch-sizes 1 2 4 8 16 --high-bits 5 6 7 8 --waves 2 \
   --out runs/qwen35_tp2
 ```

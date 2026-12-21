@@ -25,12 +25,18 @@ Use `LIGHTHEAD_PULL_POLICY=never` before starting Compose to prohibit image pull
 
 ## Benchmark
 
+Set `VLLM_ENABLE_V1_MULTIPROCESSING=0` for independent token comparisons.
+Both benchmark scripts reject an unset or enabled value by default. If a
+runtime requires multiprocessing, pass `--allow-multiprocessing` for
+throughput-only measurement. Token agreement is still reported, and the
+override is recorded in the manifest.
+
 ```bash
-CUDA_VISIBLE_DEVICES=0 python3 scripts/benchmark_speed.py \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 python3 scripts/benchmark_speed.py \
   --model JunHowie/Qwen3-8B-GPTQ-Int4 --out runs/e2e_tp1 --tp 1 \
   --batch-sizes 1 2 4 8 16 --max-model-len 1024 --waves 4 --output-len 512
 
-CUDA_VISIBLE_DEVICES=0,1 python3 scripts/benchmark_speed.py \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0,1 python3 scripts/benchmark_speed.py \
   --model JunHowie/Qwen3-8B-GPTQ-Int4 --out runs/e2e_tp2 --tp 2 \
   --batch-sizes 1 2 4 8 16 --max-model-len 1024 --waves 4 --output-len 512
 ```
@@ -222,7 +228,7 @@ The following are test recipes; new model/GPU combinations need verification.
 ### Qwen MoE / medium-size MoE
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py --model /models/moe-checkpoint --out runs/moe_tp1 \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py --model /models/moe-checkpoint --out runs/moe_tp1 \
   --tp 1 --dtype half --assume-rn --batch-sizes 1 2 4 8 16 32 64 \
   --max-m 64 --max-model-len 1024 --waves 2 --stock-repeats 1 --speed-repeats 1
 
@@ -276,7 +282,7 @@ verification is available without that flag.
 For Gemma 4 TP1 BF16 on a 48 GiB GPU:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_speed.py \
   --model InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 \
   --dtype bfloat16 --tp 1 --batch-sizes 1 16 --max-m 16 \
   --head-shapes $(seq 1 16) --input-len 128 --output-len 128 \
@@ -292,7 +298,7 @@ For TP2 BF16, use the FP8-dynamic checkpoint (the G64 GPTQ checkpoint
 has a stock Marlin TP2 loading limitation described in [MODELS.md](MODELS.md)):
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 python scripts/benchmark_speed.py \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0,1 python scripts/benchmark_speed.py \
   --model RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic \
   --linear-backend auto \
   --tp 2 --dtype bfloat16 --batch-sizes 1 16 --max-m 16 \
@@ -337,7 +343,7 @@ Create a fresh Native settings cache, then reuse it verbatim:
 mkdir -p runs
 BASE=$(mktemp -d runs/gemma4_tp2_startup_XXXXXX)
 for phase in cold warm; do
-  CUDA_VISIBLE_DEVICES=0,1 python scripts/benchmark_speed.py \
+  VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0,1 python scripts/benchmark_speed.py \
     --model RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic \
     --linear-backend auto --tp 2 --dtype bfloat16 \
     --batch-sizes 32 64 --max-m 64 --head-shapes $(seq 1 16) 32 64 \

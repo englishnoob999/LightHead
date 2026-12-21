@@ -6,6 +6,23 @@ REFINEMENTS=3
 DEFAULT_MAX_M=16
 
 
+BENCHMARK_MP_ENV='VLLM_ENABLE_V1_MULTIPROCESSING'
+BENCHMARK_MP_HELP='Allow multiprocessing for throughput-only runs (independent token agreement may be non-reproducible)'
+
+
+def benchmark_multiprocessing_override(allow=False):
+    """Require an explicit reproducibility setting or a timing-only override."""
+    value=os.getenv(BENCHMARK_MP_ENV)
+    if value=='0':
+        return False
+    if not allow:
+        actual='unset' if value is None else repr(value)
+        raise ValueError(f'{BENCHMARK_MP_ENV} is {actual}. Set {BENCHMARK_MP_ENV}=0 '
+                         '(export VLLM_ENABLE_V1_MULTIPROCESSING=0), or pass '
+                         '--allow-multiprocessing for throughput-only measurement.')
+    return True
+
+
 TP1_RESCORE_MODES=('native','direct_fused')
 TP2_QUERY_MODES=('direct_fused','direct_fused_global')
 
