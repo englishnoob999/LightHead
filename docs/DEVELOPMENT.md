@@ -168,6 +168,12 @@ A matching run with all fallbacks does not establish acceleration.
 
 ## Correctness diagnostics
 
+For controlled TP1 runs, expect exact E2E token and text agreement when
+Stock repeats agree. For TP2 with multiple requests, check
+[accuracy and reproducibility](research/TP2.md#accuracy-and-reproducibility)
+before interpreting an E2E mismatch. Match checkpoint, dtype, backend,
+workload, request seeds and effective precision between arms.
+
 `verify_same_state.py` checks the original Native Head and LightHead on identical
 live hidden states and sampling inputs. This is a diagnostic, not a throughput
 measurement or an unconditional proof. `trace_divergence.py` investigates first divergences; the combined benchmark already checks independent E2E agreement.
@@ -187,8 +193,11 @@ CUDA_VISIBLE_DEVICES=0 python3 scripts/verify_same_state.py \
 
 Use `--audit-head` for the detailed TP1 audit of bounds, seed values,
 containment, retained native logit bits, filtered logits and token/route checks.
-It automatically selects strict mode, aborts on discrepancy and writes
-`mismatch.pt`. Check `diagnostics.json` for capacities, qualification and coverage. TP2 supports same-state native sampling checks without that flag; the
+It selects strict mode (vLLM 0.34.0), aborts on discrepancy and writes
+`mismatch.pt`. On other compatible vLLM versions, use the performance
+same-state check without `--audit-head`. Check `diagnostics.json` for capacities,
+qualification and coverage. TP2 supports same-state native sampling checks
+without that flag. The
 [TP2 query shadow](research/TP2.md#same-state-query-shadow) adds route,
 candidate and packet diagnostics. Compare unpadded exact M when testing
 bitwise consistency with stock.

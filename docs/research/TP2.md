@@ -6,6 +6,24 @@ This page records TP2 communication, threshold, query-rescore and seed
 projection experiments. The [TP numerical contract](../../lighthead/integration/tensor_parallel/PROOF.md)
 explains the conditional correctness assumptions of the communication paths.
 
+## Accuracy and reproducibility
+
+Compare the same checkpoint revision, dtype, linear backend, software/GPU
+configuration, fixed workload and batch shapes, sampler parameters, request
+seeds, and effective matmul precision.
+
+- **C=1:** expect exact generated tokens and text in paired E2E runs.
+- **TP2, C>1:** independent runs can have different hidden-state trajectories,
+  including Stock vs Stock. Use `--stock-repeats 2` and inspect
+  `STOCK_NONDETERMINISTIC` or `stock_matches_progressive` before attributing
+  a divergence to LightHead.
+- **Same-state correctness:** require zero sampled-token mismatches on checked
+  rows. Use `verify_same_state.py` for the batch-union path and
+  [query shadow](#same-state-query-shadow) for query-local paths, including
+  the top-k, mask, threshold and packet checks. Query-local arithmetic permits
+  native-16 rounding and cutoff ties, so verify each tested configuration
+  empirically. Report E2E throughput and token agreement alongside this audit.
+
 ## Current defaults
 
 Ordinary non-speculative TP2 progressive performance serving enables
@@ -186,6 +204,25 @@ The shadow tool accepts `--seed-mode native|rowwise|rowwise_splitk` on a
 compatible run. GPU checks exercise seed bounds, invalid IDs, runtime cutoff
 and CUDA graph replay. E2E and shadow verification still qualify these
 experimental projections.
+
+### Historical seed results (2026-12-19)
+
+Qwen3.5-9B-GPTQ-INT4, TP2, FP16, direct_fused, fixed M, two 512-token
+waves and one measured repeat (reported run `qwen35_tp2_seed_opt`).
+Throughput in tok/s:
+
+| C | Native | Rowwise | Rowwise Split-K | Rowwise vs native |
+|---:|---:|---:|---:|---:|
+| 16 | 1339.28 | 1344.06 | 1337.54 | +0.36% |
+| 32 | 2221.66 | 2241.49 | 2235.06 | +0.89% |
+| 64 | 3352.79 | 3374.73 | 3368.50 | +0.65% |
+
+At C=64, gains vs each arm's Stock run were 13.86%, 14.83%, and
+14.93%. Rowwise had the highest absolute throughput, within 1% of native.
+The separate same-state audit at C=16/32/64 matched 14,112/14,112 native
+tokens and 14,111/14,112 rowwise tokens (one C=32 mismatch, no missing
+native sampled ID). Rowwise matched all 8,064 checked C=64 tokens.
+Rowwise remains experimental.
 
 ## Global cutoff
 
