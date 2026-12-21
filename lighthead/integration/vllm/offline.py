@@ -3,9 +3,10 @@ All diagnostics cross named RPC outside timed generation. No callable serializat
 """
 import json
 from pathlib import Path
+from lighthead.integration.runtime_compat import ReferencePrecisionWorkerExtension
 
 EXTENSION_CLASS='lighthead.integration.vllm.offline.LightHeadTP1WorkerExtension'
-class LightHeadTP1WorkerExtension:
+class LightHeadTP1WorkerExtension(ReferencePrecisionWorkerExtension):
     def lighthead_tp1_flush_diagnostics(self,reset=False):
         from .live import flush_worker
         return flush_worker(bool(reset))

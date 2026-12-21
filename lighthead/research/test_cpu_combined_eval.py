@@ -38,6 +38,14 @@ class CombinedTests(unittest.TestCase):
                 root=s.run(a)
             self.assertEqual(seen,['stock','stock','speed']*2)
             self.assertTrue(s.verify_run(root));self.assertEqual(read(root/'manifest.json')['benchmark_mode'],'speed')
+            base_path=root/'c2/stock1/result.json'
+            speed_path=root/'c2/speed1/result.json'
+            base_result=read(base_path);speed_result=read(speed_path)
+            write(base_path,dict(base_result,reference_precision=[{'current':{'tf32':False}}]))
+            write(speed_path,dict(speed_result,reference_precision=[{'current':{'tf32':True}}]))
+            with self.assertRaisesRegex(ValueError,'reference precision differ'):
+                s.verify_run(root)
+            write(base_path,base_result);write(speed_path,speed_result)
             import csv
             with (root/'summary.csv').open() as f:rows=list(csv.DictReader(f))
             self.assertTrue(all(r['benchmark_mode']=='speed' and r['status']=='MATCH' and r['diagnostic_status']=='MATCH_OBSERVED' and float(r['token_match_pct'])==100. for r in rows))
@@ -98,6 +106,44 @@ class CombinedTests(unittest.TestCase):
             root=Path(d);a=settings(1);a['workload']=str(root/'workload.json');write(a['workload'],dict(prompts=[[1],[2]]))
             s.evaluate_case(dict(root=d,settings=a,mode='speed',timed_benchmark=True),FakeLLM(),NS,{'linear_backend':'marlin'},flush,[1],[],[],root,lambda _:None)
             z=read(root/'result.json');self.assertGreater(z['tok_s'],0);self.assertFalse(z['diagnostic_only']);self.assertEqual(read(root/'texts.json'),['English text']);self.assertEqual(z['additional_allocated_bytes_per_rank'],[1024]);self.assertEqual(z['additional_reserved_bytes_per_rank'],[2048]);self.assertFalse(z['workspace_shared_active'])
+    def test_trace_reports_difference_from_timed_source_even_when_trace_matches(self):
+        from .divergence import report
+        with tempfile.TemporaryDirectory() as d,contextlib.redirect_stdout(io.StringIO()):
+            root=Path(d)
+            timed=root/'timed'
+            traced=root/'traced'
+            timed.mkdir();traced.mkdir()
+            workload=root/'workload.json'
+            write(workload,dict(prompts=[[1],[2]]))
+            settings=dict(seed=123,tp=1,workload=str(workload))
+            contract=[dict(at_model_load={'tf32':False},current={'tf32':False})]
+            jobs=[]
+            for mode in ('stock','speed'):
+                path=f'c1/{mode}1'
+                jobs.append(dict(c=1,mode=mode,repeat=1,name=mode+'1',path=path,returncode=0))
+                for base in (timed,traced):
+                    folder=base/path
+                    folder.mkdir(parents=True)
+                    write(folder/'config.json',dict(settings=settings))
+                    write(folder/'result.json',dict(reference_only=mode=='stock',reference_precision=contract))
+                    token=8 if base==timed and mode=='stock' else 7
+                    write(folder/'tokens.json',[[token]])
+                row=dict(seed=124,pos=0,input=2,hidden='hash',token=7,sampled=1,rejected=0)
+                record=dict(rows=[row],step=1,m=1,shape=[1,2],dtype='fp16',shadow_requested=False)
+                (traced/path/'trace_rank0.jsonl').write_text(json.dumps(record)+'\n')
+            write(timed/'manifest.json',dict(complete=True,jobs=jobs))
+            write(traced/'manifest.json',dict(complete=True,jobs=jobs,source_run=str(timed)))
+            report(traced)
+            result=read(traced/'divergence.json')
+            self.assertEqual(result['first_differences'],[])
+            self.assertEqual([x['exact'] for x in result['source_comparisons']],[False,True])
+            self.assertTrue(all(x['precision_recorded'] for x in result['source_comparisons']))
+            self.assertEqual(len((traced/'first_diffs.csv').read_text().splitlines()),1)
+            bad=traced/'c1/stock1/result.json'
+            write(bad,dict(read(bad),reference_only=False))
+            with self.assertRaisesRegex(ValueError,'reference initialization differ'):
+                report(traced)
+
     def test_english_demo_prompts(self):
         p=Path(__file__).resolve().parents[2]/'scripts'/'demo_prompts.json'
         self.assertTrue(all(t.isascii() and '/no_think' in t for t in json.loads(p.read_text())))

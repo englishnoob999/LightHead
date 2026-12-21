@@ -1,10 +1,12 @@
 """Named vLLM worker RPC; no callable is transmitted through EngineCore IPC."""
 
+from lighthead.integration.runtime_compat import ReferencePrecisionWorkerExtension
+
 EXTENSION_CLASS = 'lighthead.integration.tensor_parallel.worker_rpc.LightHeadTP2WorkerExtension'
 METHOD = 'lighthead_tp2_flush_diagnostics'
 
 
-class LightHeadTP2WorkerExtension:
+class LightHeadTP2WorkerExtension(ReferencePrecisionWorkerExtension):
     # vLLM injects this method into its worker class. Import the already
     # installed process-local hook inside the worker, not in the controller.
     def lighthead_tp2_flush_diagnostics(self, reset=False):

@@ -23,7 +23,7 @@ class RuntimeCompatibility(unittest.TestCase):
                        {'public_startup':False}):
             self.assertFalse(rc.relaxed_runtime(dict(settings,**change)))
 
-    def test_reference_path_is_independent_of_runner(self):
+    def test_reference_path_skips_head_qualification(self):
         from lighthead.integration import public_runtime as runtime
         env=dict(VERIFICATION_ENV, USE_LIGHTHEAD='1',LIGHTHEAD_DEV_DIAGNOSTICS_DIR='test',
                  LIGHTHEAD_DEV_REFERENCE_ONLY='1',LIGHTHEAD_MODE='performance')
@@ -32,12 +32,82 @@ class RuntimeCompatibility(unittest.TestCase):
             install.assert_called_once_with()
             self.assertTrue(runtime._registered)
 
+    def test_stock_configuration_is_deferred_until_model_load(self):
+        events=[]
+        class Runner:
+            def load_model(self, **kwargs):
+                events.append(('model',kwargs))
+                return 'loaded'
+            def sample(self):return 'stock sample'
+
+        sample=Runner.sample
+        module='vllm.v1.worker.gpu.model_runner'
+        with patch.dict(sys.modules,{module:SimpleNamespace(GPUModelRunner=Runner)}), \
+             patch.object(rc,'_reference_hooked',False), \
+             patch.object(rc,'configure_reference_sampler',side_effect=lambda:events.append('configure')) as configure:
+            rc.install_stock_reference()
+            rc.install_stock_reference()
+            configure.assert_not_called()
+            events.append('worker initialized')
+            self.assertEqual(Runner().load_model(example=True),'loaded')
+            self.assertIs(Runner.sample,sample)
+            self.assertEqual(events,['worker initialized','configure',('model',{'example':True})])
+            configure.assert_called_once_with()
+
+    def test_reference_filter_reconfiguration_and_precision_record(self):
+        calls=[]
+        def native(logits,k,p,*,allow_cpu_sync):
+            calls.append((logits,k,p,allow_cpu_sync))
+            return logits
+
+        sampler=SimpleNamespace()
+        states=SimpleNamespace()
+        fmod=SimpleNamespace(apply_top_k_top_p_pytorch=native)
+        matmul=SimpleNamespace(allow_tf32=True,allow_fp16_reduced_precision_reduction=True,
+                               allow_bf16_reduced_precision_reduction=True,allow_fp16_accumulation=True)
+        torch=SimpleNamespace(backends=SimpleNamespace(cuda=SimpleNamespace(matmul=matmul)),
+            get_float32_matmul_precision=lambda:'highest',
+            are_deterministic_algorithms_enabled=lambda:False,
+            is_deterministic_algorithms_warn_only_enabled=lambda:False)
+        modules={'torch':torch,'vllm.v1.worker.gpu.sample':SimpleNamespace(sampler=sampler,states=states),
+                 'vllm.v1.sample.ops':SimpleNamespace(topk_topp_sampler=fmod)}
+        with patch.dict(sys.modules,modules),patch.object(rc,'_reference_at_model_load',None):
+            rc.configure_reference_sampler()
+            matmul.allow_fp16_reduced_precision_reduction=True
+            rc.configure_reference_sampler()
+            self.assertFalse(matmul.allow_fp16_reduced_precision_reduction)
+            self.assertIs(sampler.apply_top_k_top_p,states.apply_top_k_top_p)
+            self.assertIs(fmod.apply_top_k_top_p_pytorch,native)
+            self.assertIs(fmod.apply_top_k_top_p,sampler.apply_top_k_top_p)
+            self.assertEqual(fmod.apply_top_k_top_p('values',20,.95),'values')
+            self.assertEqual(calls,[('values',20,.95,False)])
+            observed=rc.ReferencePrecisionWorkerExtension().lighthead_reference_precision()
+            self.assertEqual(observed['at_model_load'],observed['current'])
+            self.assertTrue(rc.StockReferenceWorkerExtension().lighthead_stock_reference_ready()['reference_installed'])
+            matmul.allow_tf32=True
+            self.assertFalse(rc.reference_precision()['at_model_load']['tf32'])
+            self.assertTrue(rc.reference_precision()['current']['tf32'])
+
+    def test_precision_contract_rejects_drift_and_mixed_artifacts(self):
+        from lighthead.research.serving_eval import check_reference_precision,compare_reference_precision
+        precision=dict(tf32=False,fp16_reduced=False,bf16_reduced=False,fp16_accum=False,matmul_precision='highest')
+        recorded=dict(at_model_load=precision,current=precision)
+        check_reference_precision([recorded],1)
+        with self.assertRaisesRegex(RuntimeError,'not configured'):
+            check_reference_precision([None],1)
+        with self.assertRaisesRegex(RuntimeError,'changed after model load'):
+            check_reference_precision([dict(recorded,current=dict(precision,tf32=True))],1)
+        compare_reference_precision({}, {})
+        compare_reference_precision(dict(reference_precision=[recorded]),dict(reference_precision=[recorded]))
+        with self.assertRaisesRegex(ValueError,'reference precision differ'):
+            compare_reference_precision(dict(reference_precision=[recorded]),{})
+
     def test_reference_only_policy_and_accounting(self):
         cfg=dict(mode='stock',settings={})
         self.assertTrue(rc.reference_only_run(cfg,'performance'))
         self.assertFalse(rc.reference_only_run(cfg,'strict'))
         self.assertFalse(rc.reference_only_run(dict(cfg,mode='speed'),'performance'))
-        self.assertFalse(rc.reference_only_run(dict(cfg,trace=True),'performance'))
+        self.assertTrue(rc.reference_only_run(dict(cfg,trace=True),'performance'))
         for flag in ('tp_profile','startup_diagnostics','audit_head'):
             self.assertFalse(rc.reference_only_run(dict(cfg,settings={flag:True}),'performance'))
         for tp in (1,2):

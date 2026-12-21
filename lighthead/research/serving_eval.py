@@ -139,19 +139,30 @@ def worker(config):
     write(root/'engine_args.json',kw);llm=LLM(**kw)
     if startup_diag:phase(root,'engine_ready',mode=mode)
     progress('Engine ready; reading diagnostics')
-    if reference_only:
-        replies=llm.collective_rpc('lighthead_stock_reference_ready',timeout=120)
-        if len(replies)!=tp or not all(r.get('reference_installed') for r in replies):
-            raise RuntimeError('native reference sampler not installed on all workers')
+    initial_precision=None
     def flush(reset=False):
+        nonlocal initial_precision
         flush.index+=1
-        if reference_only:return reference_diagnostics(tp,head_mode,graph_memory)
-        if tp==1:
+        if reference_only:
+            d=reference_diagnostics(tp,head_mode,graph_memory)
+        elif tp==1:
             r=llm.collective_rpc('lighthead_tp1_flush_diagnostics',timeout=120,args=(reset,))
             if len(r)!=1 or r[0].get('mode')!=mode:raise RuntimeError(f'wrong TP1 mode: {r}')
-            return json.loads((root/'runtime_diagnostics.json').read_text())
-        flush_workers(llm,mode,reset)
-        return [json.loads((root/f'rank{r}.json').read_text()) for r in range(tp)]
+            d=json.loads((root/'runtime_diagnostics.json').read_text())
+        else:
+            flush_workers(llm,mode,reset)
+            d=[json.loads((root/f'rank{r}.json').read_text()) for r in range(tp)]
+        ranks=[d['loaded']['lighthead_runtime']] if tp==1 else [r['meta'] for r in d]
+        if all(meta.get('ready') for meta in ranks):
+            contracts=llm.collective_rpc('lighthead_reference_precision',timeout=120)
+            check_reference_precision(contracts,tp)
+            if initial_precision is None:
+                initial_precision=contracts
+            elif contracts!=initial_precision:
+                raise RuntimeError('Native reference precision changed during generation')
+            for meta,contract in zip(ranks,contracts):
+                meta['reference_precision']=contract
+        return d
     flush.index=-1
     def meta(d):return d['loaded']['lighthead_runtime'] if tp==1 else d[0]['meta']
     d=flush();z=meta(d)
@@ -268,6 +279,8 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
     metas=[d['loaded']['lighthead_runtime']] if tp==1 else [r['meta'] for r in d]
     result['lighthead_mode']=metas[0].get('execution_mode',a.get('lighthead_mode','performance'))
     result['reference_only']=bool(metas[0].get('reference_only'))
+    if all('reference_precision' in meta for meta in metas):
+        result['reference_precision']=[meta['reference_precision'] for meta in metas]
     if mode=='speed':
         from .fallback_report import fallback_report
         report,by_shape=fallback_report(d,tp,shapes,total,attempts,fast,bool(a.get('tp2_query_fallback')))
@@ -484,6 +497,24 @@ def run(a):
     return out
 
 
+def check_reference_precision(contracts,tp):
+    """Reject missing or changed arithmetic settings before accepting a run."""
+    if len(contracts)!=tp or any(not isinstance(x,dict) or 'at_model_load' not in x or 'current' not in x for x in contracts):
+        raise RuntimeError('Native reference precision was not configured at model load on every rank')
+    matmul=('tf32','fp16_reduced','bf16_reduced','fp16_accum','matmul_precision')
+    for contract in contracts:
+        loaded,current=contract['at_model_load'],contract['current']
+        if any(k not in loaded or k not in current or loaded[k]!=current[k] for k in matmul):
+            raise RuntimeError(f'Native matmul precision changed after model load: {contract}')
+
+
+def compare_reference_precision(reference,actual):
+    """Older artifacts have no precision record; never mix them with new ones."""
+    a,b=reference.get('reference_precision'),actual.get('reference_precision')
+    if a!=b:
+        raise ValueError(f'Stock and LightHead reference precision differ: {a} != {b}')
+
+
 def verify_run(root,out=None):
     root=Path(root);man=json.loads((root/'manifest.json').read_text())
     if man.get('complete') is not True:raise ValueError('complete benchmark run required')
@@ -492,6 +523,7 @@ def verify_run(root,out=None):
         jobs=[j for j in man['jobs'] if j['c']==c];base=[j for j in jobs if j['mode']=='stock' and j['repeat']==1]
         if len(base)!=1 or not any(j['mode']=='speed' for j in jobs):raise ValueError(f'C={c} missing Stock or LightHead run')
         base=base[0];reference=json.loads((root/base['path']/'tokens.json').read_text());baseline_cfg=json.loads((root/base['path']/'config.json').read_text())['settings']
+        baseline_result=json.loads((root/base['path']/'result.json').read_text()) if man.get('combined_e2e') else {}
         stock_checks=[];speed_checks=[];missing_ms=set()
         for job in jobs:
             if job==base or job['mode']=='qrita':continue
@@ -509,8 +541,10 @@ def verify_run(root,out=None):
             if man.get('combined_e2e'):
                 from .same_state import requests_for
                 requests_for(baseline_cfg,reference);requests_for(cfg['settings'],actual)
+                z=json.loads((folder/'result.json').read_text())
+                compare_reference_precision(baseline_result,z)
                 if job['mode']=='speed':
-                    z=json.loads((folder/'result.json').read_text());expected=range(1,c+1) if cfg['settings']['staggered'] else [c]
+                    expected=range(1,c+1) if cfg['settings']['staggered'] else [c]
                     missing_ms.update(m for m in expected if z['coverage'].get(str(m),{}).get('fast_rows' if z.get('tp2_query_fallback') else 'compact_fast',0)<=0)
             exact=r['exact'] and text_exact is not False
             line=dict(c=c,mode=job['mode'],repeat=job['repeat'],**{k:v for k,v in r.items() if k!='first_differences'},exact_text_sequences=text_count,text_exact=text_exact,token_match_pct=100*r['matching_token_positions']/r['total_tokens'] if r['total_tokens'] else None)

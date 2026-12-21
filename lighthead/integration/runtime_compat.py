@@ -1,7 +1,10 @@
 """Ordinary performance compatibility and lightweight Native reference setup."""
+import functools
 import inspect
+import json
 import os
-_reference_installed=False
+_reference_hooked=False
+_reference_at_model_load=None
 _rejection=None
 REFERENCE_EXTENSION='lighthead.integration.runtime_compat.StockReferenceWorkerExtension'
 
@@ -62,10 +65,14 @@ def missing_hook_reason():
 
 
 def configure_reference_sampler():
-    """Same PyTorch sampler and matmul settings, without touching the runner."""
+    """Configure the paired Native contract immediately before model loading."""
+    global _reference_at_model_load
     import torch
     from vllm.v1.worker.gpu.sample import sampler,states
     from vllm.v1.sample.ops import topk_topp_sampler as fmod
+    from .native_qualify_worker import precision
+
+    # Keep the original PyTorch function intact, including on repeated model loads.
     native=fmod.apply_top_k_top_p_pytorch
     def pytorch_filter(logits,k,p,has_topp_only_rows=True):
         return native(logits,k,p,allow_cpu_sync=False)
@@ -77,26 +84,52 @@ def configure_reference_sampler():
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False
     if hasattr(torch.backends.cuda.matmul,'allow_fp16_accumulation'):
         torch.backends.cuda.matmul.allow_fp16_accumulation=False
+    _reference_at_model_load=json.loads(json.dumps(precision(torch)))
 
 
 def install_stock_reference():
-    global _reference_installed
-    if _reference_installed:return
-    configure_reference_sampler()
-    _reference_installed=True
-    print('[LightHead] Native reference sampler only; no Head or runner hook',flush=True)
+    """Use the same load-time configuration as LightHead, with the stock Head."""
+    global _reference_hooked
+    if _reference_hooked:return
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    original=GPUModelRunner.load_model
+
+    @functools.wraps(original)
+    def load_model(self,*args,**kwargs):
+        # vLLM initializes the worker between plugin registration and model
+        # loading, and can overwrite precision settings during initialization.
+        # Configure at the same lifecycle point as the live LightHead install.
+        configure_reference_sampler()
+        return original(self,*args,**kwargs)
+
+    GPUModelRunner.load_model=load_model
+    _reference_hooked=True
+    print('[LightHead] Native reference: sampler and precision configured at model load',flush=True)
 
 
-class StockReferenceWorkerExtension:
+def reference_precision():
+    """Settings observed at model load and at an untimed worker RPC."""
+    if _reference_at_model_load is None:return None
+    import torch
+    from .native_qualify_worker import precision
+    return dict(at_model_load=_reference_at_model_load,current=json.loads(json.dumps(precision(torch))))
+
+
+class ReferencePrecisionWorkerExtension:
+    def lighthead_reference_precision(self):
+        return reference_precision()
+
+
+class StockReferenceWorkerExtension(ReferencePrecisionWorkerExtension):
     def lighthead_stock_reference_ready(self):
-        return dict(reference_installed=_reference_installed)
+        return dict(reference_installed=_reference_at_model_load is not None)
 
 
 def reference_only_run(cfg,head_mode):
     a=cfg['settings']
     return (cfg['mode']=='stock' and head_mode=='performance'
             and not a.get('tp_profile') and not a.get('startup_diagnostics')
-            and not cfg.get('trace') and not a.get('audit_head'))
+            and not a.get('audit_head'))
 
 
 def reference_diagnostics(tp,head_mode,graph_memory):

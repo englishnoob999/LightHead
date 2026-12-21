@@ -61,7 +61,10 @@ top-p 0.95 and explicit request seeds. Use the exact same checkpoint, dtype,
 backend and workload in paired arms.
 
 The controller clears inherited LightHead and reproducibility settings and
-configures both engines. Performance mode accepts the RN assumptions by
+configures both engines. Stock and LightHead apply the reference sampler and
+matmul precision settings immediately before model loading. Ordinary Stock
+uses that same initialization in timed and traced runs. The benchmark records
+effective precision per rank and rejects comparisons with different settings. Performance mode accepts the RN assumptions by
 default; strict requires explicit `--assume-rn`. Ordinary serving retains
 its independent sampler/scheduling settings.
 
@@ -197,6 +200,9 @@ python3 scripts/verify_sequences.py --from-run runs/e2e_tp1
 ```
 
 Use `scripts/trace_divergence.py --help` for token divergence tracing.
+`divergence.json` includes comparisons to the source timed runs as well as
+comparisons between the traced runs. `first_diffs.csv` has only a header when
+all traced tokens match.
 Separate verification and instrumented profiling from measured throughput.
 
 ## Model validation

@@ -11,11 +11,12 @@ from collections import Counter
 from pathlib import Path
 
 from lighthead.utils.common import write, csvwrite
+from lighthead.integration.runtime_compat import StockReferenceWorkerExtension
 
 EXTENSION_CLASS = 'lighthead.research.divergence.TraceWorkerExtension'
 
 
-class TraceWorkerExtension:
+class TraceWorkerExtension(StockReferenceWorkerExtension):
     def lighthead_tp1_flush_diagnostics(self, reset=False):
         from lighthead.integration.vllm.live import flush_worker
         return flush_worker(bool(reset))
@@ -212,11 +213,15 @@ def first_differences(a, b, requests, ta, tb):
 
 def report(root):
     root = Path(root); manifest = json.loads((root/'manifest.json').read_text()); coverage=[]; differences=[]
+    source_comparisons=[]
+    source=Path(manifest['source_run']) if manifest.get('source_run') else None
+    source_jobs=json.loads((source/'manifest.json').read_text())['jobs'] if source else []
     import itertools
+    from .serving_eval import compare,compare_reference_precision
     for c in sorted({j['c'] for j in manifest['jobs']}):
         jobs = [j for j in manifest['jobs'] if j['c']==c and j['returncode']==0]
         if not jobs: continue
-        runs={}
+        runs={};results={}
         for j in jobs:
             folder=root/j['path']; cfg=json.loads((folder/'config.json').read_text())['settings']
             bank=json.loads(Path(cfg['workload']).read_text())['prompts']; req=[dict(seed=cfg['seed']+i,prompt=p) for i,p in enumerate(bank) if i>=c]
@@ -226,14 +231,34 @@ def report(root):
                 trace, stats=load_trace(folder/f'trace_rank{rank}.jsonl',req,tokens)
                 row=dict(c=c,run=j['name'],rank=rank,**stats); coverage.append(row); print('TRACE',row,flush=True); traces[rank]=trace
             runs[j['name']]=(tokens,req,traces)
+            results[j['name']]=json.loads((folder/'result.json').read_text())
+            if source:
+                timed=next((x for x in source_jobs if x['c']==c and x['mode']==j['mode'] and x['repeat']==j['repeat']),None)
+                if timed is None:
+                    timed=next(x for x in source_jobs if x['c']==c and x['mode']==j['mode'] and x['repeat']==1)
+                timed_folder=source/timed['path']
+                timed_result=json.loads((timed_folder/'result.json').read_text())
+                # Older timed runs lack the effective precision contract.
+                contract_recorded=timed_result.get('reference_precision') is not None
+                if contract_recorded:
+                    compare_reference_precision(timed_result,results[j['name']])
+                    if timed_result.get('reference_only')!=results[j['name']].get('reference_only'):
+                        raise ValueError('timed and traced reference initialization differ')
+                timed_tokens=json.loads((timed_folder/'tokens.json').read_text())
+                pair=compare(timed_tokens,tokens)
+                source_comparisons.append(dict(c=c,run=j['name'],timed_run=timed['path'],
+                    precision_recorded=contract_recorded,**pair))
+                print('SOURCE',c,j['name'],pair['matching_token_positions'], '/',pair['total_tokens'],flush=True)
         for a,b in itertools.combinations(runs,2):
+            compare_reference_precision(results[a],results[b])
             u,req,ta=runs[a];v,other,tb=runs[b];assert req==other
             for rank in ta:
                 ds=first_differences(u,v,req,ta[rank],tb[rank]); print('PAIR',c,a,b,rank,dict(Counter(d['kind'] for d in ds)),flush=True)
                 differences.extend(dict(c=c,a=a,b=b,rank=rank,**d) for d in ds)
-    write(root/'divergence.json',dict(coverage=coverage,first_differences=differences,complete=manifest['complete'],note='Trace alters execution timing. Shadow mismatches require investigation; no mismatch is not an all-input proof.'))
+    write(root/'divergence.json',dict(coverage=coverage,first_differences=differences,source_comparisons=source_comparisons,complete=manifest['complete'],note='Trace alters execution timing. Shadow mismatches require investigation; no mismatch is not an all-input proof.'))
     if coverage:csvwrite(root/'trace_coverage.csv',coverage)
     if differences:csvwrite(root/'first_diffs.csv',differences)
+    else:(root/'first_diffs.csv').write_text('c,a,b,rank,sequence,seed,first_diff,kind,a_token,b_token,a_m,b_m,a_native,b_native\n',encoding='utf-8')
 
 
 def main():
@@ -243,7 +268,7 @@ def main():
     a=p.parse_args();base=a.from_run.resolve();out=a.out.resolve();man=json.loads((base/'manifest.json').read_text())
     if man.get('complete') is not True or min(a.stock_repeats,a.speed_repeats)<1:p.error('complete source run and positive repeat counts required')
     out.mkdir(parents=True,exist_ok=False);jobs=[]
-    def save(complete=False):write(out/'manifest.json',dict(complete=complete,jobs=jobs,diagnostic_only=True))
+    def save(complete=False):write(out/'manifest.json',dict(complete=complete,jobs=jobs,diagnostic_only=True,source_run=str(base)))
     save()
     for c in sorted(set(a.batch_sizes)):
         src=next((j for j in man['jobs'] if j['c']==c and j['mode']=='stock' and j['repeat']==1),None)
@@ -255,7 +280,7 @@ def main():
                 write(cfg,dict(root=str(folder),settings=settings,mode=mode,trace=True,shadow=a.shadow and mode=='speed'))
                 with (folder/'worker.log').open('w') as log:
                     r=subprocess.run([sys.executable,'-u','-m','lighthead.research.serving_eval','--worker',str(cfg)],stdout=log,stderr=subprocess.STDOUT)
-                jobs.append(dict(c=c,name=name,path=str(folder.relative_to(out)),returncode=r.returncode));save()
+                jobs.append(dict(c=c,name=name,mode=mode,repeat=repeat,path=str(folder.relative_to(out)),returncode=r.returncode));save()
                 if r.returncode:raise RuntimeError(f'diagnostic run failed: {folder}/worker.log')
                 print('[trace completed]',c,name,flush=True)
     save(True);report(out)
