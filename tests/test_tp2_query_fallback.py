@@ -7,7 +7,7 @@ if not torch.cuda.is_available():
 pytest.importorskip('triton')
 
 from lighthead.integration.tensor_parallel.query_fallback import (
-    QueryFallbackPath,buckets,
+    buckets,
 )
 from lighthead.integration.tensor_parallel.sync_kernels import attach_metadata, decode_sync
 
@@ -37,13 +37,10 @@ class Head:
                     bad=torch.tensor(self.bad,device=dev,dtype=torch.int32))
 
 
-def run_path(head,rank,cap=16,force=False,graph=False,mode='legacy',rescue_cap=8,x=None):
+def run_path(head,rank,cap=16,force=False,graph=False,mode='direct_fused',rescue_cap=8,x=None):
     if x is None:x=torch.ones((4,head.d),device='cuda',dtype=torch.float16)
-    if mode=='legacy':
-        path=QueryFallbackPath(head,x,[16,cap],cap,4,None,rank=rank,dynamic=False)
-    else:
-        from lighthead.integration.tensor_parallel.query_optimized import OptimizedQueryFallbackPath
-        path=OptimizedQueryFallbackPath(head,x,[16,cap],cap,4,None,rank=rank,dynamic=False,query_mode=mode)
+    from lighthead.integration.tensor_parallel.query_optimized import OptimizedQueryFallbackPath
+    path=OptimizedQueryFallbackPath(head,x,[16,cap],cap,4,None,rank=rank,dynamic=False,query_mode=mode)
     path.rescue_cap=rescue_cap
     path.force.fill_(force)
     if not graph:
@@ -63,10 +60,9 @@ def run_path(head,rank,cap=16,force=False,graph=False,mode='legacy',rescue_cap=8
 
 
 @pytest.mark.parametrize('graph',[False,True])
-@pytest.mark.parametrize('mode',['legacy','hybrid_tiled','direct_tiled','direct_fused'])
-def test_mixed_sparse_dense(graph,mode):
-    # Union overflow, two short valid lists, one long list, one invalid row.
-    a,_=run_path(Head([1,2,10,0],[0,0,0,1]),0,graph=graph,mode=mode)
+def test_mixed_sparse_dense(graph):
+    # Two short valid lists, one over-capacity list, one invalid row.
+    a,_=run_path(Head([1,2,10,0],[0,0,0,1]),0,graph=graph)
     assert a[:,0].tolist()==[2,2,3,3]
     ids=a[:,1:]>>16
     assert ids[:,:2].tolist()==[[63,62]]*4
@@ -74,10 +70,10 @@ def test_mixed_sparse_dense(graph,mode):
     assert bits[:,:2].tolist()==[[63*32,62*32]]*4
 
 
-def test_union_and_asymmetric_status_decode():
+def test_asymmetric_status_decode():
     a,_=run_path(Head([0,0,0,0],[0,0,0,0]),0)
     b,_=run_path(Head([1,2,10,0],[0,0,0,1]),1)
-    assert a[:,0].tolist()==[1]*4
+    assert a[:,0].tolist()==[2]*4
     m,w=4,4
     seeds=torch.arange(m,device='cuda',dtype=torch.int64)
     wires=[]
@@ -96,11 +92,10 @@ def test_union_and_asymmetric_status_decode():
     assert not bool(strict)
 
 
-@pytest.mark.parametrize('mode',['legacy','hybrid_tiled','direct_tiled','direct_fused'])
-def test_force_and_buckets(mode):
+def test_force_and_buckets():
     assert buckets(1)==[1]
     assert buckets(5)==[1,2,4,5]
-    packet,_=run_path(Head([1,2,10,0],[0,0,0,1]),0,force=True,mode=mode)
+    packet,_=run_path(Head([1,2,10,0],[0,0,0,1]),0,force=True)
     assert packet[:,0].tolist()==[0]*4
 
 class WinningTerminalHead(Head):
@@ -118,26 +113,22 @@ class WinningTerminalHead(Head):
                     bad=torch.tensor(self.bad,device=dev,dtype=torch.int32))
 
 
-@pytest.mark.parametrize('mode',['legacy','hybrid_tiled','direct_tiled','direct_fused'])
 @pytest.mark.parametrize('graph',[False,True])
-def test_nonseed_winners_and_complete_packet(mode,graph):
+def test_nonseed_winners_and_complete_packet(graph):
     # Include zero, short, exact fused-width and longer lists. The original
     # seeds are not the top scoring tokens, so incorrect terminal dots fail.
     h=WinningTerminalHead([0,1,8,20],[0,0,0,0])
     x=torch.ones((4,h.d),device='cuda',dtype=torch.float16)
     x[2].neg_()
-    packet,path=run_path(h,0,mode=mode,rescue_cap=32,x=x,graph=graph)
+    packet,path=run_path(h,0,rescue_cap=32,x=x,graph=graph)
     z=h.native_linear(x,h.w).masked_fill(~h.candidates_dynamic(x)['mask'],-torch.inf)
     v,i=z.topk(4,dim=1)
     assert torch.equal(packet[:,1:]>>16,i)
     assert torch.equal((packet[:,1:]&65535).to(torch.int16).view(torch.float16),v)
     assert packet[:,0].tolist()==[2]*4
-    if mode.startswith('direct_'):
-        assert path.packed_count.item()==-1
-    if mode=='direct_fused':
-        # Counters may include eager warm-up/capture work; exact counting is
-        # tested on a single eager execution, not graph startup.
-        if not graph:assert path.stats[3:5].tolist()==[3,1]
+    assert path.packed_count.item()==-1
+    # Counters may include eager warm-up/capture work.
+    if not graph:assert path.stats[3:5].tolist()==[3,1]
 
 
 def test_dense_prefix_and_combined_decision():

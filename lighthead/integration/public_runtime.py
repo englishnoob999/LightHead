@@ -99,11 +99,9 @@ def options(tp, max_m=None, *, decode_widths=None):
         if tp!=2 or speculative or split_bits is not None:
             raise ValueError('query fallback currently requires TP2 non-speculative three-stage progressive INT5/6/7')
         cfg['tp2_query_fallback']=True
-    if query_mode not in ('legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global') or (query_mode!='legacy' and not query_fallback):
-        raise ValueError('invalid TP2 query mode; enable query fallback first')
     if query_fallback:cfg['tp2_query_mode']=query_mode
     seed_mode=os.getenv('LIGHTHEAD_TP2_SEED_MODE','native')
-    if seed_mode not in ('native','rowwise','rowwise_splitk') or (seed_mode!='native' and (not query_fallback or query_mode=='legacy')):
+    if seed_mode not in ('native','rowwise','rowwise_splitk') or (seed_mode!='native' and not query_fallback):
         raise ValueError('rowwise seed mode requires optimized TP2 query fallback')
     if query_mode=='direct_fused_global' and (not diag or seed_mode!='native'):
         raise ValueError('global threshold is a fixed-request diagnostic/benchmark experiment with native seeds')

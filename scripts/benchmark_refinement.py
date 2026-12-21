@@ -57,7 +57,9 @@ def collect(root,arm,baseline):
             dense+=fb.get('dense_fallback_rows',z.get('dense_fallback_rows',0));full+=fb.get('full_stock_rows',z.get('full_stock_rows',z['attempted_tokens']-z['compact_fast_tokens']));sampler_retry+=fb.get('compact_sampler_rescue_rows',z.get('compact_sampler_rescue_rows',0))
             statuses.append(detail['status']);diagnostic.append(detail['diagnostic_status'])
             if ref is not None:
-                x,y=token_agreement(ref['tokens'],read(file(j,'tokens.json')));match+=x;positions+=y
+                x,y=token_agreement(ref['tokens'],read(file(j,'tokens.json')))
+                match+=x
+                positions+=y
             # Existing union counter is per replay, not the per-row final count.
             diagnostics=read(file(j,'diagnostics.json'))
             if isinstance(diagnostics,list):
@@ -117,10 +119,10 @@ def main():
     p.add_argument('--tp',type=int,choices=[1,2],default=1)
     p.add_argument('--batch-sizes',nargs='+',type=int,default=[1,2,4,8,16,32,64])
     p.add_argument('--high-bits',nargs='+',type=int,choices=range(3,9),default=[5,6,7,8],help='8 = direct INT8, no refinement')
-    p.add_argument('--tp2-query-optimize',action='store_true',help='Compare legacy and optimized TP2 query rescoring with progressive')
-    p.add_argument('--tp2-query-modes',nargs='+',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global'],help='Select query variants for --tp2-query-optimize')
+    p.add_argument('--tp2-query-optimize',action='store_true',help='Compare the two TP2 query rescore modes with the batch fallback')
+    p.add_argument('--tp2-query-modes',nargs='+',choices=['direct_fused','direct_fused_global'],help='Select query variants for --tp2-query-optimize')
     p.add_argument('--tp2-seed-optimize',action='store_true',help='Compare native gathered seed GEMM with rowwise and split-K seed projections (TP2)')
-    p.add_argument('--tp2-seed-query-mode',choices=['hybrid_tiled','direct_tiled','direct_fused'],default=None)
+    p.add_argument('--tp2-seed-query-mode',choices=['direct_fused'],default=None)
     p.add_argument('--tp2-seed-modes',nargs='+',choices=['native','rowwise','rowwise_splitk'])
     p.add_argument('--tp2-query-fallback-only',action='store_true',help='Compare progressive baseline against query-local rescue only (TP2)')
     p.add_argument('--modes',nargs='+',choices=['split','fused','persistent'],default=['split'])
@@ -163,15 +165,15 @@ def main():
     for k in ('input_len','output_len','max_model_len','waves','stock_repeats','speed_repeats','seed','seed_count','sample_k','top_p','temperature','linear_backend','gpu_memory_utilization','kv_cache_memory_bytes','tp2_capacity_policy','tp2_capacity'):
         common+=['--'+k.replace('_','-'),str(getattr(a,k))]
     if a.workspace is not None:common+=['--workspace',a.workspace]
-    arms=[('progressive',[])]
-    if a.tp2_query_fallback_only:arms.append(('progressive_query_fallback',['--tp2-query-fallback']))
+    arms=[('progressive',['--no-tp2-query-fallback'] if matrix_count else [])]
+    if a.tp2_query_fallback_only:arms.append(('progressive_query_direct_fused',['--tp2-query-fallback','--tp2-query-mode','direct_fused']))
     if a.tp2_query_optimize:
-        modes=list(dict.fromkeys(a.tp2_query_modes or ['legacy','hybrid_tiled','direct_tiled','direct_fused']))
+        modes=list(dict.fromkeys(a.tp2_query_modes or ['direct_fused','direct_fused_global']))
         if 'direct_fused_global' in modes:
             if 'direct_fused' in modes:modes.remove('direct_fused')
             modes.insert(modes.index('direct_fused_global'),'direct_fused')
         for mode in modes:
-            name='progressive_query_fallback' if mode=='legacy' else 'progressive_query_'+mode
+            name='progressive_query_'+mode
             arms.append((name,['--tp2-query-fallback','--tp2-query-mode',mode]))
     if a.tp2_seed_optimize:
         mode=a.tp2_seed_query_mode or 'direct_fused'

@@ -485,7 +485,7 @@ lighthead evaluate MODEL runs/int3-l4 --target head --method lighthead stock \
 
 - `--base-bits {3,4,5,6,7}` selects the base bit width. `--residual-stages {2,3}` selects the number of 1-bit refinements.
 - `--quant-objective {l2,l3,l4,maxabs}` selects the base-scale fitting objective. `--no-activation-weighting` uses a uniform fitting proxy in place of RMSNorm weights. `--no-diagonal-scaling` uses the identity diagonal in the screening bound.
-- Runtime screening uses L2. For initial-bound diagnostics, `lighthead ablation joint` accepts `--holder-steps 32 --holder-residual-norms 2 3 4` and reports alternatives with dual activation norms alongside the L2 baseline.
+- Runtime screening uses L2. Historical Hölder diagnostics are retained in the numerical tests.
 
 The standalone `lighthead evaluate --target head` command retains the native head
 and quantization research workflow. The old E2E audit/profile, HTTP benchmark

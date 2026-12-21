@@ -20,7 +20,7 @@ def main():
     p.add_argument('--output-len',type=int)
     p.add_argument('--warmup-output-len',type=int)
     p.add_argument('--seed-mode',choices=['native','rowwise','rowwise_splitk'],help='Override source arm seed projection')
-    p.add_argument('--query-mode',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global'],help='Override source arm mode')
+    p.add_argument('--query-mode',choices=['direct_fused','direct_fused_global'],help='Override source arm mode')
     p.add_argument('--assume-rn',action='store_true',required=True)
     a=p.parse_args()
     if any(x is not None and x<1 for x in (a.waves,a.output_len,a.warmup_output_len)):
@@ -45,6 +45,8 @@ def main():
                       tp2_query_mode=a.query_mode or settings.get('tp2_query_mode','legacy'),
                       tp2_seed_mode=a.seed_mode or settings.get('tp2_seed_mode','native'),
                       tp2_query_shadow=True,audit_head=False,compare_qrita=False)
+        if settings['tp2_query_mode'] not in ('direct_fused','direct_fused_global'):
+            p.error('source uses a retired query mode; specify --query-mode direct_fused or direct_fused_global')
         if settings['tp2_query_mode']=='direct_fused_global' and settings['tp2_seed_mode']!='native':
             p.error('global threshold requires native seed')
         f=folder/'config.json'

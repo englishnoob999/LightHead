@@ -75,13 +75,12 @@ def install(runtime_config):
     if not dynamic:configure_reference_sampler()
     profile=bool(cfg.get('profile',False))
     query_fallback=bool(cfg.get('tp2_query_fallback',False))
-    query_mode=cfg.get('tp2_query_mode','legacy')
+    query_mode=cfg.get('tp2_query_mode','direct_fused' if query_fallback else None)
     seed_mode=cfg.get('tp2_seed_mode','native')
     query_shadow=bool(cfg.get('tp2_query_shadow',False))
-    optimized_query=query_fallback and query_mode!='legacy'
-    if seed_mode!='native' and (not optimized_query or seed_mode not in ('rowwise','rowwise_splitk')):raise ValueError('rowwise seed requires optimized query path')
+    if seed_mode!='native' and (not query_fallback or seed_mode not in ('rowwise','rowwise_splitk')):raise ValueError('rowwise seed requires optimized query path')
     global_threshold=query_mode=='direct_fused_global'
-    if global_threshold and (not optimized_query or dynamic or seed_mode!='native'):raise ValueError('global threshold requires fixed native-seed collective graph')
+    if global_threshold and (not query_fallback or dynamic or seed_mode!='native'):raise ValueError('global threshold requires fixed native-seed collective graph')
     if query_shadow and (not query_fallback or dynamic or profile):raise ValueError('query shadow requires fixed diagnostic query route')
     if query_fallback and cfg['variant'] not in ('progressive_int5','progressive_int6','progressive_int7'):
         raise ValueError('query fallback requires public three-stage progressive INT5/6/7 full_gather_graph speed mode')
@@ -114,7 +113,7 @@ def install(runtime_config):
                 for item in (path if isinstance(path,list) else [path]):item.stats.zero_()
             torch.cuda.synchronize()
             state['meta']['diagnostic_scope']='timed_waves'
-        if not reset and optimized_query and mode=='speed':
+        if not reset and query_fallback and mode=='speed':
             for sm,path in state['paths'].items():
                 metrics=path.stats.tolist()[3:]
                 state['shapes'][str(sm)].update(zip(
@@ -368,15 +367,11 @@ def install(runtime_config):
                 continue
             h.bind_native(b)
             if query_fallback:
-                from .query_fallback import QueryFallbackPath
-                if optimized_query:
-                    from .query_optimized import OptimizedQueryFallbackPath
-                    path=OptimizedQueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile,query_mode=query_mode,seed_mode=seed_mode)
-                else:
-                    path=QueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile)
+                from .query_optimized import OptimizedQueryFallbackPath
+                path=OptimizedQueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile,query_mode=query_mode,seed_mode=seed_mode)
             else:
                 path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,cfg['policy'],rank=rank,graph=False,dynamic=dynamic)
-            sampler=DeferredSampler(m,n,path.packet_cap,w.device,opt['k'],opt['p'],opt['temperature'],self.sampler.use_fp64_gumbel,sync_rows=m,graph=False,sync_allow_pad=True,dynamic=dynamic,query_fallback=query_fallback,optimized_query=optimized_query,dtype=w.dtype,softcap=softcap)
+            sampler=DeferredSampler(m,n,path.packet_cap,w.device,opt['k'],opt['p'],opt['temperature'],self.sampler.use_fp64_gumbel,sync_rows=m,graph=False,sync_allow_pad=True,dynamic=dynamic,query_fallback=query_fallback,dtype=w.dtype,softcap=softcap)
             samplers[m]=sampler
             collective=CollectiveHeadGraph(path,sampler,state['graph_group'],profile=profile)
             collective.startup_check(test,rank)
@@ -406,7 +401,7 @@ def install(runtime_config):
         if query_fallback:
             state['meta'].update(query_fallback_contract='relaxed_native16_and_cutoff_ties',tp2_query_mode=query_mode,tp2_seed_mode=seed_mode,tp2_query_shadow=query_shadow)
             state['meta']['global_threshold']=global_threshold
-            if optimized_query:state['meta'].update(query_tile=next(iter(paths.values())).tile,query_short_tile=next(iter(paths.values())).short_tile)
+            state['meta'].update(query_tile=next(iter(paths.values())).tile,query_short_tile=next(iter(paths.values())).short_tile)
         state['meta']['collective_graph_shapes']=sorted(state['collective_graphs'])
         state['meta'].update(cache_hit_ms=hits,profiled_ms=profiled,missing_cache_ms=missing,tp2_capacity_policy=cfg.get('tp2_capacity_policy','reference'),tp2_capacity_override=cfg.get('tp2_capacity_override',0),asset_source='legacy_rank_assets' if cfg.get('tp2_assets_override') else 'runtime_weights')
         print(f'[LightHead] TP2 rank={rank} ready M={sorted(paths)}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)

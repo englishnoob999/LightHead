@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from lighthead.utils.common import write,csvwrite
 from lighthead.integration.bootstrap import rn_assumptions_accepted
-from lighthead.integration.defaults import BASE_BITS,REFINEMENTS,tp2_query_defaults,resolve_dtype
+from lighthead.integration.defaults import BASE_BITS,REFINEMENTS,TP2_QUERY_MODES,tp2_query_defaults,resolve_dtype
 
 
 def compare(reference,actual):
@@ -102,7 +102,9 @@ def worker(config):
         if a.get('tp2_assets'):os.environ['LIGHTHEAD_DEV_TP2_ASSETS']=a['tp2_assets']
         os.environ['LIGHTHEAD_TP2_QUERY_FALLBACK']='1' if a.get('tp2_query_fallback') else '0'
         if a.get('tp2_query_fallback'):
-            os.environ['LIGHTHEAD_TP2_QUERY_MODE']=a.get('tp2_query_mode','legacy')
+            _,query_mode=tp2_query_defaults(tp,fallback=True,mode=a.get('tp2_query_mode'),
+                diagnostic=True,seed_mode=a.get('tp2_seed_mode','native'))
+            os.environ['LIGHTHEAD_TP2_QUERY_MODE']=query_mode
             os.environ['LIGHTHEAD_TP2_SEED_MODE']=a.get('tp2_seed_mode','native')
         if a.get('tp2_query_shadow'):
             if not cfg.get('verification') or cfg.get('timed_benchmark') or cfg.get('trace') or mode!='speed' or not a.get('tp2_query_fallback') or a.get('tp_profile'):
@@ -170,7 +172,7 @@ def worker(config):
     shapes=z.get('paths',[]) if tp==1 else z.get('collective_graph_shapes',[])
     if mode=='speed' and any(q.get('variant')!=expected_variant for q in ([z] if tp==1 else [r['meta'] for r in d])):raise RuntimeError('requested head variant not confirmed on every rank')
     if tp==2 and mode=='speed' and any(bool(r['meta'].get('tp2_query_fallback'))!=bool(a.get('tp2_query_fallback')) for r in d):raise RuntimeError('requested query fallback not confirmed on every rank')
-    if tp==2 and mode=='speed' and a.get('tp2_query_fallback') and any(r['meta'].get('tp2_query_mode','legacy')!=a.get('tp2_query_mode','legacy') or r['meta'].get('tp2_seed_mode','native')!=a.get('tp2_seed_mode','native') or bool(r['meta'].get('tp2_query_shadow'))!=bool(a.get('tp2_query_shadow')) for r in d):raise RuntimeError('requested query variant or shadow not confirmed on every rank')
+    if tp==2 and mode=='speed' and a.get('tp2_query_fallback') and any(r['meta'].get('tp2_query_mode')!=a.get('tp2_query_mode') or r['meta'].get('tp2_seed_mode','native')!=a.get('tp2_seed_mode','native') or bool(r['meta'].get('tp2_query_shadow'))!=bool(a.get('tp2_query_shadow')) for r in d):raise RuntimeError('requested query variant or shadow not confirmed on every rank')
     if mode=='speed' and not shapes:raise RuntimeError('no qualified LightHead M')
     write(root/'startup.json',d)
     native_hits=z.get('cache_hit_ms',[]);native_fresh=z.get('profiled_ms',[])
@@ -187,7 +189,7 @@ def worker(config):
             if (case['mode']!=mode or case.get('batch_invariant') or case.get('trace')
                     or bool(case.get('verification'))!=bool(cfg.get('verification'))
                     or bool(case.get('timed_benchmark'))!=bool(cfg.get('timed_benchmark'))
-                    or ca.get('rescore_backend','lt')!=backend or ca.get('workspace','private')!=workspace or resolve_graph_memory(ca.get('graph_memory'),tp,head_mode)!=graph_memory or bool(ca.get('mixed_prefill',True))!=bool(a.get('mixed_prefill',True)) or bool(ca.get('skip_padding_rows',True))!=bool(a.get('skip_padding_rows',True)) or bool(ca.get('tp1_query_rescue',True))!=bool(a.get('tp1_query_rescue',True)) or bool(ca.get('tp1_prune_bounds',True))!=bool(a.get('tp1_prune_bounds',True)) or ca.get('progressive_base_bits',5)!=progressive_bits or ca.get('progressive_refinements',3)!=refinements or ca.get('split_int8_high_bits')!=split_bits or ca.get('split_int8_mode','split')!=split_mode or ca.get('split_int8_tile',32)!=split_tile or bool(ca.get('tp2_query_fallback'))!=bool(a.get('tp2_query_fallback')) or ca.get('tp2_query_mode','legacy')!=a.get('tp2_query_mode','legacy') or ca.get('tp2_seed_mode','native')!=a.get('tp2_seed_mode','native') or bool(ca.get('tp2_query_shadow'))!=bool(a.get('tp2_query_shadow')) or bool(ca.get('tp_profile'))!=bool(a.get('tp_profile')) or ca['tp']!=tp or ca['concurrency']>a['concurrency']):
+                    or ca.get('rescore_backend','lt')!=backend or ca.get('workspace','private')!=workspace or resolve_graph_memory(ca.get('graph_memory'),tp,head_mode)!=graph_memory or bool(ca.get('mixed_prefill',True))!=bool(a.get('mixed_prefill',True)) or bool(ca.get('skip_padding_rows',True))!=bool(a.get('skip_padding_rows',True)) or bool(ca.get('tp1_query_rescue',True))!=bool(a.get('tp1_query_rescue',True)) or bool(ca.get('tp1_prune_bounds',True))!=bool(a.get('tp1_prune_bounds',True)) or ca.get('progressive_base_bits',5)!=progressive_bits or ca.get('progressive_refinements',3)!=refinements or ca.get('split_int8_high_bits')!=split_bits or ca.get('split_int8_mode','split')!=split_mode or ca.get('split_int8_tile',32)!=split_tile or bool(ca.get('tp2_query_fallback'))!=bool(a.get('tp2_query_fallback')) or (a.get('tp2_query_fallback') and ca.get('tp2_query_mode')!=a.get('tp2_query_mode')) or ca.get('tp2_seed_mode','native')!=a.get('tp2_seed_mode','native') or bool(ca.get('tp2_query_shadow'))!=bool(a.get('tp2_query_shadow')) or bool(ca.get('tp_profile'))!=bool(a.get('tp_profile')) or ca['tp']!=tp or ca['concurrency']>a['concurrency']):
                 raise ValueError('incompatible reusable case')
             progress(f"Reusing engine for C={ca['concurrency']}")
             write(cr/'engine_args.json',kw);write(cr/'startup.json',d)
@@ -283,7 +285,7 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
         result[key+'_per_rank']=[z.get(key,0) for z in metas]
     if tp==2 and a.get('tp2_query_fallback'):
         result['tp2_query_fallback']=True
-        result['tp2_query_mode']=a.get('tp2_query_mode','legacy')
+        result['tp2_query_mode']=a.get('tp2_query_mode')
         result['tp2_seed_mode']=a.get('tp2_seed_mode','native')
         result.update({key:sum(v[key] for v in coverage.values()) for key in fields})
     if tp==2 and a.get('tp2_query_shadow'):
@@ -322,7 +324,7 @@ def parser(verify, same_state=False):
     if not verify and not same_state:
         p.add_argument('--tp1-candidate-oracle',action='store_true',help='TP1 --tp-profile only: compare true raw/capped top-k and exact cutoff union sizes after timing')
     p.add_argument('--tp2-seed-mode',choices=['native','rowwise','rowwise_splitk'],default='native',help='Experimental per-query seed projection (requires optimized TP2 query mode)')
-    p.add_argument('--tp2-query-mode',choices=['legacy','hybrid_tiled','direct_tiled','direct_fused','direct_fused_global'],default=None,help='default: direct_fused_global for ordinary TP2 progressive benchmarks')
+    p.add_argument('--tp2-query-mode',choices=TP2_QUERY_MODES,default=None,help='default: direct_fused_global for ordinary TP2 progressive benchmarks')
     p.add_argument('--tp2-query-fallback',action=argparse.BooleanOptionalAction,default=None,help='TP2 query-local rescue (default: enabled for ordinary progressive TP2; --no-tp2-query-fallback for original batch fallback)')
     p.add_argument('--progressive-base-bits',type=int,choices=(5,6,7),default=BASE_BITS,help='TP1/TP2 progressive coarse bit width (default 5)')
     p.add_argument('--progressive-refinements',type=int,choices=(1,2,3),default=REFINEMENTS,help='TP1 progressive residual stages (default 3)')
@@ -348,6 +350,7 @@ def resolve_benchmark_defaults(a):
     a.tp2_query_fallback,a.tp2_query_mode=tp2_query_defaults(a.tp,
         performance=getattr(a,'lighthead_mode','performance')=='performance' and not getattr(a,'audit_head',False),
         split_bits=getattr(a,'split_int8_high_bits',None),diagnostic=True,
+        seed_mode=getattr(a,'tp2_seed_mode','native'),
         fallback=getattr(a,'tp2_query_fallback',None),mode=getattr(a,'tp2_query_mode',None))
     # Fixed-M cases only visit the requested steady-state shapes. Other
     # schedules retain the full capture policy (including intermediate M).
@@ -425,7 +428,7 @@ def run(a):
     reuse=not (getattr(a,'per_c_engine',False) or (a.tp_profile and a.tp==2))
     jobs=[];rows=[];prepared=[]
     def save(complete=False):
-        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),startup_diagnostics=startup_diag,native_cache_dir=str(a.native_cache_dir) if native_cache is not None else None,combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),graph_memory=a.graph_memory,mixed_prefill=getattr(a,'mixed_prefill',True),skip_padding_rows=getattr(a,'skip_padding_rows',True),tp1_query_rescue=getattr(a,'tp1_query_rescue',True),tp1_prune_bounds=getattr(a,'tp1_prune_bounds',True),progressive_base_bits=getattr(a,'progressive_base_bits',5),progressive_refinements=getattr(a,'progressive_refinements',3),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode','legacy'),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
+        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,profile=bool(a.tp_profile),startup_diagnostics=startup_diag,native_cache_dir=str(a.native_cache_dir) if native_cache is not None else None,combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),graph_memory=a.graph_memory,mixed_prefill=getattr(a,'mixed_prefill',True),skip_padding_rows=getattr(a,'skip_padding_rows',True),tp1_query_rescue=getattr(a,'tp1_query_rescue',True),tp1_prune_bounds=getattr(a,'tp1_prune_bounds',True),progressive_base_bits=getattr(a,'progressive_base_bits',5),progressive_refinements=getattr(a,'progressive_refinements',3),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode',None),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
         fields=list(dict.fromkeys(k for r in rows for k in r))
         csvwrite(out/'speed.csv',[{k:r.get(k) for k in fields} for r in sorted(rows,key=lambda r:(r['c'],r['mode']!='stock',r['repeat']))])
         reports=[r for r in rows if r['mode']=='speed']
@@ -549,7 +552,8 @@ def main(verify=False):
     if verify and a.from_run:
         return 0 if verify_run(a.from_run,a.out) else 2
     if a.model is None or a.out is None:p.error('--model and --out required')
-    resolve_benchmark_defaults(a)
+    try:resolve_benchmark_defaults(a)
+    except ValueError as exc:p.error(str(exc))
     if a.dtype=='bfloat16' and ((a.tp==2 and (not a.tp2_query_fallback or a.tp2_seed_mode!='native')) or not 2.**-20<=a.temperature<=2.**20):p.error('experimental BF16 requires Lt, temperature 2^-20..2^20 and (for TP2) query fallback with native seed')
     if a.head_shapes is not None and (any(not 1<=m<=a.max_m for m in a.head_shapes) or not set(a.batch_sizes)<=set(a.head_shapes)):p.error('head shapes must include each tested concurrency and fit max-m')
     if a.head_shapes is None and a.max_m>16:
@@ -563,9 +567,8 @@ def main(verify=False):
         except ValueError as exc:p.error(str(exc))
         print(f'[benchmark] mode={a.benchmark_mode} lighthead_mode={a.lighthead_mode} rescore={a.rescore_backend} workspace={a.workspace} graph_memory={a.graph_memory} fixed_output_lengths={a.fixed_m} per_c_engine={a.per_c_engine} vanilla_repeats={a.stock_repeats}',flush=True)
     if getattr(a,'compare_qrita',False) and (a.tp!=1 or os.getenv('VLLM_ENABLE_V1_MULTIPROCESSING')!='0' or not 0<a.top_p<1 or a.tp_profile):p.error('--compare-qrita requires TP1, VLLM_ENABLE_V1_MULTIPROCESSING=0, active top-p and no profiling')
-    if a.tp2_seed_mode!='native' and (not a.tp2_query_fallback or a.tp2_query_mode=='legacy'):p.error('rowwise seed requires optimized TP2 query mode')
+    if a.tp2_seed_mode!='native' and not a.tp2_query_fallback:p.error('rowwise seed requires optimized TP2 query mode')
     if a.tp2_query_mode=='direct_fused_global' and a.tp2_seed_mode!='native':p.error('global threshold requires native seed')
-    if a.tp2_query_mode!='legacy' and not a.tp2_query_fallback:p.error('--tp2-query-mode requires --tp2-query-fallback')
     from lighthead.core.metadata.split_variant import head_variant,validate_variant_dtype
     try:
         head_variant(a.tp,a.progressive_base_bits,a.split_int8_high_bits,a.split_int8_mode,a.split_int8_tile,refinements=a.progressive_refinements)

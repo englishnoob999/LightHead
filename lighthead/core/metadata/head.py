@@ -1,6 +1,4 @@
-"""The joint quantization/FP16 top-k seed fitting and seed GEMM route, with directed bounds directed bounds.
-No compact initial-capacity limit; no replacement of the old Humming layout.
-"""
+"""Progressive quantization and reference seed screening with directed bounds."""
 from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
@@ -22,7 +20,7 @@ class ProgressiveResidualHead(DirectedResidualMetadata):
         if (bits not in range(3,8) or method not in ('residual1','residual2','residual3') or objective!='weighted_l3' or not signed or joint!='none' or policy!=('fixed' if method=='residual1' else 'fused') or tile!=1 or cap or rescue or base_mode!='humming'):
             raise ValueError('use progressive_int3 through progressive_int7 (with optional _one_residual/_two_residuals suffix)')
         d=w.shape[1];dev=w.device
-        cfg=SimpleNamespace(group=qg,align=128,grid=grid,iters=iters,batch=512,transform_rows=0,bound_size=group,hot=min(128,max(0,((d+group-1)//group-1)*16)),hot_size=16,ctas=512,warps=warps,first_ctas=ctas or cta,first_tile=tile,sample_k=20,quant_objective=objective,full_signed=signed,plane_objective=plane_obj,joint_mode=joint,joint_power=jp,joint_passes=1,proxy_sigma=None,holder_steps=0,trace_depth=False)
+        cfg=SimpleNamespace(group=qg,align=128,grid=grid,iters=iters,batch=512,transform_rows=0,bound_size=group,hot=min(128,max(0,((d+group-1)//group-1)*16)),hot_size=16,ctas=512,warps=warps,first_ctas=ctas or cta,first_tile=tile,sample_k=20,quant_objective=objective,full_signed=signed,plane_objective=plane_obj,proxy_sigma=None,trace_depth=False)
         cfg.memory_guard=memory_guard
         cfg.quant_objective=ablation.objective_name
         cfg.maxabs=ablation.objective=="maxabs"

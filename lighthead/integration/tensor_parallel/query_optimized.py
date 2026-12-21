@@ -1,20 +1,13 @@
-"""TP2 query-local experiments: tiled terminal rescore and union-free paths.
-
-The original QueryFallbackPath remains an independent benchmark control.
-All variants retain complete validated candidate lists, the same seed scores,
-the same compact packet width, and bucketed dense fallback when required.
-"""
+"""TP2 query-local fused short-list, tiled long-list and dense rescue."""
 import torch
 import torch.nn.functional as F
 import triton as tr
 import triton.language as tl
 
-from lighthead.bounds.screening.kernels import union_compact
+from lighthead.integration.defaults import TP2_QUERY_MODES
+from .path import LocalPath
 from .wire import wire_dtype
-from .query_fallback import (
-    QueryFallbackPath, _emit, _union_packet, _dense_packet, _plan_primary,
-    _plan_sparse, buckets,
-)
+from .query_fallback import _emit, _dense_packet, _plan_sparse, buckets
 
 
 @tr.jit
@@ -140,11 +133,16 @@ def _finish_query(Packet,Force,Count,Terminal,RowBad,Route,Stats, M:tl.constexpr
     tl.store(Stats+7,tl.load(Stats+7)+tl.sum(active.to(tl.int64),0))
 
 
-class OptimizedQueryFallbackPath(QueryFallbackPath):
-    def __init__(self,*args,query_mode,profile=False,seed_mode='native',**kwargs):
-        if query_mode not in ('hybrid_tiled','direct_tiled','direct_fused','direct_fused_global'):
+class OptimizedQueryFallbackPath(LocalPath):
+    def __init__(self,head,x,native,cap,seed_count,stock,*,rank,dynamic,query_mode,profile=False,seed_mode='native'):
+        if query_mode not in TP2_QUERY_MODES:
             raise ValueError('unknown optimized query path')
-        super().__init__(*args,profile=profile,**kwargs)
+        super().__init__(head,x,native,cap,seed_count,stock,rank=rank,
+                         packet_width=seed_count,graph=False,dynamic=dynamic)
+        self.fixed_k=torch.full((self.m,),head.sample_k,device=x.device,dtype=torch.int32)
+        self.rescue_cap=min(self.n,max(512,seed_count))
+        self.row_fallback=True
+        self.query_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(4)] if profile else None
         if seed_mode not in ('native','rowwise','rowwise_splitk'):raise ValueError('unknown seed projection')
         self.seed_mode=seed_mode
         self.seed_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(3)] if profile else None
@@ -154,10 +152,7 @@ class OptimizedQueryFallbackPath(QueryFallbackPath):
             raise ValueError('global threshold currently requires fixed requests and native seed')
         self.threshold_group=None
         self.head_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if profile else None
-        self.optimized_query=True
-        self.direct=query_mode.startswith('direct_')
-        self.no_union_count=torch.full((1,),-1,device=self.x.device,dtype=torch.int32) if self.direct else None
-        self.fused=query_mode in ('direct_fused','direct_fused_global')
+        self.no_union_count=torch.full((1,),-1,device=self.x.device,dtype=torch.int32)
         # Fixed design parameters, not an autotune. Limit the live tile
         # to <=16K FP32 elements for usual hidden dimensions.
         bd=tr.next_power_of_2(self.d)
@@ -174,7 +169,7 @@ class OptimizedQueryFallbackPath(QueryFallbackPath):
         share_cutoff(t,bad,self.force,self.threshold_group)
 
     def execute(self,if_body,warm=False):
-        h,x,m,n,c=self.head,self.x,self.m,self.n,self.cap
+        h,x,m,n=self.head,self.x,self.m,self.n
         w=self.packet_cap;dev=x.device
         k=self.runtime_k if self.dynamic else self.fixed_k
         s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,rowwise=True,
@@ -186,37 +181,20 @@ class OptimizedQueryFallbackPath(QueryFallbackPath):
         packet=torch.zeros((m,w+1),device=dev,dtype=torch.int64)
         mb=tr.next_power_of_2(m);bd=tr.next_power_of_2(self.d)
         rc=self.rescue_cap
-        # For direct variants no full-vocabulary mask walk to create a
-        # union, no union buffer, and no second native union GEMM.
+        # Query-local rescore skips the vocabulary-wide union.
         if self.union_events:self.union_events[0].record()
-        if self.direct:
-            ct=self.no_union_count
-        else:
-            ids=torch.empty(c,device=dev,dtype=torch.int32)
-            ct=torch.zeros(1,device=dev,dtype=torch.int32)
-            ub=torch.zeros_like(ct)
-            vb=min(64,4096//mb) if m>16 else 256
-            union_compact[(tr.cdiv(n,vb),)](s['mask'],ids,ct,ub,n,m,mb,c,vb,row_bad,0,num_warps=4)
+        ct=self.no_union_count
         self.packed_count=ct
         if self.union_events:self.union_events[1].record()
         if self.query_events:self.query_events[0].record()
-        if not self.direct:
-            def primary():
-                z=h.native_linear(x,self.gather(ids,ct,c,ub))
-                _union_packet[(m,)](ids,ct,z,s['mask'],row_bad,ub,k,packet,n,c,w,self.rank,tr.next_power_of_2(c),DT=wire_dtype(x.dtype),num_warps=4)
-            flag=torch.empty((),device=dev,dtype=torch.bool)
-            _plan_primary[(1,)](ct,ub,self.force,flag,c,num_warps=1)
-            if_body(flag,primary)
         if self.query_events:self.query_events[1].record()
 
-        # Fused short-list direct path. Its main workload is zero to a few
-        # nonseed candidates; long or invalid rows remain unresolved.
-        if self.fused:
-            t=self.short_tile
-            _fused_short[(m,)](x,h.w,s['seed'],s['seed_values'],s['terminal_ids'],
-                s['mask'],s['terminal'],row_bad,k,self.force,packet,n,self.d,
-                self.seed_count,rc,w,self.rank,bd,t,tr.next_power_of_2(self.seed_count+t),DT=wire_dtype(x.dtype),
-                num_warps=8 if bd*t>=8192 else 4,enable_fp_fusion=False)
+        # Short lists fuse dot products and packet construction.
+        t=self.short_tile
+        _fused_short[(m,)](x,h.w,s['seed'],s['seed_values'],s['terminal_ids'],
+            s['mask'],s['terminal'],row_bad,k,self.force,packet,n,self.d,
+            self.seed_count,rc,w,self.rank,bd,t,tr.next_power_of_2(self.seed_count+t),DT=wire_dtype(x.dtype),
+            num_warps=8 if bd*t>=8192 else 4,enable_fp_fusion=False)
 
         def tiled():
             # Seed scores already exist. Store ONLY nonseed results and

@@ -3,11 +3,7 @@ import runpy
 import sys
 
 EXPERIMENTS = {
-    'segments': ('lighthead.research.segmented.run', 'Residual plane count and segmentation policies.'),
-    'scale': ('lighthead.research.objectives.run', 'Quantization objectives, signed range, Hölder diagnostics.'),
-    'joint': ('lighthead.research.joint.run', 'Joint fitting, norm exponent and channel-order sweep.'),
     'bounds': ('lighthead.research.metadata.run', 'Directed interval, capacity, Head and sampler audit.'),
-    'sensitivity': ('lighthead.integration.vllm.sensitivity', 'Unrefined INT5 accuracy sensitivity.'),
 }
 
 def main():

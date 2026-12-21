@@ -41,7 +41,6 @@ class CollectiveHeadGraph:
         sampler.packet=self.rank_major;sampler.sync_rank_major=True
         if self.dynamic:path.runtime_k=sampler.K
         self.query_fallback=getattr(path,'row_fallback',False)
-        self.optimized_query=getattr(path,'optimized_query',False)
         self.readback=torch.empty(8 if self.query_fallback else 4,device=dev,dtype=torch.int32)
         self.graph=torch.cuda.CUDAGraph()
         self.events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if profile else None
@@ -72,17 +71,14 @@ class CollectiveHeadGraph:
         # Decode directly in rank-major layout: no transpose or packet copy.
         s.execute_deferred(if_body)
         if self.events:self.events[4].record()
-        if self.optimized_query:
+        if self.query_fallback:
             from .sync_kernels import query_decision
             query_decision(s.sync_ready,s.route,p.route,p.packed_count,s.row_kind,s.query_sampler_retry,self.readback)
         else:
             decision(s.sync_ready,s.route,p.route,p.packed_count,self.readback)
-            if self.query_fallback:
-                from .sync_kernels import query_counts
-                query_counts(s.row_kind,s.query_sampler_retry,self.readback)
         if self.events:
             self.events[5].record()
-            if self.optimized_query:
+            if self.query_fallback:
                 # One tiny diagnostic reduction after the timed graph span.
                 from .global_threshold import candidate_summary
                 self.candidate_counts=candidate_summary(self.path.state)
@@ -115,19 +111,18 @@ class CollectiveHeadGraph:
             if self.events:
                 qe=self.path.query_events
                 self.last_profile.update({name:a.elapsed_time(b)*1000 for name,a,b in zip(('query_primary_gpu','query_sparse_rescue_gpu','query_dense_fallback_gpu'),qe,qe[1:])})
-                if self.optimized_query:
-                    a,b=self.path.union_events
-                    self.last_profile['query_union_gpu']=a.elapsed_time(b)*1000
-                    sa,sb,sc=self.path.seed_events
-                    self.last_profile.update(seed_projection_gpu=sa.elapsed_time(sb)*1000,seed_interval_gpu=sb.elapsed_time(sc)*1000,seed_total_gpu=sa.elapsed_time(sc)*1000)
-                    ha,hb,hc,hd,he,hf=self.path.head_events
-                    self.last_profile.update(coarse_gpu=ha.elapsed_time(hb)*1000,seed_preparation_gpu=hb.elapsed_time(sa)*1000,
-                        threshold_gpu=sc.elapsed_time(hc)*1000,initial_screen_gpu=hc.elapsed_time(hd)*1000,
-                        refinement_gpu=hd.elapsed_time(he)*1000,validate_gpu=he.elapsed_time(hf)*1000)
-                    cs=self.candidate_counts.tolist()
-                    for i,stage in enumerate(('initial','refine1','refine2','refine3')):
-                        self.last_profile['candidate_'+stage+'_mean_count']=cs[2*i]/self.m
-                        self.last_profile['candidate_'+stage+'_max_count']=cs[2*i+1]
+                a,b=self.path.union_events
+                self.last_profile['query_union_gpu']=a.elapsed_time(b)*1000
+                sa,sb,sc=self.path.seed_events
+                self.last_profile.update(seed_projection_gpu=sa.elapsed_time(sb)*1000,seed_interval_gpu=sb.elapsed_time(sc)*1000,seed_total_gpu=sa.elapsed_time(sc)*1000)
+                ha,hb,hc,hd,he,hf=self.path.head_events
+                self.last_profile.update(coarse_gpu=ha.elapsed_time(hb)*1000,seed_preparation_gpu=hb.elapsed_time(sa)*1000,
+                    threshold_gpu=sc.elapsed_time(hc)*1000,initial_screen_gpu=hc.elapsed_time(hd)*1000,
+                    refinement_gpu=hd.elapsed_time(he)*1000,validate_gpu=he.elapsed_time(hf)*1000)
+                cs=self.candidate_counts.tolist()
+                for i,stage in enumerate(('initial','refine1','refine2','refine3')):
+                    self.last_profile['candidate_'+stage+'_mean_count']=cs[2*i]/self.m
+                    self.last_profile['candidate_'+stage+'_max_count']=cs[2*i+1]
             self.last_row_counts=result[4:]
             return result[:4]
         return result

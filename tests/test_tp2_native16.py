@@ -18,7 +18,7 @@ class KernelSignatureContract(unittest.TestCase):
         kernels={d.name:(name,d) for name,tree in modules.items() for d in tree.body
                  if isinstance(d,ast.FunctionDef) and any(isinstance(dec,ast.Attribute) and dec.attr=='jit'
                                                         for dec in d.decorator_list)}
-        launches=0
+        launches=set()
         for name,tree in modules.items():
             for node in ast.walk(tree):
                 if not isinstance(node,ast.Call):continue
@@ -29,14 +29,14 @@ class KernelSignatureContract(unittest.TestCase):
                 keywords={k.arg for k in node.keywords}
                 with self.subTest(file=name,line=node.lineno,kernel=callee.id):
                     if 'DT' in keywords:
-                        launches+=1
+                        launches.add(callee.id)
                         self.assertIn('DT',args)
                     if not any(isinstance(a,ast.Starred) for a in node.args):
                         self.assertLessEqual(len(node.args),len(args))
                     if 'DT' in args:
                         self.assertTrue('DT' in keywords or len(node.args)>args.index('DT'),
                                         'native dtype missing at kernel call')
-        self.assertGreaterEqual(launches,10)
+        self.assertTrue({'_fused_short','_tiled_packet','_dense_packet'} <= launches)
         for name,d in kernels.values():
             with self.subTest(file=name,kernel=d.name):
                 if any(isinstance(n,ast.Name) and n.id=='DT' and isinstance(n.ctx,ast.Load)

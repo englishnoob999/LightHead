@@ -23,9 +23,10 @@ supported on the ordinary progressive route.
 | `LIGHTHEAD_TP2_CAPACITY_POLICY` | `reference` | `--tp2-capacity-policy reference` or `adaptive` |
 | `LIGHTHEAD_TP2_CAPACITY` | 0 (automatic) | `--tp2-capacity N` |
 
-The historical boolean-only flag `--tp2-query-fallback` (or
-`LIGHTHEAD_TP2_QUERY_FALLBACK=1` without an explicit mode) selects
-`legacy`. Omit both flags for the optimized defaults.
+The explicit query fallback flag enables the default query mode.
+For rowwise seed projections, the default is `direct_fused`.
+The historical `legacy`, `hybrid_tiled` and `direct_tiled` query modes
+were retired. Use `--no-tp2-query-fallback` for the batch fallback control.
 
 The automatic reference capacity is 256 for a one-request engine and
 1024 for larger engines; the alternative adaptive policy uses 256/512/1024.
@@ -38,11 +39,11 @@ value-top-k and actual sampling agreement needs same-state testing.
 
 ## Query-local rescore
 
-The legacy query route runs progressive seed and residual screening with
-per-query validity flags, compacts the union of valid rows, and uses the
-qualified native union GEMM when capacity permits. It then independently
-rescues unresolved queries with at most 512 total candidates using indexed
-16-bit weights, FP32 reduction and native output rounding.
+Query-local rescore runs progressive seed and residual screening with
+per-query validity flags. It independently rescores existing candidate lists
+with at most 512 total candidates using indexed native 16-bit weights and
+FP32 reduction. Short lists use fused rescore and packing, and longer lists
+use tiled rescore and packing.
 
 Queries still unresolved are packed into fixed buckets (1, 2, 4, …, M),
 projected against the full local vocabulary shard, and reduced to local
@@ -55,9 +56,6 @@ For dynamic requests, effective K above seed_count uses stock.
 | Matrix arm | Query mode | Union | Nonseed rescore |
 |---|---|---|---|
 | progressive | none | yes | qualified union GEMM; entire batch fallback |
-| progressive_query_fallback | legacy | yes | previous scalar candidate rescue |
-| progressive_query_hybrid_tiled | hybrid_tiled | yes | 4-candidate FP32-reduction tile on unresolved rows |
-| progressive_query_direct_tiled | direct_tiled | **no** | same tile, all valid queries |
 | progressive_query_direct_fused | direct_fused | **no** | fused short list, tiled for longer lists |
 | progressive_query_direct_fused_global | direct_fused_global | **no** | fused/tiled rescore with global seed cutoff |
 
@@ -87,7 +85,7 @@ The `direct_fused_global` mode builds on `direct_fused` and adds the
 python scripts/benchmark_refinement.py \
   --model InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
   --tp 2 --tp2-query-optimize \
-  --tp2-query-modes legacy hybrid_tiled direct_tiled direct_fused direct_fused_global \
+  --tp2-query-modes direct_fused direct_fused_global \
   --batch-sizes 1 2 4 8 16 32 64 --max-model-len 1024 \
   --input-len 128 --output-len 512 --waves 2 \
   --stock-repeats 1 --speed-repeats 1 --assume-rn \
@@ -95,7 +93,7 @@ python scripts/benchmark_refinement.py \
 ```
 
 The original progressive control is included. Use
-`--tp2-query-fallback-only` for two-arm progressive versus legacy query
+`--tp2-query-fallback-only` for two-arm batch fallback versus direct_fused query
 comparison. For a single arm with `benchmark_speed.py`, specify
 `--tp2-query-fallback --tp2-query-mode MODE`.
 
@@ -156,8 +154,7 @@ the native GEMM uses Tensor Cores while these experimental kernels use
 FP32 reductions.
 
 The rowwise variants are experimental TP2-only FP16 progressive query fallback
-ablations with hybrid_tiled, direct_tiled, or direct_fused final rescore. TP1
-and the legacy implementation remain unchanged. The existing qualification
+ablations with direct_fused final rescore. The existing qualification
 and seed geometry checks still apply; no new autotune is introduced.
 
 ### Seed comparison
@@ -174,8 +171,7 @@ python scripts/benchmark_refinement.py \
 Arms: progressive, progressive_query_direct_fused (native seed),
 progressive_query_direct_fused_seed_rowwise, and
 progressive_query_direct_fused_seed_rowwise_splitk.
-Use `--tp2-seed-query-mode direct_tiled` (or hybrid_tiled) to hold a different
-final rescore fixed. The CSV includes `tp2_seed_mode`,
+The CSV includes `tp2_seed_mode`,
 `gain_vs_native_seed_pct` for like-for-like query modes, the existing
 candidate/coverage diagnostics, and stock/token-match status. Mismatches
 remain visible even when the comparison exits nonzero.
