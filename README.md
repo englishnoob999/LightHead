@@ -69,9 +69,6 @@ USE_LIGHTHEAD=1 \
 FP16 acceleration supports TP=1 and TP=2. For experimental BF16 at TP=1,
 larger batch shapes, and model compatibility, see the [serving guide](docs/PLUGIN.md).
 
-Ordinary TP2 serving defaults to fused per-query rescore (`direct_fused`)
-with native seed GEMM. See [TP2 settings](docs/research/TP2.md#current-defaults).
-
 ### Speculative decoding with EAGLE-3
 
 This example enables LightHead on the target and draft heads at TP=1.
