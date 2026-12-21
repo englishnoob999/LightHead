@@ -205,7 +205,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,False,prune_bounds,ActualM=actual_m,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),ActualM=actual_m,num_warps=4)
         if profile:profile.mark('validate_end')
-        result=dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        result=dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
         if profile:result['counts']=counts
         return result
 

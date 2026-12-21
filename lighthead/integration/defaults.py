@@ -6,7 +6,17 @@ REFINEMENTS=3
 DEFAULT_MAX_M=16
 
 
+TP1_RESCORE_MODES=('native','direct_fused')
 TP2_QUERY_MODES=('direct_fused','direct_fused_global')
+
+
+def validate_tp1_rescore(mode, *, tp, performance=True, speculative=False, split_bits=None, dtype=None):
+    if mode not in TP1_RESCORE_MODES:
+        raise ValueError('TP1 rescore mode must be native or direct_fused')
+    if mode=='direct_fused' and (tp!=1 or not performance or speculative or split_bits is not None
+                                  or dtype not in (None,'auto','half','float16','torch.float16')):
+        raise ValueError('TP1 direct_fused requires ordinary progressive FP16 performance mode')
+    return mode
 
 
 def tp2_query_defaults(tp, *, performance=True, speculative=False, split_bits=None,

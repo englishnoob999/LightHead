@@ -276,6 +276,38 @@ CUDA_VISIBLE_DEVICES=0 python scripts/verify_same_state.py \
   --out runs/moe_tp1_query_rescue_accuracy --assume-rn
 ```
 
+### Experimental direct fused rescore
+
+TP1 performance mode defaults to native union GEMM. Opt in to direct fused
+rescore with `--tp1-rescore-mode direct_fused` or
+`LIGHTHEAD_TP1_RESCORE_MODE=direct_fused` for ordinary FP16 progressive
+serving. Short candidate lists fuse terminal dot products and compact
+output. Longer lists are tiled; all candidates and cutoff ties are kept.
+The original native seed GEMM and sampler are reused. An invalid or
+over-capacity list triggers the existing full-batch Stock fallback.
+
+Compare both modes on identical workloads (one GPU):
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_refinement.py \
+  --model JunHowie/Qwen3-8B-GPTQ-Int4 --tp 1 --tp1-rescore-optimize \
+  --batch-sizes 1 16 32 64 --waves 2 --output-len 128 \
+  --stock-repeats 2 --speed-repeats 2 --assume-rn \
+  --out runs/tp1_direct_fused
+
+CUDA_VISIBLE_DEVICES=0 python scripts/verify_same_state.py \
+  --from-run runs/tp1_direct_fused/progressive_direct_fused \
+  --out runs/tp1_direct_fused_shadow --assume-rn
+```
+
+FP32 reductions may round differently from the native GEMM. Check
+same-state token agreement before choosing this experimental mode. The
+matrix reports `mean_max_query_candidates` for direct rescore in place
+of the packed union metric. In profile runs, `rescore_gpu` includes the
+fused or tiled projection and `max_query_candidates_count` records the
+maximum row width. Use performance-mode verification without
+`--audit-head` for this experiment.
+
 ## Coarse screening pilot
 
 To diagnose excessive Gemma 4 (or other TP1) candidate unions, pass

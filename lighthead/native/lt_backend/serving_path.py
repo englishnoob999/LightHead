@@ -33,7 +33,7 @@ def candidate_argmax(Keys, Values, Targets, Tokens, Bad, N:tl.constexpr,
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -41,6 +41,9 @@ class DynamicServingPath(DynamicCapacityPath):
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
         if not self.active_caps:raise ValueError('no enabled capacity')
+        self.direct_fused=bool(direct_fused)
+        if self.direct_fused and (len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16 or greedy_logits):
+            raise ValueError('TP1 direct fused requires a fixed-capacity qualified FP16 sampling path')
         self.capmax=max(self.active_caps);m=x.shape[0];n=head.n;dev=x.device
         self.legacy=True;self.head_only=False
         self.greedy_logits = greedy_logits
@@ -97,48 +100,52 @@ class DynamicServingPath(DynamicCapacityPath):
         self.route.zero_();self.used_capacity.zero_()
         if samp is not None:
             samp.route.zero_();samp.reason.fill_(3)
-        ui=torch.empty(capmax,device=dev,dtype=torch.int32);uc=torch.zeros(1,device=dev,dtype=torch.int32)
-        if m==1:pack_final[(tr.cdiv(capmax,128),)](s['seed'],s['terminal_lists'][0],s['terminal'],s['mask'],ui,uc,bad,n,self.seed_count,capmax,128,num_warps=4)
+        if self.direct_fused:
+            from .direct_rescore import execute_direct
+            uc=execute_direct(self,s,bad,if_body)
         else:
-            row_tile=tr.next_power_of_2(m);vocab_tile=min(64,4096//row_tile) if m>16 else 256
-            union_compact[(tr.cdiv(n,vocab_tile),)](s['mask'],ui,uc,bad,n,m,row_tile,capmax,vocab_tile,ActualM=self.active_m,num_warps=4)
-        self.packed_ids=ui;self.packed_count=uc
-        flags=torch.empty(len(self.active_caps),device=dev,dtype=torch.bool)
-        plan[(1,)](uc,s['ok'],self.force,bad,self.enabled,flags,n,tuple(self.active_caps),num_warps=1)
-        # All GPU conditions are flat, not nested CUDA conditional graphs.
-        for i,c in enumerate(self.active_caps):
-            def head_branch(c=c):
-                keys=self._keys[c];valsout=self._values[c]
-                if m==1 and self.policy=='qualified':
-                    vals=h.native_linear(x,self.gather(s['terminal_lists'][0],s['terminal'],c,bad))
-                    pack_m1[(tr.cdiv(c,128),)](s['seed'],s['seed_values'],s['terminal_lists'][0],s['terminal'],vals,keys,valsout,bad,n,self.seed_count,c,c,128,num_warps=4)
-                else:
-                    vals=h.native_linear(x,self.gather(ui,uc,c,bad))
-                    if self.policy=='interval':native_rows[(c,m)](x,h.w,h.wn,s['hn'],ui,uc,s['mask'],vals,bad,bad,bad,n,self.d,c,h.acc,tr.next_power_of_2(self.d),False,True,ActualM=self.active_m,num_warps=4,enable_fp_fusion=False)
-                    pack_union[(tr.cdiv(c,128),m)](ui,uc,vals,s['mask'],keys,valsout,bad,n,c,c,128,ActualM=self.active_m,num_warps=4)
-                self.route.fill_(1);self.used_capacity[0].fill_(c)
-                if self.draft_targets is not None:
-                    candidate_argmax[(m,)](
-                        keys, valsout, self.draft_targets, self.draft_tokens, bad,
-                        n, c, tr.next_power_of_2(c), True, num_warps=4,
-                    )
-                    return
-                if self.greedy_target:
-                    candidate_argmax[(m,)](
-                        keys, valsout, None, self.target_tokens, bad,
-                        n, c, tr.next_power_of_2(c), False, num_warps=4,
-                    )
-                    return
-                if self.greedy_logits:
-                    # Candidate screening retains every possible maximum, including ties.
-                    self.y.fill_(-torch.inf)
-                    sk.scatter[(tr.cdiv(c,128),m)](keys,valsout,self.y,n,c,128,num_warps=4)
-                    return
-                if len(self.active_caps)==1:return # use original one-cap sampler below
-                q=self.samplers[c];q.scaled.copy_(softcap.compact(valsout,keys,n) if softcap is not None else valsout)
-                # A pack failure never reaches the compact sampler as a valid head.
-                q.certify_and_draw(keys,(bad[0]==0).reshape(()))
-            if_body(flags[i],head_branch)
+            ui=torch.empty(capmax,device=dev,dtype=torch.int32);uc=torch.zeros(1,device=dev,dtype=torch.int32)
+            if m==1:pack_final[(tr.cdiv(capmax,128),)](s['seed'],s['terminal_lists'][0],s['terminal'],s['mask'],ui,uc,bad,n,self.seed_count,capmax,128,num_warps=4)
+            else:
+                row_tile=tr.next_power_of_2(m);vocab_tile=min(64,4096//row_tile) if m>16 else 256
+                union_compact[(tr.cdiv(n,vocab_tile),)](s['mask'],ui,uc,bad,n,m,row_tile,capmax,vocab_tile,ActualM=self.active_m,num_warps=4)
+            self.packed_ids=ui;self.packed_count=uc
+            flags=torch.empty(len(self.active_caps),device=dev,dtype=torch.bool)
+            plan[(1,)](uc,s['ok'],self.force,bad,self.enabled,flags,n,tuple(self.active_caps),num_warps=1)
+            # All GPU conditions are flat, not nested CUDA conditional graphs.
+            for i,c in enumerate(self.active_caps):
+                def head_branch(c=c):
+                    keys=self._keys[c];valsout=self._values[c]
+                    if m==1 and self.policy=='qualified':
+                        vals=h.native_linear(x,self.gather(s['terminal_lists'][0],s['terminal'],c,bad))
+                        pack_m1[(tr.cdiv(c,128),)](s['seed'],s['seed_values'],s['terminal_lists'][0],s['terminal'],vals,keys,valsout,bad,n,self.seed_count,c,c,128,num_warps=4)
+                    else:
+                        vals=h.native_linear(x,self.gather(ui,uc,c,bad))
+                        if self.policy=='interval':native_rows[(c,m)](x,h.w,h.wn,s['hn'],ui,uc,s['mask'],vals,bad,bad,bad,n,self.d,c,h.acc,tr.next_power_of_2(self.d),False,True,ActualM=self.active_m,num_warps=4,enable_fp_fusion=False)
+                        pack_union[(tr.cdiv(c,128),m)](ui,uc,vals,s['mask'],keys,valsout,bad,n,c,c,128,ActualM=self.active_m,num_warps=4)
+                    self.route.fill_(1);self.used_capacity[0].fill_(c)
+                    if self.draft_targets is not None:
+                        candidate_argmax[(m,)](
+                            keys, valsout, self.draft_targets, self.draft_tokens, bad,
+                            n, c, tr.next_power_of_2(c), True, num_warps=4,
+                        )
+                        return
+                    if self.greedy_target:
+                        candidate_argmax[(m,)](
+                            keys, valsout, None, self.target_tokens, bad,
+                            n, c, tr.next_power_of_2(c), False, num_warps=4,
+                        )
+                        return
+                    if self.greedy_logits:
+                        # Candidate screening retains every possible maximum, including ties.
+                        self.y.fill_(-torch.inf)
+                        sk.scatter[(tr.cdiv(c,128),m)](keys,valsout,self.y,n,c,128,num_warps=4)
+                        return
+                    if len(self.active_caps)==1:return # use original one-cap sampler below
+                    q=self.samplers[c];q.scaled.copy_(softcap.compact(valsout,keys,n) if softcap is not None else valsout)
+                    # A pack failure never reaches the compact sampler as a valid head.
+                    q.certify_and_draw(keys,(bad[0]==0).reshape(()))
+                if_body(flags[i],head_branch)
         def fallback():
             if self.draft_targets is not None:
                 self.draft_tokens.copy_(self.stock_draft_tokens(x))

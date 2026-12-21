@@ -89,6 +89,7 @@ def summarize(folder, c, repeat):
                   missing_fast_ms=';'.join(map(str, missing_ms)), rank_disagreements=rank_bad,
                   accounting_or_api_bad=accounting_bad)
     result['rescore_backend']=z.get('rescore_backend','lt')
+    if tp==1:result['tp1_rescore_mode']=z.get('tp1_rescore_mode','native')
     result['workspace']=z.get('workspace','private')
     result['graph_memory']=z.get('graph_memory','legacy')
     result['lighthead_mode']=z.get('lighthead_mode','performance')

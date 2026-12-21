@@ -92,7 +92,7 @@ def collect(root,arm,baseline):
         if ref is not None and query_mode in ('direct_fused','direct_fused_global') and seed_mode=='native':
             if query_mode=='direct_fused':ref['direct_fused_rate']=mean
             direct_ref=ref.get('direct_fused_rate')
-        rows.append(dict(variant=arm,tp2_query_mode=query_mode,tp2_seed_mode=seed_mode,tp=len(diagnostics) if isinstance(diagnostics,list) else 1,c=c,speed_repeats=len(rates),stock_mean_tok_s=statistics.mean(stock_rates),
+        rows.append(dict(variant=arm,tp1_rescore_mode=z.get('tp1_rescore_mode','native') if not isinstance(diagnostics,list) else None,tp2_query_mode=query_mode,tp2_seed_mode=seed_mode,tp=len(diagnostics) if isinstance(diagnostics,list) else 1,c=c,speed_repeats=len(rates),stock_mean_tok_s=statistics.mean(stock_rates),
             mean_tok_s=mean,median_tok_s=statistics.median(rates),min_tok_s=min(rates),max_tok_s=max(rates),
             gain_vs_progressive_pct=100*(mean/ref['mean']-1) if ref is not None else None,
             gain_vs_direct_fused_pct=100*(mean/direct_ref-1) if direct_ref is not None else None,
@@ -103,7 +103,8 @@ def collect(root,arm,baseline):
             dense_head_pct_of_attempted=100*(dense+full)/attempts if attempts else None,unattempted_tokens=total-attempts,
             attempted_tokens=attempts,compact_fast_tokens=fast,total_tokens=total,
             primary_rows=primary,sparse_rescue_rows=rescue,dense_fallback_rows=dense,full_stock_rows=full,compact_sampler_rescue_rows=sampler_retry,
-            mean_packed_union=union_sum/union_steps if union_steps else None,
+            mean_packed_union=union_sum/union_steps if union_steps and z.get('tp1_rescore_mode')!='direct_fused' else None,
+            mean_max_query_candidates=union_sum/union_steps if union_steps and z.get('tp1_rescore_mode')=='direct_fused' else None,
             rank_local_fused_rows=local_fused if local_head_rows else None,rank_local_tiled_rows=local_tiled if local_head_rows else None,
             mean_terminal_nonseed=local_terminal/local_terminal_valid if local_terminal_valid else None,
             rank_local_fused_pct=100*local_fused/local_head_rows if local_head_rows else None,
@@ -119,6 +120,7 @@ def main():
     p.add_argument('--tp',type=int,choices=[1,2],default=1)
     p.add_argument('--batch-sizes',nargs='+',type=int,default=[1,2,4,8,16,32,64])
     p.add_argument('--high-bits',nargs='+',type=int,choices=range(3,9),default=[5,6,7,8],help='8 = direct INT8, no refinement')
+    p.add_argument('--tp1-rescore-optimize',action='store_true',help='Compare TP1 native union and experimental direct fused rescore')
     p.add_argument('--tp2-query-optimize',action='store_true',help='Compare the two TP2 query rescore modes with the batch fallback')
     p.add_argument('--tp2-query-modes',nargs='+',choices=['direct_fused','direct_fused_global'],help='Select query variants for --tp2-query-optimize')
     p.add_argument('--tp2-seed-optimize',action='store_true',help='Compare native gathered seed GEMM with rowwise and split-K seed projections (TP2)')
@@ -144,9 +146,10 @@ def main():
     a=p.parse_args()
     if a.tp2_query_modes and not a.tp2_query_optimize:p.error('--tp2-query-modes requires --tp2-query-optimize')
     if (a.tp2_seed_query_mode or a.tp2_seed_modes) and not a.tp2_seed_optimize:p.error('seed settings require --tp2-seed-optimize')
-    matrix_count=sum((a.tp2_query_fallback_only,a.tp2_query_optimize,a.tp2_seed_optimize))
+    matrix_count=sum((a.tp1_rescore_optimize,a.tp2_query_fallback_only,a.tp2_query_optimize,a.tp2_seed_optimize))
     if matrix_count>1:p.error('choose one query/seed matrix option')
-    if matrix_count and (a.tp!=2 or a.audit):p.error('query/seed matrix requires TP2 and no strict head audit')
+    if a.tp1_rescore_optimize and (a.tp!=1 or a.audit):p.error('TP1 rescore matrix requires TP1 without strict head audit')
+    if matrix_count and not a.tp1_rescore_optimize and (a.tp!=2 or a.audit):p.error('query/seed matrix requires TP2 and no strict head audit')
     bs=sorted(set(a.batch_sizes));maximum=max(bs)
     if not 1<=min(bs)<=maximum<=64 or not 1<=a.sample_k<=a.seed_count<=256 or maximum*a.seed_count>2048:
         p.error('invalid batch/seed geometry')
@@ -165,7 +168,8 @@ def main():
     for k in ('input_len','output_len','max_model_len','waves','stock_repeats','speed_repeats','seed','seed_count','sample_k','top_p','temperature','linear_backend','gpu_memory_utilization','kv_cache_memory_bytes','tp2_capacity_policy','tp2_capacity'):
         common+=['--'+k.replace('_','-'),str(getattr(a,k))]
     if a.workspace is not None:common+=['--workspace',a.workspace]
-    arms=[('progressive',['--no-tp2-query-fallback'] if matrix_count else [])]
+    arms=[('progressive',['--no-tp2-query-fallback'] if matrix_count and a.tp==2 else [])]
+    if a.tp1_rescore_optimize:arms.append(('progressive_direct_fused',['--tp1-rescore-mode','direct_fused']))
     if a.tp2_query_fallback_only:arms.append(('progressive_query_direct_fused',['--tp2-query-fallback','--tp2-query-mode','direct_fused']))
     if a.tp2_query_optimize:
         modes=list(dict.fromkeys(a.tp2_query_modes or ['direct_fused','direct_fused_global']))

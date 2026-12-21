@@ -48,11 +48,14 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
 
 
 class DynamicCapacityPath(ProgressiveSamplingPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False):
         self.policy=policy;self.layout=layout
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
         if not self.active_caps:raise ValueError('no enabled capacity')
+        self.direct_fused=bool(direct_fused)
+        if self.direct_fused and (len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16):
+            raise ValueError('TP1 direct fused requires a fixed-capacity qualified FP16 path')
         self.profile_timer=None
         if profile:
             if len(self.active_caps)!=1 or not graph:raise ValueError('TP1 profiling requires a fixed-capacity graph')
@@ -148,34 +151,39 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         s=h.candidates(x,self.seed_cap,self.seed_count,**candidate_options)
         self.state=s;bad=s['bad'].clone();self.bad=bad
         self.route.zero_();self.used_capacity.zero_();samp.route.zero_();samp.reason.fill_(3)
-        ui=torch.empty(capmax,device=dev,dtype=torch.int32);uc=torch.zeros(1,device=dev,dtype=torch.int32)
-        if m==1:pack_final[(tr.cdiv(capmax,128),)](s['seed'],s['terminal_lists'][0],s['terminal'],s['mask'],ui,uc,bad,n,self.seed_count,capmax,128,num_warps=4)
-        else:union_compact[(tr.cdiv(n,256 if m<=16 else 64),)](s['mask'],ui,uc,bad,n,m,tr.next_power_of_2(m),capmax,256 if m<=16 else 64,ActualM=self.active_m,num_warps=4)
-        self.packed_ids=ui;self.packed_count=uc
-        flags=torch.empty(len(self.active_caps),device=dev,dtype=torch.bool)
-        plan[(1,)](uc,s['ok'],self.force,bad,self.enabled,flags,n,tuple(self.active_caps),num_warps=1)
-        # All GPU conditions are flat, not nested CUDA conditional graphs.
-        if profile:profile.mark('union_end')
-        for i,c in enumerate(self.active_caps):
-            def head_branch(c=c):
-                keys=self._keys[c];valsout=self._values[c]
-                if m==1 and self.policy=='qualified':
-                    vals=h.native_linear(x,self.gather(s['terminal_lists'][0],s['terminal'],c,bad))
-                    pack_m1[(tr.cdiv(c,128),)](s['seed'],s['seed_values'],s['terminal_lists'][0],s['terminal'],vals,keys,valsout,bad,n,self.seed_count,c,c,128,num_warps=4)
-                else:
-                    vals=h.native_linear(x,self.gather(ui,uc,c,bad))
-                    if self.policy=='interval':native_rows[(c,m)](x,h.w,h.wn,s['hn'],ui,uc,s['mask'],vals,bad,bad,bad,n,self.d,c,h.acc,tr.next_power_of_2(self.d),False,True,ActualM=self.active_m,num_warps=4,enable_fp_fusion=False)
-                    pack_union[(tr.cdiv(c,128),m)](ui,uc,vals,s['mask'],keys,valsout,bad,n,c,c,128,ActualM=self.active_m,num_warps=4)
-                self.route.fill_(1);self.used_capacity[0].fill_(c)
-                if len(self.active_caps)==1:return # use original one-cap sampler below
-                q=self.samplers[c];q.scaled.copy_(softcap.compact(valsout,keys,n) if softcap is not None else valsout)
-                if q.temp!=1.:apply_temperature(q.scaled,q.mapping,q.temperature)
-                b=tr.next_power_of_2(c)
-                # A pack failure never reaches the compact sampler as a valid head.
-                good=(bad[0]==0).reshape(())
-                certify_rows[(m,)](q.scaled,keys,good,q.force,q.threshold,q.good,q.reason,c,n,q.k,q.p,fp32(1.-q.p),b,num_warps=4,enable_fp_fusion=False)
-                sample_rows[(m,)](q.scaled,keys,q.threshold,q.good,q.mapping,q.seeds,q.pos,q.token,c,n,b,q.fp64,num_warps=4)
-            if_body(flags[i],head_branch)
+        if self.direct_fused:
+            from .direct_rescore import execute_direct
+            if profile:profile.mark('union_end')
+            uc=execute_direct(self,s,bad,if_body)
+        else:
+            ui=torch.empty(capmax,device=dev,dtype=torch.int32);uc=torch.zeros(1,device=dev,dtype=torch.int32)
+            if m==1:pack_final[(tr.cdiv(capmax,128),)](s['seed'],s['terminal_lists'][0],s['terminal'],s['mask'],ui,uc,bad,n,self.seed_count,capmax,128,num_warps=4)
+            else:union_compact[(tr.cdiv(n,256 if m<=16 else 64),)](s['mask'],ui,uc,bad,n,m,tr.next_power_of_2(m),capmax,256 if m<=16 else 64,ActualM=self.active_m,num_warps=4)
+            self.packed_ids=ui;self.packed_count=uc
+            flags=torch.empty(len(self.active_caps),device=dev,dtype=torch.bool)
+            plan[(1,)](uc,s['ok'],self.force,bad,self.enabled,flags,n,tuple(self.active_caps),num_warps=1)
+            # All GPU conditions are flat, not nested CUDA conditional graphs.
+            if profile:profile.mark('union_end')
+            for i,c in enumerate(self.active_caps):
+                def head_branch(c=c):
+                    keys=self._keys[c];valsout=self._values[c]
+                    if m==1 and self.policy=='qualified':
+                        vals=h.native_linear(x,self.gather(s['terminal_lists'][0],s['terminal'],c,bad))
+                        pack_m1[(tr.cdiv(c,128),)](s['seed'],s['seed_values'],s['terminal_lists'][0],s['terminal'],vals,keys,valsout,bad,n,self.seed_count,c,c,128,num_warps=4)
+                    else:
+                        vals=h.native_linear(x,self.gather(ui,uc,c,bad))
+                        if self.policy=='interval':native_rows[(c,m)](x,h.w,h.wn,s['hn'],ui,uc,s['mask'],vals,bad,bad,bad,n,self.d,c,h.acc,tr.next_power_of_2(self.d),False,True,ActualM=self.active_m,num_warps=4,enable_fp_fusion=False)
+                        pack_union[(tr.cdiv(c,128),m)](ui,uc,vals,s['mask'],keys,valsout,bad,n,c,c,128,ActualM=self.active_m,num_warps=4)
+                    self.route.fill_(1);self.used_capacity[0].fill_(c)
+                    if len(self.active_caps)==1:return # use original one-cap sampler below
+                    q=self.samplers[c];q.scaled.copy_(softcap.compact(valsout,keys,n) if softcap is not None else valsout)
+                    if q.temp!=1.:apply_temperature(q.scaled,q.mapping,q.temperature)
+                    b=tr.next_power_of_2(c)
+                    # A pack failure never reaches the compact sampler as a valid head.
+                    good=(bad[0]==0).reshape(())
+                    certify_rows[(m,)](q.scaled,keys,good,q.force,q.threshold,q.good,q.reason,c,n,q.k,q.p,fp32(1.-q.p),b,num_warps=4,enable_fp_fusion=False)
+                    sample_rows[(m,)](q.scaled,keys,q.threshold,q.good,q.mapping,q.seeds,q.pos,q.token,c,n,b,q.fp64,num_warps=4)
+                if_body(flags[i],head_branch)
         if profile:profile.mark('rescore_end')
         def fallback():
             if not self.compact_memory:self.y.copy_(full_linear(x,h.w))

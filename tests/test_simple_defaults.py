@@ -1,5 +1,6 @@
 """Defaults must agree between the benchmark and the public plugin."""
 import os
+import tempfile
 import pytest
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -29,6 +30,54 @@ def test_benchmark_defaults_and_ablation():
         for flags,expected in [(['--no-tp2-query-fallback'],(False,None)),(['--tp2-query-fallback'],(True,'direct_fused_global')),(['--tp2-query-mode','direct_fused'],(True,'direct_fused')),(['--split-int8-high-bits','8'],(False,None))]:
             a=resolve_benchmark_defaults(p.parse_args(['--tp','2',*flags]))
             assert (a.tp2_query_fallback,a.tp2_query_mode)==expected
+
+
+def test_tp1_direct_fused_opt_in():
+    from lighthead.integration.public_runtime import options
+    with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'LIGHTHEAD_CACHE_DIR':d},clear=True):
+        p=parser(False)
+        assert resolve_benchmark_defaults(p.parse_args(['--tp','1'])).tp1_rescore_mode=='native'
+        assert options(1,4)['tp1_rescore_mode']=='native'
+        args=['--tp1-rescore-mode','direct_fused']
+        assert resolve_benchmark_defaults(p.parse_args(args)).tp1_rescore_mode=='direct_fused'
+        for forbidden in (['--tp','2'],['--lighthead-mode','strict'],['--dtype','bfloat16'],['--split-int8-high-bits','5']):
+            with pytest.raises(ValueError,match='TP1 direct_fused'):
+                resolve_benchmark_defaults(p.parse_args(args+forbidden))
+        os.environ['LIGHTHEAD_TP1_RESCORE_MODE']='direct_fused'
+        assert options(1,4)['tp1_rescore_mode']=='direct_fused'
+        with pytest.raises(ValueError,match='TP1 direct_fused'):
+            options(2,4)
+
+
+def test_tp1_rescore_matrix_dispatch(tmp_path,monkeypatch):
+    import importlib.util
+    import json
+    import sys
+    from pathlib import Path
+    script=Path(__file__).resolve().parents[1]/'scripts/benchmark_refinement.py'
+    spec=importlib.util.spec_from_file_location('tp1_rescore_matrix',script)
+    matrix=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(matrix)
+    calls=[]
+    def fake_run(args):
+        calls.append(args)
+        return NS(returncode=0)
+    def fake_collect(folder,arm,baseline):
+        return [dict(c=16,variant=arm,speed_repeats=1,token_match_vs_progressive_pct=100,
+                     stock_matches_progressive=True,mean_tok_s=100,gain_vs_progressive_pct=0,fast_coverage_pct=100)]
+    monkeypatch.setattr(matrix.subprocess,'run',fake_run)
+    monkeypatch.setattr(matrix,'collect',fake_collect)
+    monkeypatch.setattr('lighthead.integration.vllm.contract.resolve_evaluation_model',lambda model:(tmp_path,{}))
+    out=tmp_path/'matrix'
+    monkeypatch.setattr(sys,'argv',['benchmark_refinement.py','--model','model','--out',str(out),
+        '--tp','1','--tp1-rescore-optimize','--batch-sizes','16','--assume-rn'])
+    assert matrix.main()==0
+    assert len(calls)==2
+    assert '--tp1-rescore-mode' not in calls[0]
+    assert calls[1][calls[1].index('--tp1-rescore-mode')+1]=='direct_fused'
+    assert all('--fixed-m' in c and '--require-match' in c for c in calls)
+    assert [r['variant'] for r in json.loads((out/'matrix.json').read_text())['runs']]==[
+        'progressive','progressive_direct_fused']
 
 
 def test_serving_defaults():

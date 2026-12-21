@@ -5,6 +5,7 @@ import triton as tr
 import triton.language as tl
 
 from lighthead.integration.defaults import TP2_QUERY_MODES
+from lighthead.kernels.direct_rescore import terminal_dot
 from .path import LocalPath
 from .wire import wire_dtype
 from .query_fallback import _emit, _dense_packet, _plan_sparse, buckets
@@ -22,10 +23,7 @@ def _tiled_terminal(X,Weight,Terminal,Count,RowBad,Packet,Vals,
         x=tl.load(X+row*D+d,d<D,0).to(tl.float32)
         for start in range(pid*T,count,CTA*T):
             slot=start+u
-            key=tl.load(Terminal+row*N+slot,slot<count,-1).to(tl.int64)
-            good=(slot<count)&(key>=0)&(key<N)
-            w=tl.load(Weight+key[:,None]*D+d[None,:],good[:,None]&(d[None,:]<D),0).to(tl.float32)
-            z=tl.sum(w*x[None,:],axis=1)
+            _,_,z=terminal_dot(Weight,Terminal,row,slot,count,x,d,N,D)
             tl.store(Vals+row*C+slot,z,slot<count)
 
 
@@ -75,11 +73,8 @@ def _fused_short(X,Weight,Seed,SeedValues,Terminal,Mask,Count,RowBad,K,Force,Pac
         u=tl.arange(0,T);d=tl.arange(0,BD);j=tl.arange(0,B)
         dots=tl.full((T,),0.,tl.float32)
         if count>0:
-            key=tl.load(Terminal+row*N+u,u<count,-1).to(tl.int64)
-            good=(u<count)&(key>=0)&(key<N)
             x=tl.load(X+row*D+d,d<D,0).to(tl.float32)
-            w=tl.load(Weight+key[:,None]*D+d[None,:],good[:,None]&(d[None,:]<D),0).to(tl.float32)
-            dots=tl.sum(w*x[None,:],axis=1)
+            _,_,dots=terminal_dot(Weight,Terminal,row,u,count,x,d,N,D)
         keys,active=_list_keys(Seed,Terminal,Mask,row,j,count,N,S)
         sv=tl.load(SeedValues+row*S+j,j<S,0.)
         # Merge into the seed slots without a global intermediate or a

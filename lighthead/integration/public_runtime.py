@@ -71,6 +71,9 @@ def options(tp, max_m=None, *, decode_widths=None):
     native_override=os.getenv('LIGHTHEAD_DEV_NATIVE_CACHE_DIR')
     if diag and native_override:
         cfg['cache_dir']=str(Path(native_override).expanduser().resolve())
+    from lighthead.integration.defaults import validate_tp1_rescore
+    cfg['tp1_rescore_mode']=validate_tp1_rescore(os.getenv('LIGHTHEAD_TP1_RESCORE_MODE','native'),
+        tp=tp,performance=policy=='performance',speculative=speculative,split_bits=split_bits)
     cfg['serving_dynamic']=not bool(diag)
     cfg['profile']=bool(diag and os.getenv('LIGHTHEAD_DEV_TP_PROFILE')=='1')
     if cfg['profile'] and (speculative or audit):raise ValueError('timed profiling requires ordinary non-audit diagnostic sampling')

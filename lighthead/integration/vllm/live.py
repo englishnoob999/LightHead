@@ -104,6 +104,7 @@ def install(runtime_config):
     pad_m=bool(mode=='speed' and cfg.get('pad_m') and execution_mode=='performance' and not full_audit)
     mixed_prefill=bool(mode=='speed' and execution_mode=='performance' and cfg.get('mixed_prefill',True) and not full_audit and not dynamic)
     skip_padding_rows=bool(pad_m and cfg.get('skip_padding_rows',True))
+    direct_fused=cfg.get('tp1_rescore_mode','native')=='direct_fused' and mode=='speed'
     query_rescue=bool(compact_memory and execution_mode=='performance' and cfg.get('tp1_query_rescue',True) and not full_audit)
     prune_bounds=bool(mode=='speed' and execution_mode=='performance' and cfg.get('tp1_prune_bounds',True) and not full_audit and not dynamic)
     if full_audit and (dynamic or mode!='speed'):
@@ -342,6 +343,8 @@ def install(runtime_config):
             from lighthead.integration.runtime_compat import bf16_enabled
             if not bf16_enabled(performance=relaxed and not greedy_logits) or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w):
                 reject_startup('unsupported BF16 arithmetic domain/backend');return None
+        if direct_fused and (w.dtype!=torch.float16 or greedy_logits or role is not None):
+            raise ValueError('TP1 direct_fused requires ordinary FP16 sampling')
         before=torch.cuda.memory_allocated(w.device);reserved=torch.cuda.memory_reserved(w.device);wh=digest(w)
         def startup_memory():
             free,total=torch.cuda.mem_get_info(w.device)
@@ -447,6 +450,7 @@ def install(runtime_config):
             if pad_m and not greedy_logits:
                 path_options['padding']=True
                 if skip_padding_rows and m>1 and m-1 not in paths:path_options['skip_padding_rows']=True
+            if direct_fused:path_options['direct_fused']=True
             if query_rescue and not greedy_logits and len(enabled)==1 and m>=16:path_options['query_rescue']=True
             if prune_bounds and len(enabled)==1:path_options['prune_bounds']=True
             if profile:path_options['profile']=True
@@ -568,6 +572,8 @@ def install(runtime_config):
             return GreedyProjection(paths, scratch, counts, role)
         state['softcap']=softcap;state['raw_projection']=raw_projection
         plugin.LOADED['lighthead_runtime']['softcap']=softcap.cap if softcap is not None else None
+        plugin.LOADED['lighthead_runtime']['tp1_rescore_mode']=cfg.get('tp1_rescore_mode','native')
+        plugin.LOADED['lighthead_runtime']['direct_fused_ms']=[m for m,p in paths.items() if getattr(p,'direct_fused',False)]
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         state['dispatch']=dispatch_shapes(paths,padding=pad_m)
         if mode=='speed' and not explicit:state['snapshots']=Snapshots({m:paths[b] for m,b in state['dispatch'].items()})

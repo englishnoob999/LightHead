@@ -40,7 +40,7 @@ INTERVALS=(
 GPU_METRICS=tuple(name for name,_,_ in INTERVALS)+(
     'staging_gpu','pre_graph_gpu','post_graph_gpu','runner_gpu',
     'stock_runner_gpu','stock_head_gpu','stock_sampler_gpu')
-COUNT_METRICS=('used_capacity_count','packed_union_count',
+COUNT_METRICS=('used_capacity_count','packed_union_count','max_query_candidates_count',
     'candidate_initial_mean_count','candidate_initial_max_count',
     'candidate_terminal_mean_count','candidate_terminal_max_count',
     'candidate_retained_mean_count','candidate_retained_max_count',
@@ -114,8 +114,9 @@ class GraphProfile:
                       runner_gpu=self.stage_start.elapsed_time(self.runner_end)*1000)
         route=int(path.sampler.route.item())
         if route not in ROUTES:raise RuntimeError(f'unrecognized TP1 sampler route {route}')
-        values.update(used_capacity_count=int(path.used_capacity[0].item()),
-                      packed_union_count=int(path.packed_count.item()))
+        values['used_capacity_count']=int(path.used_capacity[0].item())
+        count_metric='max_query_candidates_count' if getattr(path,'direct_fused',False) else 'packed_union_count'
+        values[count_metric]=int(path.packed_count.item())
         if route==5:values['query_dense_rows_count']=int(path.sampler.rescue_count.item())
         # Read existing GPU-computed counts only after synchronization. The
         # per-row summaries exclude dummy rows; active-row paths also exclude
