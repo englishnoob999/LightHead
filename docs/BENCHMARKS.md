@@ -83,10 +83,10 @@ Each cell: **Stock vLLM → LightHead throughput (tok/s), with relative gain in 
 | Qwen3.5-9B INT4 | Dense | 1 | 22.06 → **27.06** (+22.67%) | 292.35 → **353.11** (+20.78%) | 464.88 → **571.63** (+22.96%) | 661.67 → **833.54** (+25.97%) |
 | Qwen3.8-27B INT4 | Dense | 1 | 12.96 → **14.78** (+14.09%) | 135.49 → **142.39** (+5.10%) | 206.86 → **218.50** (+5.63%) | 214.07 → **227.99** (+6.50%) |
 | Gemma4 E4B INT4 | Dense | 1 | 45.41 → **59.59** (+31.23%) | 536.61 → **681.94** (+27.08%) | 864.05 → **1185.31** (+37.18%) | 1265.37 → **1843.96** (+45.73%) |
-| Qwen3.6-35B-A3B INT4 | MoE | 1 | 34.71 → **40.75** (+17.40%) | 282.40 → **324.34** (+14.85%) | 411.07 → **411.16** (+0.02%) | 557.96 → **559.52** (+0.28%) |
+| Qwen3.6-35B-A3B INT4 | MoE | 1 | 34.35 → **40.85** (+18.92%) | 287.12 → **319.39** (+11.24%) | 414.32 → **477.84** (+15.33%) | 565.31 → **664.64** (+17.57%) |
 | Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 1 | 48.88 → **67.61** (+38.31%) | 320.34 → **377.65** (+17.89%) | 506.04 → **611.07** (+20.75%) | 767.00 → **979.77** (+27.74%) |
 
-The Spark table records the initial measurements; a full throughput-only retest with the current implementation is pending. Qwen3.6 C32/C64 had no LightHead attempts.
+Qwen3.6 was retested with the latest TP1 Native qualification fallback. Retests of the other Spark models are pending.
 
 ## Reproduce measurements
 
