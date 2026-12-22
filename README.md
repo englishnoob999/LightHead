@@ -63,7 +63,7 @@ At TP=2 and C=64, same-state verification detected **2 mismatches out of 8,192 t
 Gemma 4's logit softcap can produce rounded ties. Differences in floating-point accumulation order during FP16/BF16 logit computation can also change values near sampling boundaries. These are potential sources of token mismatches; the specific cause of the two observed mismatches has not yet been established.
 
 See the
-[full multi-model benchmark results and reproduction commands](docs/RFC_BENCHMARKS.md)
+[full multi-model benchmark results and reproduction commands](docs/BENCHMARKS.md)
 for per-configuration results, baseline repeatability, fast-path coverage,
 and incomplete or unaccelerated cases. Use
 [same-state accuracy checks](docs/research/TP2.md#accuracy-and-reproducibility)
