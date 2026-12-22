@@ -46,8 +46,23 @@ Qrita, with 100% observed E2E token agreement. Both models also matched at
 TP=1 and the other tested concurrency levels (1, 16, 32).
 
 Independent Stock runs can themselves diverge, including at TP=1.
-All checked same-state tokens matched in the additional experiments, but
-two configurations had incomplete verification coverage. See the
+In the initial 36 configurations, all checked same-state tokens matched, although
+two configurations had incomplete verification coverage.
+
+**Known limitation: Gemma4-26B-A4B AWQ INT4 (G32).**
+
+| TP | Check | C1 | C16 | C32 | C64 |
+|---:|---|:---:|:---:|:---:|:---:|
+| 1 | E2E | − | − | − | − |
+| 1 | Same-state | ○ | ○ | ○ | ○ |
+| 2 | E2E | − | − | − | − |
+| 2 | Same-state | ○ | ○ | ○ | **×** |
+
+○ = exact token agreement, × = same-state mismatch, − = repeated Stock vLLM runs already diverged with LightHead disabled.
+At TP=2 and C=64, same-state verification detected **2 mismatches out of 8,192 tokens**.
+Gemma 4's logit softcap can produce rounded ties. Differences in floating-point accumulation order during FP16/BF16 logit computation can also change values near sampling boundaries. These are potential sources of token mismatches; the specific cause of the two observed mismatches has not yet been established.
+
+See the
 [full multi-model benchmark results and reproduction commands](docs/RFC_BENCHMARKS.md)
 for per-configuration results, baseline repeatability, fast-path coverage,
 and incomplete or unaccelerated cases. Use
