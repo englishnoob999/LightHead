@@ -1,6 +1,6 @@
 # LightHead RFC benchmark log (L40S / DGX Spark)
 
-Snapshot: 2026-12-22 JST. Source: supplied aggregate CSV/Markdown output (36 measured model/TP/concurrency combinations). This is a working record, not yet a publication claim.
+Snapshot: 2026-12-22 JST. Source: initial aggregate results (36 model/TP/concurrency combinations), plus 8 additional Gemma4-26B-A4B AWQ INT4 correctness results. This is a working record, not yet a publication claim.
 
 ## Hardware and experiment settings
 
@@ -23,9 +23,10 @@ Snapshot: 2026-12-22 JST. Source: supplied aggregate CSV/Markdown output (36 mea
 | Qwen3.8-27B INT4 | Dense | RedHatAI/Qwen3.8-27B-INT4 |
 | Gemma4-26B-A4B FP8 | MoE | RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic |
 | Qwen3.6-35B-A3B INT4 | MoE | QuantTrio/Qwen3.6-35B-A3B-AWQ |
-| Gemma4-26B-A4B INT4 | MoE | InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 |
+| Gemma4-26B-A4B GPTQ INT4 G64 | MoE | InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 |
+| Gemma4-26B-A4B AWQ INT4 G32 | MoE | axteam/gemma-4-26B-A4B-it-AWQ-4bit |
 
-Gemma4 E4B is the official QAT W4A16 checkpoint. The 26B FP8 row is a separate earlier experiment, not a substitute for the intended 26B INT4 row.
+Gemma4 E4B is the official QAT W4A16 checkpoint. The 26B FP8, GPTQ INT4 G64, and AWQ INT4 G32 are different checkpoints.
 
 ## L40S throughput gain
 
@@ -40,8 +41,8 @@ Gemma4 E4B is the official QAT W4A16 checkpoint. The 26B FP8 row is a separate e
 | Qwen3.6-35B-A3B INT4 | MoE | 1 | +9.04% | +9.11% | +11.12% | +14.54% |
 | Qwen3.6-35B-A3B INT4 | MoE | 2 | -6.91% | +3.81% | +12.15% | +23.23% |
 | Gemma4-26B-A4B FP8 | MoE | 2 | -0.38% | +5.54% | +11.61% | +22.80% |
-| Gemma4-26B-A4B INT4 | MoE | 1 | N/A | N/A | N/A | N/A |
-| Gemma4-26B-A4B INT4 | MoE | 2 | N/A | N/A | N/A | N/A |
+| Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 1 | N/A | N/A | N/A | N/A |
+| Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 2 | N/A | N/A | N/A | N/A |
 
 \* Incomplete fast-path coverage. † No LightHead attempts; not an accelerated comparison. N/A = not measured.
 
@@ -60,12 +61,12 @@ Gemma4 E4B is the official QAT W4A16 checkpoint. The 26B FP8 row is a separate e
 | Qwen3.6-35B-A3B INT4 | MoE | 1 | ○ | − | − | − |
 | Qwen3.6-35B-A3B INT4 | MoE | 2 | ○ | − | − | − |
 | Gemma4-26B-A4B FP8 | MoE | 2 | ○ | ○ | ○ | ○ |
-| Gemma4-26B-A4B INT4 | MoE | 1 | N/A | N/A | N/A | N/A |
-| Gemma4-26B-A4B INT4 | MoE | 2 | N/A | N/A | N/A | N/A |
+| Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 1 | N/A | N/A | N/A | N/A |
+| Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 2 | N/A | N/A | N/A | N/A |
 
 \* Incomplete acceleration / same-state verification coverage. † No LightHead acceleration was attempted.
 
-**Same-state verification:** 34 of 36 configurations completed and passed; every checked token agreed with native vLLM. The two incomplete configurations (Qwen3.8-27B, C=64, TP=1 and TP=2) are not counted as passes. This check compares identical live hidden states and sampling inputs, independently of model-level non-determinism.
+**Initial same-state verification:** 34 of 36 configurations completed and passed; every checked token agreed with native vLLM. The two incomplete configurations (Qwen3.8-27B, C=64, TP=1 and TP=2) are not counted as passes. This check compares identical live hidden states and sampling inputs, independently of model-level non-determinism.
 
 ## L40S detailed throughput
 
@@ -121,6 +122,26 @@ Same-state symbols: ○ = completed verification with exact agreement; × = veri
 - On Qwen3.6-35B-A3B at C≥16 for both TP sizes and Qwen3.8-27B at C≥16 for TP2, repeated **Stock vLLM without LightHead** already produced different output tokens. Same-state checks passed where coverage completed.
 - Gemma4-26B-A4B FP8 shows exact E2E agreement at every measured C on TP2. Architecture and TP alone do not explain the observed baseline non-determinism.
 - Qwen3.8-27B TP2 at C64 had zero fast-path attempts. Its measured time is not evidence of accelerated throughput.
+
+## Additional Gemma4-26B-A4B AWQ INT4 G32 correctness results
+
+Checkpoint: `axteam/gemma-4-26B-A4B-it-AWQ-4bit` (L40S, stochastic top-k/top-p, as above).
+
+| TP | Check | C1 | C16 | C32 | C64 |
+|---:|---|:---:|:---:|:---:|:---:|
+| 1 | E2E | − | − | − | − |
+| 1 | Same-state | ○ | ○ | ○ | ○ |
+| 2 | E2E | − | − | − | − |
+| 2 | Same-state | ○ | ○ | ○ | **×** |
+
+○ = exact token agreement, × = same-state mismatch, − = repeated Stock vLLM runs already diverged with LightHead disabled. Stock repeats diverged at every tested concurrency on both TP sizes. The − does not remove or excuse any same-state mismatch.
+
+- TP=1: 14,464/14,464 checked tokens agreed; all four configurations passed.
+- TP=2: C1, C16 and C32 passed. At C64, **8,190/8,192 checked tokens agreed; two tokens mismatched** despite verified identical hidden states and sampling inputs. Both ranks agreed with each other, but not with the native reference for those two positions.
+
+Gemma 4's logit softcap can produce rounded ties. Differences in floating-point accumulation order during FP16/BF16 logit computation can also change values near sampling boundaries. These are potential sources of token mismatches; the specific cause of the two observed mismatches has not yet been established.
+
+The AWQ correctness results are separate from the initial throughput table pending the complete aggregate throughput data for this checkpoint.
 
 ## Reproduce measurements
 
@@ -191,6 +212,13 @@ bench 0,1 2 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.9 runs/r
 bench 0,1 2 RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic bfloat16 7 4 0.6 runs/rfc_gemma4
 # Optional C64 coverage rerun; larger KV budget is a hypothesis, not a confirmed fix
 bench 0,1 2 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 12 0.9 runs/rfc_qwen38_tp2_kv12
+```
+
+### Additional L40S AWQ INT4 G32
+
+```bash
+bench 0 1 axteam/gemma-4-26B-A4B-it-AWQ-4bit bfloat16 7 8 0.9 runs/rfc_gemma4_awq_tp1
+bench 0,1 2 axteam/gemma-4-26B-A4B-it-AWQ-4bit bfloat16 7 8 0.9 runs/rfc_gemma4_awq_tp2
 ```
 
 ### DGX Spark (planned)
