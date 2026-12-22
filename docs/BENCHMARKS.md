@@ -138,36 +138,24 @@ bench() {
 These commands reconstruct the supplied benchmark commands; inspect each run's `c*/stock1/config.json` for authoritative settings. Use a pinned local HF snapshot path when repeating after upstream changes.
 
 ### L40S TP1
+
 ```bash
 bench 0 1 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.9 runs/rfc_qwen35_9b_tp1
 bench 0 1 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 12 0.9 runs/rfc_qwen38_tp1
 bench 0 1 google/gemma-4-E4B-it-qat-w4a16-ct bfloat16 7 4 0.9 runs/rfc_gemma4_e4b_tp1
 bench 0 1 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 8 0.9 runs/rfc_qwen36_tp1
-bench 0 1 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.9 runs/rfc_gemma4_int4_tp1
+bench 0 1 axteam/gemma-4-26B-A4B-it-AWQ-4bit bfloat16 7 8 0.9 runs/rfc_gemma4_awq_tp1
 ```
 
 ### L40S TP2
-
-Historical Qwen3.6/Qwen3.8/FP8 Gemma4 used the default 4 GiB per GPU and 0.6 utilization in the previously supplied commands. The Qwen3.5 and E4B TP2 commands used 0.9 utilization with explicit budgets. The planned Gemma4 26B INT4 TP2 command uses 8 GiB. The Qwen3.8 TP2/C64 result above is the retest after mixed-prefill and M-padding support, with the same 4 GiB KV budget and 0.6 utilization.
 
 ```bash
 bench 0,1 2 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.9 runs/rfc_qwen35_9b_tp2
 bench 0,1 2 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 4 0.6 runs/rfc_qwen38
 bench 0,1 2 google/gemma-4-E4B-it-qat-w4a16-ct bfloat16 7 4 0.9 runs/rfc_gemma4_e4b_tp2
 bench 0,1 2 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 4 0.6 runs/rfc_qwen36
-bench 0,1 2 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.9 runs/rfc_gemma4_int4_tp2
-# Historical FP8 comparison only
-bench 0,1 2 RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic bfloat16 7 4 0.6 runs/rfc_gemma4
-# C64-only retest after mixed-prefill and M-padding support:
-# The final argument restricts the benchmark to C=64.
-bench 0,1 2 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 4 0.6 runs/rfc_qwen38_tp2_mixed_c64 64
-```
-
-### Additional L40S AWQ INT4 G32
-
-```bash
-bench 0 1 axteam/gemma-4-26B-A4B-it-AWQ-4bit bfloat16 7 8 0.9 runs/rfc_gemma4_awq_tp1
 bench 0,1 2 axteam/gemma-4-26B-A4B-it-AWQ-4bit bfloat16 7 8 0.9 runs/rfc_gemma4_awq_tp2
+bench 0,1 2 RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic bfloat16 7 4 0.6 runs/rfc_gemma4
 ```
 
 ### DGX Spark
