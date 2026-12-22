@@ -145,8 +145,7 @@ bench 0,1 2 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.9 runs/r
 # Historical FP8 comparison only
 bench 0,1 2 RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic bfloat16 7 4 0.6 runs/rfc_gemma4
 # C64-only retest after mixed-prefill and M-padding support:
-# Use the same command settings above, change --batch-sizes to 64 and use a new run directory.
-# For example, with the helper below, pass the optional concurrency argument.
+# The final argument restricts the benchmark to C=64.
 bench 0,1 2 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 4 0.6 runs/rfc_qwen38_tp2_mixed_c64 64
 ```
 
