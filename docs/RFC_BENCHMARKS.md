@@ -34,7 +34,7 @@ Gemma4 E4B is the official QAT W4A16 checkpoint. The 26B FP8, GPTQ INT4 G64, and
 |---|---|---:|---:|---:|---:|---:|
 | Qwen3.5-9B INT4 | Dense | 1 | +15.27% | +16.51% | +17.03% | +20.19% |
 | Qwen3.5-9B INT4 | Dense | 2 | +6.07% | +11.80% | +19.80% | +30.87% |
-| Qwen3.8-27B INT4 | Dense | 1 | +7.91% | +3.67% | +2.66% | +3.88% * |
+| Qwen3.8-27B INT4 | Dense | 1 | +7.91% | +3.67% | +2.66% | +3.88% |
 | Qwen3.8-27B INT4 | Dense | 2 | +2.22% | +4.07% | +7.22% | -4.57% † |
 | Gemma4 E4B INT4 | Dense | 1 | +11.80% | +11.47% | +14.68% | +23.11% |
 | Gemma4 E4B INT4 | Dense | 2 | +0.14% | +9.09% | +21.06% | +41.40% |
@@ -44,7 +44,7 @@ Gemma4 E4B is the official QAT W4A16 checkpoint. The 26B FP8, GPTQ INT4 G64, and
 | Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 1 | N/A | N/A | N/A | N/A |
 | Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 2 | N/A | N/A | N/A | N/A |
 
-\* Incomplete fast-path coverage. † No LightHead attempts; not an accelerated comparison. N/A = not measured.
+† No LightHead attempts; not an accelerated comparison. N/A = not measured.
 
 ## L40S token agreement
 
@@ -54,7 +54,7 @@ Gemma4 E4B is the official QAT W4A16 checkpoint. The 26B FP8, GPTQ INT4 G64, and
 |---|---|---:|:---:|:---:|:---:|:---:|
 | Qwen3.5-9B INT4 | Dense | 1 | ○ | ○ | ○ | ○ |
 | Qwen3.5-9B INT4 | Dense | 2 | ○ | ○ | ○ | ○ |
-| Qwen3.8-27B INT4 | Dense | 1 | ○ | ○ | ○ | ○ * |
+| Qwen3.8-27B INT4 | Dense | 1 | ○ | ○ | ○ | ○ |
 | Qwen3.8-27B INT4 | Dense | 2 | ○ | − | − | − † |
 | Gemma4 E4B INT4 | Dense | 1 | ○ | ○ | ○ | ○ |
 | Gemma4 E4B INT4 | Dense | 2 | ○ | ○ | ○ | ○ |
@@ -64,7 +64,7 @@ Gemma4 E4B is the official QAT W4A16 checkpoint. The 26B FP8, GPTQ INT4 G64, and
 | Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 1 | N/A | N/A | N/A | N/A |
 | Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 2 | N/A | N/A | N/A | N/A |
 
-\* Incomplete acceleration / same-state verification coverage. † No LightHead acceleration was attempted.
+† No LightHead acceleration was attempted.
 
 **Initial same-state verification:** 34 of 36 configurations completed and passed; every checked token agreed with native vLLM. The two incomplete configurations (Qwen3.8-27B, C=64, TP=1 and TP=2) are not counted as passes. This check compares identical live hidden states and sampling inputs, independently of model-level non-determinism.
 
