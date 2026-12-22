@@ -19,11 +19,18 @@ def geometry(n,k,seed_count,m,limit=4096,*,speculative=False):
     return sorted(caps)
 
 
-def validated_caps(q,m,requested,seed_count,policy,*,seed_required=None):
+def validated_caps(q,m,requested,seed_count,policy,*,seed_required=None,allow_signature_fallback=False):
     # Validate original qualification records without the old M*S filter.
     # seed_count=1 is only used to check records, then the seed shape is checked below.
     if policy!='all':raise RuntimeError('dynamic capacities requires all capacity policy')
-    caps=old_validated(q,m,requested,1,'all')
+    from .native_record import signature_fallback,validate_native_record
+    if signature_fallback(q,allow_signature_fallback):
+        validate_native_record(q,m,allow_signature_fallback=True)
+        verified={r['capacity'] for r in q['records'] if r['qualified'] is True}
+        if set(q['native'])!=verified:raise RuntimeError('native qualification record inconsistent')
+        caps=sorted(verified.intersection(requested))
+    else:
+        caps=old_validated(q,m,requested,1,'all')
     need=m*seed_count if seed_required is None else seed_required
     if not any(c>=need for c in caps):return []
     return caps

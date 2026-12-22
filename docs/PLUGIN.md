@@ -197,8 +197,15 @@ statistics, creates quantized payload and residual bounds, qualifies Native
 projection shapes and captures graphs. The Native cache is versioned and
 rechecked against the real projection. Cache hits import opaque cuBLASLt
 descriptors only with matching library versions, AlgoCheck and a fresh native
-bit comparison. A recoverable qualification failure
-can disable a shape or trigger requalification. Unexpected CUDA or compilation
+bit comparison. Ordinary TP1 native-rescore performance mode first attempts
+the unchanged strict kernel-signature qualification for each capture shape.
+If that shape cannot be qualified, it retries descriptor discovery without
+requiring identical kernel signatures, but still requires zero logit bit
+mismatches in full, gathered, eager, graph and conditional replay checks,
+followed by fresh live checks. This fallback is empirical, not a proof of
+all-input equality, and is not used in strict, audit, TP2 or speculative
+modes. Strict successes retain their original descriptor selection.
+A recoverable qualification failure can disable a shape or trigger requalification. Unexpected CUDA or compilation
 errors stop initialization.
 
 Startup needs no prompt capture, training, calibration, dispatch search or

@@ -29,7 +29,7 @@ def precision(torch):
                 warn_only=torch.is_deterministic_algorithms_warn_only_enabled())
 
 
-def qualify_isolated(root, lib, w, requests, seed_count, probes, budget, algos):
+def qualify_isolated(root, lib, w, requests, seed_count, probes, budget, algos, *, allow_signature_fallback=False):
     """One child per batch of missing shapes, no inherited CUDA context.
 
     The exact loaded FP16 shard is copied into a private temporary file, not
@@ -51,7 +51,8 @@ def qualify_isolated(root, lib, w, requests, seed_count, probes, budget, algos):
                 cuda=str(torch.version.cuda), precision=precision(torch),
                 libraries=loaded_libraries(), lt_version=int(lib.lib.hs_version()),
                 shape=list(w.shape), dtype=str(w.dtype), requests={str(m): list(caps) for m,caps in requests.items()},
-                seed_count=seed_count, probes=probes, budget=budget, algos=algos)
+                seed_count=seed_count, probes=probes, budget=budget, algos=algos,
+                allow_signature_fallback=bool(allow_signature_fallback))
     spec = json.loads(json.dumps(spec))  # normalize tuple-valued precision flags
     with tempfile.TemporaryDirectory(prefix='native-discovery-', dir=root) as tmp:
         folder = Path(tmp)
@@ -115,7 +116,8 @@ def worker(folder):
         for sm,caps in spec['requests'].items():
             m = int(sm)
             try:
-                b,q = qualify(lib,w,m,caps,spec['seed_count'],spec['probes'],stock,spec['budget'],spec['algos'])
+                b,q = qualify(lib,w,m,caps,spec['seed_count'],spec['probes'],stock,spec['budget'],spec['algos'],
+                              allow_signature_fallback=spec.get('allow_signature_fallback',False))
             except RuntimeError as e:
                 if not recoverable_native(e): raise
                 print(f'[LightHead] isolated M={m} unavailable: {e}',flush=True)

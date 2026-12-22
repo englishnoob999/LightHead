@@ -83,7 +83,7 @@ def probes(w,m,caps,count,stock_fn,seed):
     return rng,ids,xs,refs
 
 
-def test_full(b,w,xs,refs,stock_sig=None):
+def test_full(b,w,xs,refs,stock_sig=None,*,require_kernel_match=True):
     import torch
     from lighthead.native.qualification_tools.dispatch import bits_bad,signature
     status,needed=b.full.check(b.full,b.index)
@@ -94,14 +94,14 @@ def test_full(b,w,xs,refs,stock_sig=None):
     for x,ref in zip(xs,refs):xx.copy_(x);eb+=bits_bad(fn(),ref)
     if eb:return None
     sig=signature(fn,w.device) if stock_sig is not None else None
-    if stock_sig is not None and sig!=stock_sig:return None
+    if stock_sig is not None and (not sig or (require_kernel_match and sig!=stock_sig)):return None
     g,gy=capture(fn,w.device);gb=0
     for x,ref in zip(xs,refs):xx.copy_(x);g.replay();gb+=bits_bad(gy,ref)
     if gb:return None
     return dict(descriptor=b.full.descriptor(b.index),attrs=b.full.attrs(b.index),workspace=needed,kernels=sig,eager_bits_bad=eb,graph_bits_bad=gb,tested_values=len(xs)*b.m*b.n)
 
 
-def test_cap(b,w,cap,rng,ids,xs,refs,seed_count,stock_sig=None):
+def test_cap(b,w,cap,rng,ids,xs,refs,seed_count,stock_sig=None,*,require_kernel_match=True):
     import torch
     from lighthead.native.qualification_tools.dispatch import bits_bad,signature
     status,needed=b.add(cap)
@@ -123,13 +123,47 @@ def test_cap(b,w,cap,rng,ids,xs,refs,seed_count,stock_sig=None):
             g.replay();gb+=bits_bad(gy[:,:active].contiguous(),target)
             cg.replay();cb+=bits_bad(cy[:,:active].contiguous(),target);values+=b.m*active
     match=stock_sig is None or sig==stock_sig
-    rec.update(kernels=sig or [],kernel_match=match,eager_bits_bad=eb,graph_bits_bad=gb,conditional_bits_bad=cb,tested_values=values,qualified=match and eb==0 and gb==0 and cb==0 and values>0)
+    rec.update(kernels=sig or [],kernel_match=match,eager_bits_bad=eb,graph_bits_bad=gb,conditional_bits_bad=cb,tested_values=values,qualified=(match or (not require_kernel_match and bool(sig))) and eb==0 and gb==0 and cb==0 and values>0)
     del g,gy,cg,cy,flag
     if not rec['qualified']:b.drop(cap)
     return rec
 
 
-def qualify(lib,w,m,caps,seed_count,count,stock_fn,budget,algos):
+def discover_descriptor(b,w,caps,rng,ids,xs,refs,seed_count,sig,*,strict):
+    """Strict first-choice discovery; fallback searches for a usable capacity too.
+
+    Even in fallback mode record the real kernel signature and compare every
+    full, gathered, graph and conditional replay against the same Stock bits.
+    """
+    for i in range(len(b.full)):
+        b.index=i
+        full=test_full(b,w,xs,refs,sig,require_kernel_match=strict)
+        if full is None:continue
+        records=[]
+        for c in sorted(set(caps)):
+            r=test_cap(b,w,c,rng,ids,xs,refs,seed_count,sig,require_kernel_match=strict);records.append(r)
+            print(f'[native qualification] M={b.m} cap={c} qualified={r["qualified"]} kernel_match={r["kernel_match"]} eager_bad={r["eager_bits_bad"]} graph_bad={r["graph_bits_bad"]} conditional_bad={r["conditional_bits_bad"]}',flush=True)
+        # Preserve the former strict path's choice (first full match). Only
+        # the opt-in fallback continues looking when its final cap fails.
+        if strict or any(r['capacity']==max(caps) and r['qualified'] for r in records):
+            return full,records
+        for c in list(b.plans):b.drop(c)
+    return None,[]
+
+
+def select_qualified_descriptor(b,w,caps,rng,ids,xs,refs,seed_count,sig,*,allow_signature_fallback=False):
+    full,records=discover_descriptor(b,w,caps,rng,ids,xs,refs,seed_count,sig,strict=True)
+    fallback=False
+    if allow_signature_fallback and (full is None or not any(r['capacity']==max(caps) and r['qualified'] for r in records)):
+        for c in list(b.plans):b.drop(c)
+        print(f'[LightHead] M={b.m} strict Native unavailable; trying bitwise-only signature fallback',flush=True)
+        full,records=discover_descriptor(b,w,caps,rng,ids,xs,refs,seed_count,sig,strict=False)
+        fallback=full is not None
+    if full is None:raise RuntimeError(f'no full strict Lt descriptor for M={b.m}'+(' (bitwise signature fallback also unavailable)' if allow_signature_fallback else ''))
+    return full,records,fallback
+
+
+def qualify(lib,w,m,caps,seed_count,count,stock_fn,budget,algos,*,allow_signature_fallback=False):
     from lighthead.native.qualification_tools.dispatch import signature,bits_bad
     import torch
     b=Native(lib,w,m,budget,algos)
@@ -142,30 +176,25 @@ def qualify(lib,w,m,caps,seed_count,count,stock_fn,budget,algos):
             xx.copy_(x);g.replay()
             if bits_bad(y,ref):raise RuntimeError('stock eager/graph mismatch')
         del g,y
-        full=None
-        for i in range(len(b.full)):
-            b.index=i;full=test_full(b,w,xs,refs,sig)
-            if full is not None:break
-        if full is None:raise RuntimeError(f'no full strict Lt descriptor for M={m}')
-        records=[]
-        for c in sorted(set(caps)):
-            r=test_cap(b,w,c,rng,ids,xs,refs,seed_count,sig);records.append(r)
-            print(f'[native qualification] M={m} cap={c} qualified={r["qualified"]} kernel_match={r["kernel_match"]} eager_bad={r["eager_bits_bad"]} graph_bad={r["graph_bits_bad"]} conditional_bad={r["conditional_bits_bad"]}',flush=True)
+        full,records,fallback=select_qualified_descriptor(b,w,caps,rng,ids,xs,refs,seed_count,sig,allow_signature_fallback=allow_signature_fallback)
         native=[r['capacity'] for r in records if r['qualified']]
         q=dict(backend='lt_transfer',m=m,lt_version=int(lib.lib.hs_version()),stock_kernels=sig,full_algo=full,records=records,native=native,m1=native if m==1 else [],note='Strict empirical qualification, not mathematical all-input equivalence.')
-        validate_native_record(q,m)
+        if fallback:
+            q.update(signature_policy='bitwise_fallback',note='Empirical bitwise signature fallback; different kernel names allowed, not mathematical all-input equivalence.')
+            print(f'[LightHead] M={m} Native bitwise signature fallback qualified caps={native}',flush=True)
+        validate_native_record(q,m,allow_signature_fallback=allow_signature_fallback)
         return b,q
     except BaseException:
         b.close()
         raise
 
 
-def restore(lib,w,m,caps,q,seed_count,count,stock_fn,budget,algos,*,verify_stock=False,scratch=None):
+def restore(lib,w,m,caps,q,seed_count,count,stock_fn,budget,algos,*,verify_stock=False,scratch=None,allow_signature_fallback=False):
     # NVIDIA supports serializing the complete opaque descriptor with the same
     # cuBLAS version. The trusted cache also binds software, GPU and weights.
     # No heuristic search or profiler in cached startup. Recheck all required
     # shapes and preserve strict fail-closed behavior on any mismatch.
-    validate_native_record(q,m)
+    validate_native_record(q,m,allow_signature_fallback=allow_signature_fallback)
     version=q.get('lt_version')
     if type(version) is not int or version!=int(lib.lib.hs_version()):
         raise RuntimeError('cached Lt library version missing/changed; refresh audit')
