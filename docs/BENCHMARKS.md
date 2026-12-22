@@ -1,13 +1,13 @@
 # LightHead benchmarks (L40S / DGX Spark)
 
-Snapshot: 2026-12-23 JST. Source: 44 measured model/TP/concurrency combinations. This is a working record, not yet a publication claim.
+Snapshot: 2026-12-23 JST. Source: 64 measured platform/model/TP/concurrency combinations (44 L40S, 20 DGX Spark). This is a working record, not yet a publication claim.
 
 ## Hardware and experiment settings
 
 | Platform | Hardware | TP | Status |
 |---|---|---|---|
 | L40S server | NVIDIA L40S × 2, 48 GB VRAM per GPU | 1, 2 | Measured below |
-| DGX Spark | NVIDIA GB10, single GPU, unified memory | 1 | Planned; no results yet |
+| DGX Spark | NVIDIA GB10, single GPU, 128 GB unified memory | 1 | Measured below |
 
 - Stock: vLLM without Qrita, same model and sampling settings as LightHead; stock and speed each run twice. Gains use mean throughput, or Stock run 1 where only that value is available.
 - C = concurrency (1, 16, 32, 64); input 1024 tokens; output 128 tokens; max model length 2048; fixed output length; temperature 0.6; top-k 20; top-p 0.95.
@@ -74,6 +74,32 @@ Each cell: **E2E / same-state**.
 - Same-state verification: 43 of 44 configurations passed, and one failed. Gemma4-26B-A4B AWQ INT4 G32, TP2/C64: **8,190/8,192 tokens matched**, with two mismatches despite verified identical hidden states and sampling inputs.
 - A separate TP2/C64 query-shadow rerun for that AWQ checkpoint matched all 8,128 checked accelerated rows and found no audited top-k candidate omissions or threshold violations. However, 17 of 520,192 retained logits differed from the native projection (maximum absolute error 0.0625). The original mismatch remains recorded above.
 
+## DGX Spark throughput
+
+Each cell: **Stock vLLM → LightHead throughput (tok/s), with relative gain in parentheses.**
+
+| Model | Type | TP | C1 | C16 | C32 | C64 |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen3.5-9B INT4 | Dense | 1 | 22.06 → **27.06** (+22.67%) | 292.35 → **353.11** (+20.78%) | 464.88 → **571.63** (+22.96%) | 661.67 → **833.54** (+25.97%) |
+| Qwen3.8-27B INT4 | Dense | 1 | 12.96 → **14.78** (+14.09%) | 135.49 → **142.39** (+5.10%) | 206.86 → **218.50** (+5.63%) | 214.07 → **227.99** (+6.50%) |
+| Gemma4 E4B INT4 | Dense | 1 | 45.41 → **59.59** (+31.23%) | 536.61 → **681.94** (+27.08%) | 864.05 → **1185.31** (+37.18%) | 1265.37 → **1843.96** (+45.73%) |
+| Qwen3.6-35B-A3B INT4 | MoE | 1 | 34.71 → **40.75** (+17.40%) | 282.40 → **324.34** (+14.85%) | 411.07 → **411.16** (+0.02%) | 557.96 → **559.52** (+0.28%) |
+| Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 1 | 48.88 → **67.61** (+38.31%) | 320.34 → **377.65** (+17.89%) | 506.04 → **611.07** (+20.75%) | 767.00 → **979.77** (+27.74%) |
+
+## DGX Spark token agreement
+
+Each cell: **E2E / same-state**. Symbols as above; △ means verification incomplete.
+
+| Model | Type | TP | C1 | C16 | C32 | C64 |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen3.5-9B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
+| Qwen3.8-27B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / △ |
+| Gemma4 E4B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
+| Qwen3.6-35B-A3B INT4 | MoE | 1 | ○ / ○ | − / ○ | − / △ | − / △ |
+| Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 1 | − / ○ | − / ○ | − / ○ | − / ○ |
+
+Same-state verification passed in 17 of 20 configurations. All checked tokens agreed in the remaining three; Qwen3.6 C32/C64 had no LightHead fast-path attempts, and Qwen3.8 C64 verification was incomplete.
+
 ## Reproduce measurements
 
 Run from the repository root, in the same vLLM/LightHead container. Record exact versions and device topology before each platform's measurements. Avoid overwriting completed run directories: the benchmark rejects an existing `--out`.
@@ -119,7 +145,7 @@ bench() {
 }
 ```
 
-These commands reconstruct the previously supplied commands and planned INT4 measurements; inspect each run's `c*/stock1/config.json` for authoritative settings. Use a pinned local HF snapshot path when repeating after upstream changes.
+These commands reconstruct the supplied benchmark commands; inspect each run's `c*/stock1/config.json` for authoritative settings. Use a pinned local HF snapshot path when repeating after upstream changes.
 
 ### L40S TP1
 ```bash
@@ -154,9 +180,9 @@ bench 0 1 axteam/gemma-4-26B-A4B-it-AWQ-4bit bfloat16 7 8 0.9 runs/rfc_gemma4_aw
 bench 0,1 2 axteam/gemma-4-26B-A4B-it-AWQ-4bit bfloat16 7 8 0.9 runs/rfc_gemma4_awq_tp2
 ```
 
-### DGX Spark (planned)
+### DGX Spark
 
-Run on the GB10 host, TP1 only. Use separate `runs/spark` so L40S and Spark results never mix. Same checkpoint and sampling settings; check unified-memory availability and native quantization support; adjust KV budget only when required and document any changes. Use GPU memory utilization 0.75 for unified memory; keep the explicit KV budget identical between Stock and LightHead. Spark results are pending.
+Run on the GB10 host, TP1 only. Use separate `runs/spark` so L40S and Spark results never mix. Same checkpoint and sampling settings; check unified-memory availability and native quantization support; adjust KV budget only when required and document any changes. Use GPU memory utilization 0.75 for unified memory; keep the explicit KV budget identical between Stock and LightHead.
 
 ```bash
 bench 0 1 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.75 runs/spark/rfc_qwen35_9b_tp1
