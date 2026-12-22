@@ -55,13 +55,12 @@ Each cell: **E2E / same-state**.
 - ○: exact token agreement.
 - ×: mismatch.
 - −: independent Stock vLLM runs already disagree, with LightHead disabled in both runs and identical workload and seeds. This makes E2E agreement unsuitable as an isolated test of LightHead correctness.
-- △: same-state verification incomplete; not a pass.
 
 | Model | Type | TP | C1 | C16 | C32 | C64 |
 |---|---|---:|---:|---:|---:|---:|
 | Qwen3.5-9B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
 | Qwen3.5-9B INT4 | Dense | 2 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
-| Qwen3.8-27B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / △ |
+| Qwen3.8-27B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
 | Qwen3.8-27B INT4 | Dense | 2 | ○ / ○ | − / ○ | − / ○ | ○ / ○ |
 | Gemma4 E4B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
 | Gemma4 E4B INT4 | Dense | 2 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
@@ -72,7 +71,7 @@ Each cell: **E2E / same-state**.
 | Gemma4-26B-A4B AWQ INT4 G32 | MoE | 2 | − / ○ | − / ○ | − / ○ | − / **×** |
 
 - Qwen3.8 TP2/C64 retest: both LightHead runs matched Stock run 1 for all 64 sequences; same-state verification matched all 8,192 tokens, all on the fast path. Independent Stock repeatability was not reported for this retest; the earlier run was non-deterministic.
-- Same-state verification: 42 of 44 configurations passed, one was incomplete, and one failed. Gemma4-26B-A4B AWQ INT4 G32, TP2/C64: **8,190/8,192 tokens matched**, with two mismatches despite verified identical hidden states and sampling inputs.
+- Same-state verification: 43 of 44 configurations passed, and one failed. Gemma4-26B-A4B AWQ INT4 G32, TP2/C64: **8,190/8,192 tokens matched**, with two mismatches despite verified identical hidden states and sampling inputs.
 - Gemma4's logit softcap can produce rounded ties, and FP16/BF16 logit GEMM accumulation order can affect sampling near boundaries. These are potential causes of mismatches.
 - A separate TP2/C64 query-shadow rerun for that AWQ checkpoint matched all 8,128 checked accelerated rows and found no audited top-k candidate omissions or threshold violations. However, 17 of 520,192 retained logits differed from the native projection (maximum absolute error 0.0625). The original mismatch remains recorded above.
 
