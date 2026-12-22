@@ -235,13 +235,6 @@ bench 0 1 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 8 0.9 runs/spark/rfc_qwen36_tp1
 bench 0 1 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.9 runs/spark/rfc_gemma4_int4_tp1
 ```
 
-## Aggregate new results
+## Benchmark output files
 
-Run the included `scripts/summarize_rfc_benchmarks.py`. It resolves Hugging Face cached `models--ORG--REPO/snapshots/HASH` paths back to checkpoint IDs, preserves the revision in CSV, and uses the saved `model_id`, `model_requested`, and pinned `model_revision` from new run manifests / worker configurations. Old standard Hugging Face snapshot paths are decoded without any hardcoded hashes. Unknown legacy paths are retained rather than guessed. The CSV keeps both full checkpoint identity and revision; presentation aliases are optional. Mean throughput, independent token agreement, same-state checked/expected and coverage are separate. New runs retain the exact input `--model` even for custom local checkpoints; the existing resolved `settings.model` remains unchanged for offline workers.
-
-```bash
-python scripts/summarize_rfc_benchmarks.py --runs runs
-python scripts/summarize_rfc_benchmarks.py --runs runs/spark
-```
-
-Outputs: `runs/rfc_results.csv`, `runs/rfc_results.md`, plus the corresponding files under `runs/spark`.
+Each run records throughput in `speed.csv` and `summary.csv`, independent sequence/token agreement in `accuracy.csv`, and same-state agreement in the corresponding diagnostic run's `accuracy.csv`. The manifest and worker configurations retain the original model identifier independently of the local checkpoint path.

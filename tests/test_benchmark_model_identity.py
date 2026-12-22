@@ -1,10 +1,8 @@
 """CPU-only regression coverage for benchmark checkpoint provenance."""
-import csv
 import json
 import os
 from pathlib import Path
-from subprocess import CompletedProcess, run
-import sys
+from subprocess import CompletedProcess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,7 +11,6 @@ from lighthead.data.model_cache import model_metadata, snapshot_identity
 from lighthead.research import serving_eval
 from lighthead.research.same_state import source_workloads
 
-ROOT = Path(__file__).resolve().parents[1]
 REVISION = 'a' * 40
 REPO = 'arbitrary-org/unseen-model'
 
@@ -34,7 +31,7 @@ class BenchmarkModelIdentityTests(unittest.TestCase):
         self.assertEqual(model_metadata('./local-model', '/other/' + REVISION)['model_id'],
                          './local-model')
 
-    def test_controller_persists_identity_and_aggregator_reads_new_and_legacy_runs(self):
+    def test_controller_persists_identity_for_benchmark_and_same_state(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             # Deliberately opaque resolved path: using basename or a fixed hash map
@@ -79,33 +76,6 @@ class BenchmarkModelIdentityTests(unittest.TestCase):
             settings, _ = next(source_workloads(out, None))
             self.assertEqual(settings['model_id'], REPO)
             self.assertEqual(settings['model'], str(resolved))
-
-            # The real controller writes summary.csv after run() via verify_run;
-            # it is a detection marker for the aggregator, not its input data.
-            (out / 'summary.csv').touch()
-            run([sys.executable, str(ROOT / 'scripts/summarize_rfc_benchmarks.py'),
-                 '--runs', str(root)], check=True, capture_output=True, text=True)
-            with (root / 'rfc_results.csv').open() as f:
-                row = next(csv.DictReader(f))
-            self.assertEqual(row['Model'], REPO)
-            self.assertEqual(row['Checkpoint'], REPO)
-            self.assertEqual(row['Gain'], '+20.00%')
-            # Simulate older output in a completely different HF cache root.
-            for key in ('model_id','model_requested','model_revision','model_requested_revision'):
-                man.pop(key)
-            (out / 'manifest.json').write_text(json.dumps(man))
-            cfg_path = out / man['jobs'][0]['path'] / 'config.json'
-            cfg = json.loads(cfg_path.read_text())
-            for key in ('model_id','model_requested','model_revision','model_requested_revision'):
-                cfg['settings'].pop(key)
-            cfg['settings']['model'] = f'/different-cache/models--arbitrary-org--unseen-model/snapshots/{REVISION}'
-            cfg_path.write_text(json.dumps(cfg))
-            run([sys.executable, str(ROOT / 'scripts/summarize_rfc_benchmarks.py'),
-                 '--runs', str(root)], check=True, capture_output=True, text=True)
-            with (root / 'rfc_results.csv').open() as f:
-                row = next(csv.DictReader(f))
-            self.assertEqual(row['Checkpoint'], REPO)
-            self.assertEqual(row['Revision'], REVISION)
 
 
 if __name__ == '__main__':
