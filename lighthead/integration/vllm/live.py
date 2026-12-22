@@ -3,7 +3,7 @@ Experimental neutral FP16 TP1 model-family extension; all original live guards r
 """
 import functools,inspect,os
 from pathlib import Path
-from lighthead.sampling.policy import Policy,allowed,serving_rows,MIXED_SCHEDULE
+from lighthead.sampling.policy import Policy,allowed,serving_rows,fixed_mixed_prefill_enabled,resolve_sampling_rows
 from lighthead.integration.shape_policy import dispatch_shapes
 from lighthead.native.lt_backend.cache import identity_config,revoke
 from lighthead.utils.common import sha
@@ -102,7 +102,7 @@ def install(runtime_config):
     graph_memory=cfg.get('graph_memory','legacy')
     compact_memory=bool(mode=='speed' and graph_memory=='compact')
     pad_m=bool(mode=='speed' and cfg.get('pad_m') and execution_mode=='performance' and not full_audit)
-    mixed_prefill=bool(mode=='speed' and execution_mode=='performance' and cfg.get('mixed_prefill',True) and not full_audit and not dynamic)
+    mixed_prefill=fixed_mixed_prefill_enabled(cfg)
     skip_padding_rows=bool(pad_m and cfg.get('skip_padding_rows',True))
     direct_fused=cfg.get('tp1_rescore_mode','native')=='direct_fused' and mode=='speed'
     query_rescue=bool(compact_memory and execution_mode=='performance' and cfg.get('tp1_query_rescue',True) and not full_audit)
@@ -607,10 +607,7 @@ def install(runtime_config):
         if mode=='stock':
             if profile:return profiled_stock(self,hidden_states,ib,grammar_output,m,'stock' if m else 'stock_non_decode')
             return old_runner(self,hidden_states,ib,grammar_output)
-        mixed=m==MIXED_SCHEDULE
-        if dynamic or mixed:
-            # Only vLLM's actual LM-head rows; never use scheduled prefill tokens.
-            m=serving_rows(ib)
+        m,mixed=resolve_sampling_rows(m,ib,dynamic=dynamic)
         s=self.sampler;bucket=state['dispatch'].get(m);p=state['paths'].get(bucket)
         verification = state['verification']
         if verification is not None:

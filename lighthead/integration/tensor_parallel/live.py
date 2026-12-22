@@ -43,7 +43,7 @@ def install(runtime_config):
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
-    from lighthead.sampling.policy import Policy,allowed,serving_rows
+    from lighthead.sampling.policy import Policy,allowed,fixed_mixed_prefill_enabled,resolve_sampling_rows
     from lighthead.sampling.sampler import check_native
     from lighthead.core.compact.graph import qualify_temperature
     from lighthead.data.checkpoint_tools.capture import digest
@@ -63,6 +63,7 @@ def install(runtime_config):
         raise ValueError('TP2 requires public full-gather collective graph configuration')
     mode=cfg['mode'];root=Path(cfg['root']);opt=cfg['sampler'];ms=cfg['batch_sizes']
     dynamic=bool(cfg.get('serving_dynamic'))
+    mixed_prefill=fixed_mixed_prefill_enabled(cfg)
     from lighthead.integration.runtime_compat import relaxed_runtime,version_issue,configure_reference_sampler,runner_api_issue,bf16_enabled
     relaxed=relaxed_runtime(cfg)
     issue=version_issue(vllm.__version__,relaxed=relaxed)
@@ -84,7 +85,7 @@ def install(runtime_config):
     if query_shadow and (not query_fallback or dynamic or profile):raise ValueError('query shadow requires fixed diagnostic query route')
     if query_fallback and cfg['variant'] not in ('progressive_int5','progressive_int6','progressive_int7'):
         raise ValueError('query fallback requires public three-stage progressive INT5/6/7 full_gather_graph speed mode')
-    state=dict(runner=None,paths={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic),counts=Counter(),shapes={},bad=0,rank=None,meta={})
+    state=dict(runner=None,paths={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic,allow_mixed=mixed_prefill),counts=Counter(),shapes={},bad=0,rank=None,meta={})
     startup_diag=None
     if os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR') and os.getenv('LIGHTHEAD_DEV_STARTUP_DIAGNOSTICS')=='1':
         from lighthead.integration.startup_diagnostics import RankDiagnostics
@@ -135,7 +136,7 @@ def install(runtime_config):
         result=old_load(self,*a,**kw);state['runner']=self;rank=get_tensor_model_parallel_rank();state['rank']=rank
         tp=get_tensor_model_parallel_world_size()
         if tp<2 or get_pp_group().world_size!=1:raise RuntimeError('LightHead sharded head requires TP>=2 and PP1')
-        state['meta']=dict(ready=False,rank=rank,tp=tp,mode=mode,reference='pytorch_native',variant=cfg['variant'])
+        state['meta']=dict(ready=False,rank=rank,tp=tp,mode=mode,reference='pytorch_native',variant=cfg['variant'],mixed_prefill_enabled=mixed_prefill)
         snapshot('model_loaded')
         if mode=='stock':state['meta']['ready']=True;save();return result
         spec=getattr(self,'speculative_config',None)
@@ -214,7 +215,7 @@ def install(runtime_config):
             # the timed decode path; no rank-specific native sampler is used.
             import hashlib,triton
             props=torch.cuda.get_device_properties(w.device)
-            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],query_fallback=query_fallback,query_mode=query_mode,seed_mode=seed_mode,query_shadow=query_shadow,dtype=str(w.dtype),softcap=softcap.cap if softcap is not None else None,variant=cfg['variant'])
+            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],mixed_prefill=mixed_prefill,query_fallback=query_fallback,query_mode=query_mode,seed_mode=seed_mode,query_shadow=query_shadow,dtype=str(w.dtype),softcap=softcap.cap if softcap is not None else None,variant=cfg['variant'])
             signature=hashlib.sha256(json.dumps(contract,sort_keys=True).encode()).digest()
             local=torch.tensor(list(signature),device=w.device,dtype=torch.uint8)
             peers=[torch.empty_like(local) for _ in range(2)]
@@ -405,7 +406,7 @@ def install(runtime_config):
             state['meta'].update(query_tile=next(iter(paths.values())).tile,query_short_tile=next(iter(paths.values())).short_tile)
         state['meta']['collective_graph_shapes']=sorted(state['collective_graphs'])
         state['meta'].update(cache_hit_ms=hits,profiled_ms=profiled,missing_cache_ms=missing,tp2_capacity_policy=cfg.get('tp2_capacity_policy','reference'),tp2_capacity_override=cfg.get('tp2_capacity_override',0),asset_source='legacy_rank_assets' if cfg.get('tp2_assets_override') else 'runtime_weights')
-        print(f'[LightHead] TP2 rank={rank} ready M={sorted(paths)}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
+        print(f'[LightHead] TP2 rank={rank} ready M={sorted(paths)}; Native hits={hits}; fresh={profiled}; mixed_prefill={mixed_prefill}; no E2E audit',flush=True)
         snapshot('head_ready',qualified_ms=sorted(paths),cache_hit_ms=hits,fresh_ms=profiled)
         save();return result
     @functools.wraps(old_execute)
@@ -426,8 +427,11 @@ def install(runtime_config):
                 result=profile_stock(state,m,lambda:old_runner(self,hidden_states,ib,grammar_output))
                 return result
             return old_runner(self,hidden_states,ib,grammar_output)
-        if dynamic:
-            m = serving_rows(ib)
+        # Scheduler metadata and logits-row shape are replicated across TP
+        # ranks. Resolve the same exact-M graph on each rank; local eligibility
+        # still only sets the disabled header in the existing collective.
+        m,mixed=resolve_sampling_rows(m,ib,dynamic=dynamic)
+        if mixed:state['counts'][f'mixed_prefill_seen_m{m}']+=1
         verification=state['verification']
         if verification is not None:
             if verification_allowed(self,self.sampler,ib,grammar_output,m,verification.paths,
@@ -467,7 +471,9 @@ def install(runtime_config):
             gathered_sync=collective.packet_for_audit() if query_shadow else None;token=sampler.token.clone()
         state['counts']['host_decisions']+=1
         if not ready:
-            state['counts']['bypass']+=1;state['counts'][f'bypass_m{m}']+=1;return old_runner(self,hidden_states,ib,grammar_output)
+            state['counts']['bypass']+=1;state['counts'][f'bypass_m{m}']+=1
+            if mixed:state['counts'][f'mixed_prefill_bypass_m{m}']+=1
+            return old_runner(self,hidden_states,ib,grammar_output)
         fallback=route!=0
         sparse_ranks=2 if not fallback else 0;cert_votes=2 if not fallback else 0;native_votes=0
         pos=positions[inds] if fallback or query_shadow else None
@@ -476,6 +482,7 @@ def install(runtime_config):
             if union>=0:
                 stats['union_sum']+=union;stats['union_measured_steps']=stats.get('union_measured_steps',0)+1
         stats=state['shapes'][str(m)];state['counts']['attempted']+=1
+        if mixed:state['counts'][f'mixed_prefill_attempted_m{m}']+=1
         args=(ib.expanded_idx_mapping,ib.idx_mapping,ib.idx_mapping_np,pos,ib.input_ids[inds],ib.expanded_local_pos,ib.seq_lens_cpu_upper_bound.numpy()) if fallback or query_shadow else None
         ref=None;filtered=None
         name=f'timed_sampler_route{route}';stats[name]=stats.get(name,0)+1

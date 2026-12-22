@@ -209,7 +209,9 @@ requests satisfy the existing fixed sampling policy. Capture dispatch uses
 tokens. Existing actual sampler, tensor, request, speculative, and workspace
 guards still apply. Unsupported or unqualified steps use Stock. Dynamic
 serving already selects its shape from the actual logits rows; its existing
-eligibility rules are unchanged. Strict and TP2 paths are unchanged.
+eligibility rules are unchanged. Ordinary fixed-request TP2 now shares the
+same mixed-schedule policy and actual-row resolver; TP2 requires an exact
+qualified M and does not use TP1 padding. Strict and speculative paths are unchanged.
 
 For padded captures, the staged GPU actual-M scalar gates screening,
 refinement, validation, candidate union, rescore packing and compact sampling.

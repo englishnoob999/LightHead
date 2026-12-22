@@ -73,6 +73,8 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
                      primary_rows=q.get('primary_rows') if query else None,
                      sparse_rescue_rows=q.get('sparse_rescue_rows') if query else None,
                      bypass_steps=counts.get(f'bypass_m{m}',0),
+                     mixed_prefill_attempted_steps=int(counts.get(f'mixed_prefill_attempted_m{m}',0)),
+                     mixed_prefill_attempted_rows=m*int(counts.get(f'mixed_prefill_attempted_m{m}',0)),
                      stock_split_tie_rows=None,stock_head_reject_rows=None,stock_sampler_reject_rows=None,
                      route_accounting_complete=(a==f+dense+full))
             # Local candidate/union counts are deliberately rank-separated.
@@ -111,8 +113,8 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
                        padded_steps=sum(r['padded_steps'] for r in shapes),
                        padded_actual_tokens=sum(r['padded_actual_tokens'] for r in shapes),
                        padding_rows=sum(r['padding_rows'] for r in shapes),
-                       skipped_padding_rows=sum(r['skipped_padding_rows'] for r in shapes),
-                       mixed_prefill_attempted_steps=sum(r['mixed_prefill_attempted_steps'] for r in shapes),
-                       mixed_prefill_attempted_rows=sum(r['mixed_prefill_attempted_rows'] for r in shapes))
+                       skipped_padding_rows=sum(r['skipped_padding_rows'] for r in shapes))
         summary['padded_pct_of_attempted']=pct(summary['padded_actual_tokens'],attempted)
+    summary.update(mixed_prefill_attempted_steps=sum(r['mixed_prefill_attempted_steps'] for r in shapes),
+                   mixed_prefill_attempted_rows=sum(r['mixed_prefill_attempted_rows'] for r in shapes))
     return summary,shapes

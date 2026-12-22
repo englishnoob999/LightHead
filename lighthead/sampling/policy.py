@@ -69,6 +69,23 @@ def serving_rows(batch):
     return batch.logits_indices.numel()
 
 
+def fixed_mixed_prefill_enabled(cfg):
+    """One fixed-request mixed-schedule gate for both TP1 and TP2.
+
+    Dynamic serving already uses the sampler's actual rows; strict/audit and
+    speculative paths must not opt into the ordinary mixed policy.
+    """
+    return bool(cfg.get('mode')=='speed' and cfg.get('execution_mode','strict')=='performance'
+                and cfg.get('mixed_prefill',True) and not cfg.get('dev_full_audit')
+                and not cfg.get('serving_dynamic'))
+
+
+def resolve_sampling_rows(scheduled_m,batch,*,dynamic=False):
+    """Translate a policy sentinel to the actual LM-head M, not prefill length."""
+    mixed=scheduled_m==MIXED_SCHEDULE
+    return (serving_rows(batch) if dynamic or mixed else scheduled_m),mixed
+
+
 def allowed(s,ib,grammar,runner,opt,sampler_type,m,max_k=None):
     dynamic=max_k is not None
     try:

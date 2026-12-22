@@ -41,9 +41,12 @@ class PaddingPolicy(unittest.TestCase):
             self.assertEqual(dispatch_shapes(cfg['batch_sizes'],padding=True)[17],32)
             self.assertEqual(dispatch_shapes(cfg['batch_sizes'],padding=True)[33],64)
             self.assertFalse(options(2,64)['pad_m'])
-            self.assertFalse(options(2,64)['mixed_prefill'])
+            self.assertTrue(options(2,64)['mixed_prefill'])
+            self.assertFalse(options(2,64)['skip_padding_rows'])
+            self.assertFalse(options(2,64,decode_widths={4:16})['mixed_prefill'])
             os.environ.update(LIGHTHEAD_MIXED_PREFILL='0',LIGHTHEAD_SKIP_PADDING_ROWS='0')
             self.assertFalse(options(1,64)['mixed_prefill']);self.assertFalse(options(1,64)['skip_padding_rows'])
+            self.assertFalse(options(2,64)['mixed_prefill'])
             os.environ.update(LIGHTHEAD_MIXED_PREFILL='1',LIGHTHEAD_SKIP_PADDING_ROWS='1')
             os.environ['LIGHTHEAD_MODE']='strict'
             cfg=options(1,64)

@@ -69,9 +69,15 @@ M is the number of logits rows vLLM gathers for sampling, including mixed
 prefill/decode and any speculative verification rows. Ordinary serving
 defaults to a maximum M of 16 (or the smaller engine limit). To use larger
 batches, set `LIGHTHEAD_MAX_M=64` with `--max-num-seqs 64`. Default captures are
-1–16, 32, 64 and the configured maximum within the limit. Intermediate
-actual M can use a larger qualified graph without adding scheduler requests
-or KV-cache entries. For example, TP1 M=21 can use the M=32 capture.
+1–16, 32, 64 and the configured maximum within the limit.
+Ordinary fixed-request performance mode enables mixed prefill/decode on both
+TP1 and TP2, with the same scheduling and sampler guards. TP2 uses exact
+qualified M, not TP1's padded capture dispatch. To disable mixed scheduling
+for an offline benchmark, pass `--no-mixed-prefill`.
+
+For TP1 only, intermediate actual M can use a larger qualified graph without
+adding scheduler requests or KV-cache entries. For example, M=21 can use
+the M=32 capture.
 
 For a tighter graph-memory budget, set
 `LIGHTHEAD_BATCH_SIZES=1,2,4,8,16,32,64` with a compatible maximum.
