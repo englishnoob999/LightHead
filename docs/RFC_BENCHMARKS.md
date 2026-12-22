@@ -1,6 +1,6 @@
 # LightHead RFC benchmark log (L40S / DGX Spark)
 
-Snapshot: 2026-12-22 JST. Source: initial aggregate results (36 model/TP/concurrency combinations), plus 8 additional Gemma4-26B-A4B AWQ INT4 correctness results. This is a working record, not yet a publication claim.
+Snapshot: 2026-12-22 JST. Source: 44 measured model/TP/concurrency combinations. This is a working record, not yet a publication claim.
 
 ## Hardware and experiment settings
 
@@ -9,7 +9,7 @@ Snapshot: 2026-12-22 JST. Source: initial aggregate results (36 model/TP/concurr
 | L40S server | NVIDIA L40S × 2, 48 GB VRAM per GPU | 1, 2 | Measured below |
 | DGX Spark | NVIDIA GB10, single GPU, unified memory | 1 | Planned; no results yet |
 
-- Stock: vLLM without Qrita, same model and sampling settings as LightHead; stock and speed each run twice. Gains below use the ratio of mean throughputs unless otherwise noted.
+- Stock: vLLM without Qrita, same model and sampling settings as LightHead; stock and speed each run twice. Gains below use the ratio of the two mean throughputs.
 - C = concurrency (1, 16, 32, 64); input 1024 tokens; output 128 tokens; max model length 2048; fixed output length; temperature 0.6; top-k 20; top-p 0.95.
 - `VLLM_ENABLE_V1_MULTIPROCESSING=0`; `--linear-backend auto`; performance mode; TP2 native seed + direct_fused_global + query fallback. Qwen3.5/3.6 coarse INT5, Qwen3.8/Gemma4 coarse INT7. Body quantization and coarse head bit width are different.
 - vLLM, torch, CUDA, driver, actual selected linear/MoE backend, exact commit and GPU topology were not included in the attached results. Capture them alongside the next run; do not infer exact software versions from the table.
@@ -43,10 +43,10 @@ Each cell: **Stock vLLM → LightHead throughput (tok/s), with relative gain in 
 | Qwen3.6-35B-A3B INT4 | MoE | 1 | 116.83 → 127.39 (+9.04%) | 933.83 → 1018.88 (+9.11%) | 1406.52 → 1562.94 (+11.12%) | 1914.39 → 2192.66 (+14.54%) |
 | Qwen3.6-35B-A3B INT4 | MoE | 2 | 151.53 → 141.05 (-6.91%) | 1253.90 → 1301.71 (+3.81%) | 1913.70 → 2146.22 (+12.15%) | 2687.26 → 3311.58 (+23.23%) |
 | Gemma4-26B-A4B FP8 | MoE | 2 | 146.81 → 146.25 (-0.38%) | 914.13 → 964.77 (+5.54%) | 1498.14 → 1672.09 (+11.61%) | 2336.28 → 2868.88 (+22.80%) |
-| Gemma4-26B-A4B AWQ INT4 G32 | MoE | 1 ‡ | 124.64 → 142.00 (+13.93%) | 930.42 → 1016.13 (+9.21%) | 1509.12 → 1676.30 (+11.08%) | 2351.87 → 2739.76 (+16.49%) |
-| Gemma4-26B-A4B AWQ INT4 G32 | MoE | 2 | Pending | Pending | Pending | Pending |
+| Gemma4-26B-A4B AWQ INT4 G32 | MoE | 1 | 124.11 → 142.00 (+14.41%) | 932.19 → 1016.13 (+9.00%) | 1503.21 → 1676.30 (+11.51%) | 2350.55 → 2739.75 (+16.56%) |
+| Gemma4-26B-A4B AWQ INT4 G32 | MoE | 2 | 158.10 → 157.12 (-0.62%) | 1122.75 → 1197.13 (+6.62%) | 1820.31 → 2088.27 (+14.72%) | 2752.60 → 3532.16 (+28.32%) |
 
-† No LightHead attempts; not an accelerated comparison. ‡ AWQ TP1 gain compares the mean of two LightHead runs with Stock run 1 because Stock run 2 throughput was not provided. Pending = throughput data not yet available in this report.
+† No LightHead attempts; not an accelerated comparison.
 
 ## L40S token agreement
 
