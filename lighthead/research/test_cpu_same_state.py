@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from lighthead.utils.common import read, write
-from lighthead.research.same_state import summarize, source_workloads, requests_for
+from lighthead.research.same_state import summarize, source_workloads, requests_for, main
 
 class SameStateTests(unittest.TestCase):
     def setUp(self):
@@ -49,6 +49,48 @@ class SameStateTests(unittest.TestCase):
     def test_missing_fast_shape(self):
         self.z['coverage']['1']['compact_fast']=0;write(self.root/'result.json',self.z)
         r=self.summary();self.assertEqual(r['status'],'INCOMPLETE');self.assertEqual(r['missing_fast_ms'],'1')
+    def fixed_split(self):
+        # C=2, but the scheduler ran both fixed-length requests individually.
+        self.a.update(staggered=False, output_len=2)
+        write(self.root/'config.json',dict(mode='speed',trace=True,shadow=True,settings=self.a))
+        self.tokens=[[10,11],[20,21]]
+        write(self.root/'tokens.json',self.tokens)
+        self.records=[]
+        for i,ids in enumerate(self.tokens):
+            for j,t in enumerate(ids):
+                row=dict(seed=102+i,pos=1+j,input=(4+2*i) if not j else ids[j-1],
+                         hidden='hash',token=t,native_token=t,sampled=1,rejected=0)
+                self.records.append(dict(step=len(self.records)+1,m=1,shape=[1,4096],
+                    dtype='torch.float16',rows=[row],shadow_requested=True,shadow_checked=True,
+                    shadow_input_equal=True,accounting_bad=0))
+        self.save(0);self.save(1)
+        self.z.update(tokens=4,coverage={'1':dict(compact_fast=4,fast_rows=4),
+            '2':dict(compact_fast=0,fast_rows=0)},compact_fast_tokens=4,attempted_tokens=4)
+        write(self.root/'result.json',self.z)
+    def test_fixed_split_uses_observed_m(self):
+        self.fixed_split()
+        r=self.summary();self.assertEqual(r['status'],'PASS');self.assertEqual(r['missing_fast_ms'],'')
+        self.assertEqual(r['checked_tokens'],4);self.assertEqual(r['compact_fast_tokens'],4)
+    def test_observed_shape_without_fast_rows_is_incomplete(self):
+        self.fixed_split()
+        self.z['coverage']['1']['fast_rows']=0
+        write(self.root/'result.json',self.z)
+        r=self.summary();self.assertEqual(r['status'],'INCOMPLETE');self.assertEqual(r['missing_fast_ms'],'1')
+    def test_resummarize_existing_run(self):
+        self.fixed_split()
+        write(self.root/'manifest.json',dict(complete=True,diagnostic_only=True,
+              verification='same_state_native',jobs=[dict(c=2,mode='speed',repeat=1,path='.',returncode=0)]))
+        self.assertEqual(main(['--summarize-run',str(self.root)]),0)
+        self.assertTrue(read(self.root/'accuracy.json')['passed'])
+        self.assertIn('PASS',(self.root/'accuracy.csv').read_text())
+        self.records[0]['rows'][0]['native_token']=999;self.save(1)
+        self.assertEqual(main(['--summarize-run',str(self.root)]),2)
+        self.assertFalse(read(self.root/'accuracy.json')['passed'])
+    def test_resummarize_rejects_incomplete_manifest(self):
+        write(self.root/'manifest.json',dict(complete=False,diagnostic_only=True,
+              verification='same_state_native',jobs=[]))
+        with self.assertRaises(ValueError):main(['--summarize-run',str(self.root)])
+        self.assertFalse((self.root/'accuracy.csv').exists())
     def test_accounting_error(self):
         self.records[0]['accounting_bad']=1;self.save(0);self.assertEqual(self.summary()['status'],'MISMATCH')
     def test_api_error(self):

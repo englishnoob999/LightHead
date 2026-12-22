@@ -75,8 +75,16 @@ def summarize(folder, c, repeat):
                                   m=rows[0]['m'], output_token=token, lighthead_tokens=actual,
                                   native_tokens=native))
         seq_checked += int(all_checked); seq_matched += int(all_match and all_checked)
-    expected_ms = [c] if not a['staggered'] else list(range(1, c+1))
-    missing_ms = [m for m in expected_ms if z['coverage'].get(str(m), {}).get('compact_fast', 0) <= 0]
+    # Concurrency describes requests, not the actual logits batch M. Even
+    # fixed-length workloads may be split by the scheduler (e.g. 64 -> 24+40).
+    # Require compact execution on every observed output-row shape, not on
+    # hypothetical shapes which the scheduler never produced.
+    observed_ms = sorted({row['m'] for trace in traces for row in trace.values()})
+    missing_ms = []
+    for m in observed_ms:
+        coverage = z['coverage'].get(str(m), {})
+        if coverage.get('fast_rows', coverage.get('compact_fast', 0)) <= 0:
+            missing_ms.append(m)
     accounting_bad = sum(s['accounting_bad'] + s['api_bad'] + s['input_bad'] for s in stats)
     mismatch = bool(diffs or rank_bad or any(s['shadow_bad'] or s['accounting_bad'] or s['api_bad'] or s['input_bad'] for s in stats))
     complete = complete and checked == total and not missing_ms and z['compact_fast_tokens'] > 0
@@ -100,15 +108,48 @@ def summarize(folder, c, repeat):
     return result, stats, diffs
 
 
+def write_report(out, summary, coverage, diffs, complete):
+    if summary:
+        csvwrite(out/'accuracy.csv', summary); csvwrite(out/'trace_coverage.csv', coverage)
+    write(out/'accuracy.json', dict(complete=complete, passed=complete and bool(summary) and all(r['status']=='PASS' for r in summary), rows=summary, coverage=coverage, mismatches=diffs,
+         note='Same live hidden-state and supported seeded sampling context; reference token sequences follow the actual LightHead trajectory. Not independent E2E generation or a proof for all inputs. No throughput measurement.'))
+
+
+def status_code(summary):
+    if not summary or any(r['status']=='INCOMPLETE' for r in summary): return 3
+    if any(r['status']=='MISMATCH' for r in summary): return 2
+    return 0
+
+
+def resummarize(out):
+    """Rebuild reports from completed trace files; no GPU or generation."""
+    out = Path(out).resolve()
+    manifest = read(out/'manifest.json')
+    if (manifest.get('complete') is not True or manifest.get('diagnostic_only') is not True
+            or manifest.get('verification') != 'same_state_native' or not manifest.get('jobs')):
+        raise ValueError('complete same-state diagnostic run required')
+    summary=[]; coverage=[]; diffs=[]
+    for job in manifest['jobs']:
+        if job.get('returncode') != 0 or job.get('mode') != 'speed':
+            raise ValueError('invalid or failed same-state diagnostic job')
+        folder=(out/job['path']).resolve()
+        if not folder.is_relative_to(out):
+            raise ValueError('invalid diagnostic job path')
+        row, stats, failures=summarize(folder, job['c'], job['repeat'])
+        summary.append(row); coverage.extend(stats); diffs.extend(failures)
+    # Do not replace the reports until every original trace was checked.
+    write_report(out, summary, coverage, diffs, True)
+    for row in summary:
+        print(f"C={row['c']} TP={row['tp']} repeat={row['repeat']} {row['status']} | Native token match: {row['matching_tokens']}/{row['expected_tokens']} | fast tokens: {row['compact_fast_tokens']}", flush=True)
+    return status_code(summary)
+
+
 def execute(out, workloads, repeats):
     out = Path(out).resolve(); out.mkdir(parents=True, exist_ok=False)
     jobs=[]; summary=[]; coverage=[]; diffs=[]
     def save(complete=False):
         write(out/'manifest.json', dict(complete=complete, diagnostic_only=True, verification='same_state_native', jobs=jobs))
-        if summary:
-            csvwrite(out/'accuracy.csv', summary); csvwrite(out/'trace_coverage.csv', coverage)
-        write(out/'accuracy.json', dict(complete=complete, passed=complete and bool(summary) and all(r['status']=='PASS' for r in summary), rows=summary, coverage=coverage, mismatches=diffs,
-             note='Same live hidden-state and supported seeded sampling context; reference token sequences follow the actual LightHead trajectory. Not independent E2E generation or a proof for all inputs. No throughput measurement.'))
+        write_report(out, summary, coverage, diffs, complete)
     save()
     for settings, bank in workloads:
         c = settings['concurrency']; root=out/f'c{c}'; root.mkdir()
@@ -128,9 +169,7 @@ def execute(out, workloads, repeats):
                   f"same input: {row['same_input_verified']} | Native token match: {row['matching_tokens']}/{row['expected_tokens']} "
                   f"| exact sequences: {row['exact_sequences']}/{row['total_sequences']} | fast tokens: {row['compact_fast_tokens']}", flush=True)
     save(True)
-    if not summary or any(r['status']=='INCOMPLETE' for r in summary): return 3
-    if any(r['status']=='MISMATCH' for r in summary): return 2
-    return 0
+    return status_code(summary)
 
 
 def source_workloads(base, batch_sizes):
@@ -164,6 +203,10 @@ def direct_workloads(a):
 
 def main(argv=None):
     argv=sys.argv[1:] if argv is None else argv
+    if any(x=='--summarize-run' or x.startswith('--summarize-run=') for x in argv):
+        p=argparse.ArgumentParser(description='Rebuild same-state accuracy reports from a completed trace run without GPUs')
+        p.add_argument('--summarize-run',type=Path,required=True)
+        return resummarize(p.parse_args(argv).summarize_run)
     replay=any(x=='--from-run' or x.startswith('--from-run=') for x in argv)
     if replay:
         p=argparse.ArgumentParser(description='Re-run an existing benchmark workload on GPUs with same-state Native comparison (not an offline token comparison)')
