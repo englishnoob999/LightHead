@@ -58,7 +58,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
 
     def approximate(self,x):
         """Native INT5 projection in the shard-specific channel order."""
-        return self.layers[0](x.index_select(1,self.perm).contiguous())[:,:self.n].contiguous()
+        return self.layers[0](self.coarse_input(x))[:,:self.n].contiguous()
 
     def _fused_candidates(self,x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,profile=None,actual_m=None):
         """Shared fixed/dynamic single-launch screening and low-digit refinement.
@@ -139,7 +139,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
             from lighthead.bounds.bf16 import sanitize
             x,domain_bad=sanitize(x)
         gb=tr.next_power_of_2(self.ng);db=tr.next_power_of_2(d)
-        hp=x.index_select(1,self.perm).contiguous();y=self.layers[0](hp) if approximate_logits is None else approximate_logits
+        hp=x.index_select(1,self.perm).contiguous();y=self.project_coarse(hp) if approximate_logits is None else approximate_logits
         if y.dtype!=x.dtype or y.ndim!=2 or y.shape[0]!=m or y.shape[1]<n:raise ValueError('Humming output contract')
         y=y[:,:n].contiguous()
         if profile:profile.mark('coarse_end')
@@ -237,7 +237,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 x,domain_bad=sanitize(x)
         gb=tr.next_power_of_2(self.ng);db=tr.next_power_of_2(d)
         if head_events is not None:head_events[0].record()
-        hp=x.index_select(1,self.perm).contiguous();y=self.layers[0](hp) if approximate_logits is None else approximate_logits
+        hp=x.index_select(1,self.perm).contiguous();y=self.project_coarse(hp) if approximate_logits is None else approximate_logits
         if y.dtype!=x.dtype or y.ndim!=2 or y.shape[0]!=m or y.shape[1]<n:raise ValueError('Humming output contract')
         y=y[:,:n].contiguous()
         if head_events is not None:head_events[1].record()

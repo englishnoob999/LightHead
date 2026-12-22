@@ -168,6 +168,7 @@ def install(runtime_config):
             issues=projection_issues(model,hf,lm,lp,shape=(stride,d),vocab=n,tp=tp,
                 model_dtype=self.model_config.dtype,allowed_dtypes=(torch.float16,torch.bfloat16) if native16 else (torch.float16,),
                 quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),allow_softcap=gemma_softcap,performance=relaxed and not spec_target)
+            if d%256 and not progressive:issues.append('non-256 hidden size requires ordinary progressive screening')
             if new_model and not native16 and not relaxed:issues.append('new model TP2 requires ordinary public three-stage progressive full_gather_graph')
             if not relaxed and hf.model_type in GEMMA4_TYPES and getattr(lp,'soft_cap',None) is not None and not gemma_softcap:
                 issues.append('Gemma4 TP2 softcap requires --tp2-query-fallback and exact reviewed LogitsProcessor')
@@ -395,7 +396,7 @@ def install(runtime_config):
         torch.cuda.synchronize(w.device);extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
         if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra
         state.update(paths=paths,samplers=samplers,shapes=shapes,stock=stock,head=h,lib=lib,n=n,s=s,softcap=softcap)
-        state['meta'].update(ready=True,local_n=s,padded_n=padded,additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,temperature_cases=temp_cases,profiler_qualification=False,isolated_qualification=True,caps={str(m):p.cap for m,p in paths.items()},tuned_configs=configs,strategy=cfg.get('strategy'),packet_caps={str(m):p.packet_cap for m,p in paths.items()},packet_bytes={str(m):16*m*(p.packet_cap+4) for m,p in paths.items()},sync_contract=state.get('sync_contract'),normal_collectives=2 if global_threshold else 1,normal_host_decisions=1);
+        state['meta'].update(ready=True,local_n=s,padded_n=padded,hidden_size=h.d,coarse_hidden_size=getattr(h,'coarse_d',h.d),additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,temperature_cases=temp_cases,profiler_qualification=False,isolated_qualification=True,caps={str(m):p.cap for m,p in paths.items()},tuned_configs=configs,strategy=cfg.get('strategy'),packet_caps={str(m):p.packet_cap for m,p in paths.items()},packet_bytes={str(m):16*m*(p.packet_cap+4) for m,p in paths.items()},sync_contract=state.get('sync_contract'),normal_collectives=2 if global_threshold else 1,normal_host_decisions=1);
         state['meta'].update(dtype=str(w.dtype),softcap=softcap.cap if softcap is not None else None)
         state['meta']['tp2_query_fallback']=query_fallback
         if query_fallback:

@@ -56,11 +56,11 @@ def main():
         for m in sorted(set(a.batch_sizes)):
             train,hold=split_indices(len(hs),m,a.train_batches,a.holdout_batches);print(f'[humming tuning] M={m} train={len(train)} holdout={len(hold)}',flush=True)
             base=heuristic(layer,m);configs=[None]+candidates(base,m,lc.shape_n,lc.shape_k,a.max_candidates)
-            x=hs[train[0]].to(w.device).contiguous();hp=x.index_select(1,head.perm).contiguous();raw_train=[hs[ix].to(w.device).contiguous() for ix in train]
+            x=hs[train[0]].to(w.device).contiguous();hp=head.coarse_input(x);raw_train=[hs[ix].to(w.device).contiguous() for ix in train]
             # Synthetic stress probes are tuning inputs, not final evaluation.
             rng=torch.Generator(device=w.device).manual_seed(a.seed+m)
             raw_train += [torch.randn(x.shape,device=w.device,dtype=x.dtype,generator=rng)*s for s in (.001,.125,1.)]
-            train_x=[xx.index_select(1,head.perm).contiguous() for xx in raw_train]
+            train_x=[head.coarse_input(xx) for xx in raw_train]
             stock_refs=[F.linear(xx,w) for xx in raw_train]
             initial_audit=InitialAudit(head,raw_train[0],stock_refs[0])
             refs=[layer(xx).clone() for xx in train_x];torch.cuda.synchronize()
@@ -140,9 +140,9 @@ def main():
             for idx in dict.fromkeys((0,winner)):
                 cfg=byidx[idx][1]
                 if cfg is not None:startup_check(head,{str(m):cfg})
-                z=hs[hold[0]].to(w.device).index_select(1,head.perm).contiguous();g,y=capture(lambda:invoke(layer,z,cfg),w.device)
+                z=head.coarse_input(hs[hold[0]].to(w.device));g,y=capture(lambda:invoke(layer,z,cfg),w.device)
                 for i,ix in enumerate(hold):
-                    xx=hs[ix].to(w.device).contiguous();z.copy_(xx.index_select(1,head.perm));ia=InitialAudit(head,xx,F.linear(xx,w));eager=invoke(layer,z,cfg);g.replay()
+                    xx=hs[ix].to(w.device).contiguous();z.copy_(head.coarse_input(xx));ia=InitialAudit(head,xx,F.linear(xx,w));eager=invoke(layer,z,cfg);g.replay()
                     for kind,output in (('eager',eager),('graph',y)):
                         rr=ia.check(output,stats=True);initial_holdout.append(dict(index=idx,batch=i,kind=kind,**rr))
                         if not clean(rr):

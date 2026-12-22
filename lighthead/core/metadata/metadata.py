@@ -10,6 +10,7 @@ from lighthead.quantization.joint.quant import Objective,fit_base,fit_residual
 from lighthead.quantization.objectives.quant import reconstruct
 from lighthead.kernels.native_layers.core import unpack
 from lighthead.quantization.ablation import fit_proxy,certificate_diagonal,signed_maxabs
+from .coarse_padding import padded_hidden_size,pad_coarse_payload,pad_coarse_input
 
 class DirectedResidualMetadata:
     def __init__(self,a,w,l,ngamma,method,policy):
@@ -29,7 +30,10 @@ class DirectedResidualMetadata:
         self.wn=torch.cat(wn);del wn
         self.perm=l.perm;self.g=l.group
         memory('weight validation',force=True)
-        self.acc=acc_bound(self.d)
+        self.coarse_d=padded_hidden_size(self.d)
+        # The shared bound must cover the potentially longer coarse GEMM.
+        # All exact rescoring and residual arithmetic still use the real D.
+        self.acc=acc_bound(self.coarse_d)
         if w.dtype not in (torch.float16,torch.bfloat16) or not bool(torch.isfinite(w).all()) or self.d<1 or self.n<1:raise ValueError("empty head")
         if w.dtype==torch.bfloat16:
             from lighthead.bounds.bf16 import weight_domain_ok
@@ -51,7 +55,7 @@ class DirectedResidualMetadata:
             if sc.b_dtype.num_bits!=b or getattr(sc,'has_zero_point',False) or (getattr(sc,'hadamard_block_size',0) or 0)>1:raise ValueError('unsupported native schema')
             return layer
         memory('Humming layer allocation',report=True)
-        self.layers=[make_layer(b,k) for _,_,_,b,k in branches]
+        self.layers=[make_layer(b,self.coarse_d) for _,_,_,b,k in branches]
         memory('base fit',force=True,report=True)
         # Retain packed auxiliary payload only, rebuild weights in batches for metadata.
         configs=list(PLANES[method]);self.configs=configs
@@ -73,15 +77,17 @@ class DirectedResidualMetadata:
             memory(f'base fit {st}/{self.n}')
             ww=w[st:st+a.batch];qs=quant(ww);q=torch.cat([z[0] for z in qs],1);qh=q.to(w.dtype).double();e=torch.maximum((ww.double()-original(q)).abs(),(ww.double()-original(qh)).abs());res_sum+=e.square().sum(0)
             for j,(layer,(qb,c,s),br) in enumerate(zip(self.layers,qs,branches)):
-                raw=ops.pack_weight((c+(1<<(br[3]-1))).contiguous(),br[3]);
+                physical_c,physical_s=pad_coarse_payload(c,s,self.coarse_d,self.g)
+                raw=ops.pack_weight((physical_c+(1<<(br[3]-1))).contiguous(),br[3]);
                 try:decoded=ops.unpack_weight(raw,br[3],dtype=torch.int32)
                 except TypeError:decoded=ops.unpack_weight(raw,br[3])
-                if not torch.equal(decoded.int(),c+(1<<(br[3]-1))):raise ValueError('pack/unpack mismatch')
+                if not torch.equal(decoded.int(),physical_c+(1<<(br[3]-1))):raise ValueError('pack/unpack mismatch')
                 if s.dtype!=w.dtype or layer.weight_scale.dtype!=s.dtype or not bool(torch.isfinite(s).all()) or not bool(torch.isfinite(qb.to(w.dtype)).all()):raise ValueError('invalid base scale/dequant')
-                dq=dequantize_weight(raw,s,None,None,layer.weight_schema.b_dtype,packed=True).double()
-                if not bool(((dq==qb)|(dq==qb.to(w.dtype).double())).all()):raise ValueError('dequant mismatch')
-                layer.weight[st:st+len(ww)].copy_(raw);layer.weight_scale[st:st+len(ww)].copy_(s);qns[j].append(norm(upper_f32(torch.maximum(qb.abs(),qb.to(w.dtype).double().abs()))))
-            if guard is not None:del qs,q,qh,e,qb,c,s,raw,decoded,dq
+                dq=dequantize_weight(raw,physical_s,None,None,layer.weight_schema.b_dtype,packed=True).double()
+                expected=pad_coarse_input(qb,self.coarse_d)
+                if not bool(((dq==expected)|(dq==expected.to(w.dtype).double())).all()):raise ValueError('dequant mismatch')
+                layer.weight[st:st+len(ww)].copy_(raw);layer.weight_scale[st:st+len(ww)].copy_(physical_s);qns[j].append(norm(upper_f32(torch.maximum(qb.abs(),qb.to(w.dtype).double().abs()))))
+            if guard is not None:del qs,q,qh,e,qb,c,s,raw,decoded,dq,physical_c,physical_s,expected
             progress=st==0 or (st//a.batch)%16==0 or st+len(ww)==self.n
             memory(f'base fit {st+len(ww)}/{self.n}',report=progress)
             if progress:print(f"[progressive quantization] base fit {st+len(ww)}/{self.n}",flush=True)
@@ -107,7 +113,7 @@ class DirectedResidualMetadata:
                 raw=layer.weight[st:st+len(ww)].contiguous();s=layer.weight_scale[st:st+len(ww)]
                 try:decoded=ops.unpack_weight(raw,br[3],dtype=torch.int32)
                 except TypeError:decoded=ops.unpack_weight(raw,br[3])
-                qs.append(reconstruct(decoded.int()-(1<<(br[3]-1)),s,self.g))
+                qs.append(reconstruct(decoded.int()-(1<<(br[3]-1)),s,self.g)[:,:self.d])
             q=torch.cat(qs,1);qh=q.to(w.dtype).double();r=ww.double()-original(q);rh=ww.double()-original(qh);
             def envelope(mag,steps):
                 if w.dtype==torch.bfloat16:

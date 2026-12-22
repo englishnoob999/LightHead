@@ -34,8 +34,16 @@ requires:
 - An effective floating FP16/BF16 head with contiguous original weights and
   compatible model dtype, projection geometry and native GEMM arithmetic.
   The body can use GPTQ, other low-bit quantization or a floating dtype.
-- Hidden size of at least 256, divisible by 256. Ordinary vocabulary
-  geometry is at least 4,096 and divisible by 128.
+- Hidden size of at least 256, divisible by 128 for ordinary performance
+  mode with progressive screening. Other paths retain the 256 alignment
+  requirement. Ordinary vocabulary geometry is at least 4,096 and divisible
+  by 128.
+- The low-bit Humming coarse projection zero-pads K to a multiple of 256
+  when necessary. Native seed/rescore and dense fallback, real-channel
+  residual planes and certificate groups retain the original hidden size.
+  The accumulation bound uses the larger physical K. The aligned path is
+  unchanged; split/direct INT8, strict mode and speculative paths do not
+  opt into this extension.
 - Compatible vLLM model-state projection and sampler API, without LM head
   bias, logits-as-input or non-unit logit scale. A compatible positive
   softcap is supported on certain TP1/TP2 paths.
@@ -110,3 +118,19 @@ The offline Gemma 4 benchmark uses `language_model_only=True` for both engines
 and the same-state arm. This avoids unused media encoder budgets. Live
 multimodal serving retains vLLM's behavior. These Gemma 4 examples require
 GPU validation before interpreting speed or coverage.
+
+## Experimental non-256 hidden size (Nemotron-H)
+
+Nemotron-Labs-Cascade-3-30B-A3B has D=2688 and a vocabulary of 131072.
+Ordinary performance-mode progressive screening can now prepare a coarse
+Humming K=2816 payload while keeping D=2688 native projections. The
+additional 128 signed codes and hidden values are zero, and their scale is
+one. Residual planes never include the padding. No native weight or model
+configuration is rewritten.
+
+This is a geometry extension, not a GPU-validated Nemotron compatibility
+claim. The loaded model-state and sampler must pass the existing startup
+qualification, and same-state accuracy, fallback coverage and throughput
+must each be verified on the actual checkpoint. The official BF16 checkpoint
+requires over 58 GiB for weights alone; use sufficient VRAM or an appropriate
+body-quantized checkpoint retaining a floating head.

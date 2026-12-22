@@ -105,11 +105,11 @@ def startup_check(head,plans):
         if c is None:continue
         m=int(key);check_config(l,m,c)
         x=torch.zeros((m,head.d),device=dev,dtype=torch.float16)
-        hp=x.index_select(1,head.perm).contiguous()
+        hp=head.coarse_input(x)
         g,y=capture(lambda:invoke(l,hp,c),dev)
         for scale in (.125,1.,.001):
             x.copy_(torch.randn(x.shape,device=dev,dtype=x.dtype,generator=rng)*scale)
-            hp.copy_(x.index_select(1,head.perm));ref=F.linear(x,head.w)
+            hp.copy_(head.coarse_input(x));ref=F.linear(x,head.w)
             audit=InitialAudit(head,x,ref);eager=invoke(l,hp,c);g.replay()
             for output in (eager,y):
                 r=audit.check(output)

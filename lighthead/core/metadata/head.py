@@ -10,6 +10,7 @@ from lighthead.kernels.seed_gather.kernels import seed_gather
 from lighthead.bounds.directed.head import norm
 from lighthead.bounds.screening.kernels import initial_emit,validate_mask,validate_meta,refine_emit
 from .metadata import DirectedResidualMetadata
+from .coarse_padding import pad_coarse_input
 from .kernels import group_norm,seed_interval,refine_three
 
 class ProgressiveResidualHead(DirectedResidualMetadata):
@@ -34,6 +35,15 @@ class ProgressiveResidualHead(DirectedResidualMetadata):
         self.base_mode=base_mode;self.direct_q=None
         if len(self.layers)!=1 or self.bias is not None or any(p[4]!=1 or p[5]!=1. for p in self.planes):raise ValueError('unsupported payload')
 
+    def coarse_input(self,x):
+        """Permuted and physically padded Humming input (never used for rescoring)."""
+        return pad_coarse_input(x.index_select(1,self.perm).contiguous(),getattr(self,'coarse_d',self.d))
+
+    def project_coarse(self,hp):
+        # hp remains unpadded for residual kernels. Split-INT8 has no coarse_d
+        # and keeps its established aligned path.
+        return self.layers[0](pad_coarse_input(hp,getattr(self,'coarse_d',self.d)))
+
     def candidates(self,x,seed_capacity,seed_count,snapshots=False):
         m,d=x.shape;n=self.n;dev=x.device
         if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
@@ -43,7 +53,7 @@ class ProgressiveResidualHead(DirectedResidualMetadata):
             from lighthead.bounds.bf16 import sanitize
             x,domain_bad=sanitize(x)
         gb=tr.next_power_of_2(self.ng);db=tr.next_power_of_2(d)
-        hp=x.index_select(1,self.perm).contiguous();y=self.layers[0](hp)
+        hp=x.index_select(1,self.perm).contiguous();y=self.project_coarse(hp)
         if y.dtype!=x.dtype or y.ndim!=2 or y.shape[0]!=m or y.shape[1]<n:raise ValueError('Humming output contract')
         y=y[:,:n].contiguous();hn=norm(x);bad=torch.zeros(1,device=dev,dtype=torch.int32)
         an=torch.empty((m,self.ng),device=dev,dtype=torch.float32)

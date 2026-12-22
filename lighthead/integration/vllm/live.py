@@ -333,8 +333,11 @@ def install(runtime_config):
         if issues:
             reason=f'unsupported {role or "target"} model/head layout: '+'; '.join(issues)
             reject_startup(reason);return None
+        from lighthead.core.metadata.split_variant import parse_split_variant
+        if hidden%256 and parse_split_variant(cfg['variant']) is not None:
+            reject_startup('non-256 hidden size requires ordinary progressive screening');return None
         if w.dtype==torch.bfloat16:
-            from lighthead.core.metadata.split_variant import parse_split_variant,validate_variant_dtype
+            from lighthead.core.metadata.split_variant import validate_variant_dtype
             split=parse_split_variant(cfg['variant'])
             try:validate_variant_dtype(1,'bfloat16',split[0] if split is not None else None,speculative=greedy_logits)
             except ValueError as e:
@@ -402,7 +405,7 @@ def install(runtime_config):
             metadata_guard.checkpoint('complete',force=True,report=True)
             plugin.LOADED['lighthead_runtime']['metadata_memory']=metadata_guard.summary()
             report_memory('Head metadata complete')
-        plugin.LOADED['lighthead_runtime']['variant']=cfg['variant']
+        plugin.LOADED['lighthead_runtime'].update(variant=cfg['variant'],hidden_size=h.d,coarse_hidden_size=getattr(h,'coarse_d',h.d))
         plans={}
         dispatch={};planned_fp64=bool(fp64)
         # Never alias speculative/verification buffers between independently

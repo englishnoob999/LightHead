@@ -55,7 +55,8 @@ def validate_config(c, *, require_vocab_alignment=True, performance=False):
     if not performance and c.get('model_type') not in CLASSES:raise ValueError('unsupported model type')
     t=text_config(c,performance=performance)
     n,d=int(t['vocab_size']),int(t['hidden_size'])
-    if (require_vocab_alignment and n%128) or d%256 or n<4096 or d<256:raise ValueError(f'unsupported aligned head geometry: vocab={n}, hidden={d}; requires vocab >=4096 aligned to 128 (ordinary path), hidden >=256 aligned to 256')
+    hidden_alignment=128 if performance else 256
+    if (require_vocab_alignment and n%128) or d%hidden_alignment or n<4096 or d<256:raise ValueError(f'unsupported aligned head geometry: vocab={n}, hidden={d}; requires vocab >=4096 aligned to 128 (ordinary path), hidden >=256 aligned to {hidden_alignment}')
     if not performance and c.get('architectures'):
         expected=[ARCHITECTURES.get(c['model_type'],CLASSES[c['model_type']][1])]
         if c['architectures']!=expected:
