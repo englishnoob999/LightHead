@@ -68,11 +68,12 @@ Each cell: **E2E / same-state**.
 | Qwen3.6-35B-A3B INT4 | MoE | 2 | ○ / ○ | − / ○ | − / ○ | − / ○ |
 | Gemma4-26B-A4B FP8 | MoE | 2 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
 | Gemma4-26B-A4B AWQ INT4 G32 | MoE | 1 | − / ○ | − / ○ | − / ○ | − / ○ |
-| Gemma4-26B-A4B AWQ INT4 G32 | MoE | 2 | − / ○ | − / ○ | − / ○ | − / **×** |
+| Gemma4-26B-A4B AWQ INT4 G32 | MoE | 2 | − / ○ | − / ○ | − / ○ | − / **×**\* |
+
+\* At high concurrency, differences in FP16/BF16 logit GEMM kernels and accumulation order, together with Gemma4's logit softcap, can change rounded logits and cutoff ties. These numerical effects make exact token agreement difficult.
 
 - Qwen3.8 TP2/C64 retest: both LightHead runs matched Stock run 1 for all 64 sequences; same-state verification matched all 8,192 tokens, all on the fast path. Independent Stock repeatability was not reported for this retest; the earlier run was non-deterministic.
 - Same-state verification: 43 of 44 configurations passed, and one failed. Gemma4-26B-A4B AWQ INT4 G32, TP2/C64: **8,190/8,192 tokens matched**, with two mismatches despite verified identical hidden states and sampling inputs.
-- Gemma4's logit softcap can produce rounded ties, and FP16/BF16 logit GEMM accumulation order can affect sampling near boundaries. These are potential causes of mismatches.
 - A separate TP2/C64 query-shadow rerun for that AWQ checkpoint matched all 8,128 checked accelerated rows and found no audited top-k candidate omissions or threshold violations. However, 17 of 520,192 retained logits differed from the native projection (maximum absolute error 0.0625). The original mismatch remains recorded above.
 
 ## Reproduce measurements
