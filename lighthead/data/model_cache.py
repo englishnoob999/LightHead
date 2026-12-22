@@ -6,12 +6,35 @@ is preferred, including when the machine has no network connection.
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import sys
 
 
 def enabled(name):
     return os.environ.get(name, '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def snapshot_identity(path):
+    """Decode a standard HF cache path without touching the cache filesystem."""
+    parts = str(path).replace('\\', '/').rstrip('/').split('/')
+    for i in range(len(parts) - 2):
+        repo, snapshots, revision = parts[i:i + 3]
+        if (repo.startswith('models--') and snapshots == 'snapshots'
+                and re.fullmatch(r'[0-9a-f]{40}', revision)):
+            model_id = repo[len('models--'):].replace('--', '/', 1)
+            if model_id:
+                return model_id, revision
+    return None, None
+
+
+def model_metadata(requested, resolved, requested_revision=None):
+    """Preserve the CLI model and pinned snapshot separately from the load path."""
+    repo, revision = snapshot_identity(resolved)
+    if repo is None:
+        repo, revision = snapshot_identity(requested)
+    return dict(model_requested=str(requested), model_id=repo or str(requested),
+                model_revision=revision, model_requested_revision=requested_revision)
 
 
 def validate_snapshot(path):

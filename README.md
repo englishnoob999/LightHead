@@ -37,10 +37,22 @@ Throughput values are means of three timed runs per configuration.
 All 744 generated sequences (372 per GPU) matched the Qrita-disabled
 vLLM reference token-for-token. See the [benchmark setup and verification commands](docs/DEVELOPMENT.md#reported-tp1-results).
 
-With matched model, precision, workload and sampling seeds, and repeatable
-Stock execution, exact E2E token agreement is expected against vLLM without
-Qrita for TP=1, or TP=2 at concurrency 1. At higher TP2 concurrency, use
-[same-state accuracy checks](docs/research/TP2.md#accuracy-and-reproducibility).
+### Additional multi-model L40S results (TP=1 and TP=2)
+
+With stochastic sampling (temperature 0.6, top-k 20, top-p 0.95), at
+concurrency 64 and TP=2, Gemma4 E4B INT4 and Qwen3.5-9B INT4 improved
+throughput by **41.40%** and **30.87%**, respectively, versus vLLM without
+Qrita, with 100% observed E2E token agreement. Both models also matched at
+TP=1 and the other tested concurrency levels (1, 16, 32).
+
+Independent Stock runs can themselves diverge, including at TP=1.
+All checked same-state tokens matched in the additional experiments, but
+two configurations had incomplete verification coverage. See the
+[full multi-model benchmark results and reproduction commands](docs/RFC_BENCHMARKS.md)
+for per-configuration results, baseline repeatability, fast-path coverage,
+and incomplete or unaccelerated cases. Use
+[same-state accuracy checks](docs/research/TP2.md#accuracy-and-reproducibility)
+to distinguish head agreement from independent E2E reproducibility.
 
 Set `VLLM_ENABLE_V1_MULTIPROCESSING=0` before running
 `benchmark_speed.py` for reproducible comparisons. For throughput-only

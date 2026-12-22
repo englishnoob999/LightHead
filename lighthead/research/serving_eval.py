@@ -459,7 +459,13 @@ def run(a):
         print(f'[benchmark] TP={a.tp}: CUDA_VISIBLE_DEVICES={previous}',flush=True)
     out=a.out.resolve()
     if out.exists():raise FileExistsError(f'Output directory already exists: {out}')
-    a.model,config=resolve_evaluation_model(a.model,performance=a.lighthead_mode=='performance' and not getattr(a,'audit_head',False))
+    # The worker still loads the resolved local snapshot; reporting retains the
+    # original CLI model ID and actual revision independently of the cache path.
+    from lighthead.data.model_cache import model_metadata
+    requested_model=a.model
+    a.model,config=resolve_evaluation_model(requested_model,performance=a.lighthead_mode=='performance' and not getattr(a,'audit_head',False))
+    identity=model_metadata(requested_model,a.model,os.environ.get('MODEL_REVISION','main'))
+    for key,value in identity.items():setattr(a,key,value)
     resolve_checkpoint_dtype(a,config)
     if a.tp2_assets:a.tp2_assets=a.tp2_assets.resolve()
     out.mkdir(parents=True,exist_ok=False)
@@ -469,7 +475,7 @@ def run(a):
     reuse=not (getattr(a,'per_c_engine',False) or (a.tp_profile and a.tp==2))
     jobs=[];rows=[];prepared=[]
     def save(complete=False):
-        write(out/'manifest.json',dict(complete=complete,engine_reuse=reuse,fixed_m=a.fixed_m,multiprocessing_override=a.multiprocessing_override,vllm_enable_v1_multiprocessing=a.vllm_enable_v1_multiprocessing,profile=bool(a.tp_profile),startup_diagnostics=startup_diag,native_cache_dir=str(a.native_cache_dir) if native_cache is not None else None,combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),graph_memory=a.graph_memory,mixed_prefill=getattr(a,'mixed_prefill',True),skip_padding_rows=getattr(a,'skip_padding_rows',True),tp1_rescore_mode=getattr(a,'tp1_rescore_mode','native'),tp1_query_rescue=getattr(a,'tp1_query_rescue',True),tp1_prune_bounds=getattr(a,'tp1_prune_bounds',True),progressive_base_bits=getattr(a,'progressive_base_bits',5),progressive_refinements=getattr(a,'progressive_refinements',3),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode',None),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
+        write(out/'manifest.json',dict(complete=complete,**identity,tp=a.tp,engine_reuse=reuse,fixed_m=a.fixed_m,multiprocessing_override=a.multiprocessing_override,vllm_enable_v1_multiprocessing=a.vllm_enable_v1_multiprocessing,profile=bool(a.tp_profile),startup_diagnostics=startup_diag,native_cache_dir=str(a.native_cache_dir) if native_cache is not None else None,combined_e2e=True,lighthead_mode=a.lighthead_mode,benchmark_mode=getattr(a,'benchmark_mode','speed'),rescore_backend=a.rescore_backend,workspace=getattr(a,'workspace','private'),graph_memory=a.graph_memory,mixed_prefill=getattr(a,'mixed_prefill',True),skip_padding_rows=getattr(a,'skip_padding_rows',True),tp1_rescore_mode=getattr(a,'tp1_rescore_mode','native'),tp1_query_rescue=getattr(a,'tp1_query_rescue',True),tp1_prune_bounds=getattr(a,'tp1_prune_bounds',True),progressive_base_bits=getattr(a,'progressive_base_bits',5),progressive_refinements=getattr(a,'progressive_refinements',3),split_int8_high_bits=getattr(a,'split_int8_high_bits',None),split_int8_mode=getattr(a,'split_int8_mode','split'),split_int8_tile=getattr(a,'split_int8_tile',32),tp2_query_fallback=getattr(a,'tp2_query_fallback',False),tp2_query_mode=getattr(a,'tp2_query_mode',None),tp2_seed_mode=getattr(a,'tp2_seed_mode','native'),compare_qrita=compare_qrita,jobs=jobs))
         fields=list(dict.fromkeys(k for r in rows for k in r))
         csvwrite(out/'speed.csv',[{k:r.get(k) for k in fields} for r in sorted(rows,key=lambda r:(r['c'],r['mode']!='stock',r['repeat']))])
         reports=[r for r in rows if r['mode']=='speed']
