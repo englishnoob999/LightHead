@@ -40,59 +40,87 @@ Gemma4 E4B is the official QAT W4A16 checkpoint. The 26B FP8 row is a separate e
 | Qwen3.6-35B-A3B INT4 | MoE | 1 | +9.04% | +9.11% | +11.12% | +14.54% |
 | Qwen3.6-35B-A3B INT4 | MoE | 2 | -6.91% | +3.81% | +12.15% | +23.23% |
 | Gemma4-26B-A4B FP8 | MoE | 2 | -0.38% | +5.54% | +11.61% | +22.80% |
-| Gemma4-26B-A4B INT4 | MoE | 1 | — | — | — | — |
-| Gemma4-26B-A4B INT4 | MoE | 2 | — | — | — | — |
+| Gemma4-26B-A4B INT4 | MoE | 1 | N/A | N/A | N/A | N/A |
+| Gemma4-26B-A4B INT4 | MoE | 2 | N/A | N/A | N/A | N/A |
 
-\* Incomplete fast-path coverage. † No LightHead attempts; not an accelerated comparison. — Not measured in the supplied attachment.
+\* Incomplete fast-path coverage. † No LightHead attempts; not an accelerated comparison. N/A = not measured.
 
-## L40S detailed results
+## L40S token agreement
 
-| Model | Type | TP | C | Stock tok/s | LightHead tok/s | Gain | Stock repeat | LH E2E | Same-state | Fast coverage | Status | Run |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---|
-| Qwen3.5-9B INT4 | Dense | 1 | 1 | 82.89 | 95.55 | +15.27% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_qwen35_9b_tp1 |
-| Qwen3.5-9B INT4 | Dense | 1 | 16 | 985.44 | 1148.19 | +16.51% | 100.00% | 100.00% | 100.00% PASS | 100.00% | MATCH_OBSERVED | rfc_qwen35_9b_tp1 |
-| Qwen3.5-9B INT4 | Dense | 1 | 32 | 1609.27 | 1883.27 | +17.03% | 100.00% | 100.00% | 100.00% PASS | 99.90% | MATCH_OBSERVED | rfc_qwen35_9b_tp1 |
-| Qwen3.5-9B INT4 | Dense | 1 | 64 | 2285.63 | 2747.12 | +20.19% | 100.00% | 100.00% | 100.00% PASS | 99.96% | MATCH_OBSERVED | rfc_qwen35_9b_tp1 |
-| Qwen3.5-9B INT4 | Dense | 2 | 1 | 132.31 | 140.35 | +6.07% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_qwen35_9b_tp2 |
-| Qwen3.5-9B INT4 | Dense | 2 | 16 | 1238.65 | 1384.84 | +11.80% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_qwen35_9b_tp2 |
-| Qwen3.5-9B INT4 | Dense | 2 | 32 | 2022.38 | 2422.79 | +19.80% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_qwen35_9b_tp2 |
-| Qwen3.5-9B INT4 | Dense | 2 | 64 | 2912.37 | 3811.53 | +30.87% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_qwen35_9b_tp2 |
-| Qwen3.8-27B INT4 | Dense | 1 | 1 | 45.24 | 48.82 | +7.91% | 100.00% | 100.00% | 100.00% PASS | 98.44% | MATCH_OBSERVED | rfc_qwen38_tp1 |
-| Qwen3.8-27B INT4 | Dense | 1 | 16 | 450.77 | 467.33 | +3.67% | 100.00% | 100.00% | 100.00% PASS | 97.95% | MATCH_OBSERVED | rfc_qwen38_tp1 |
-| Qwen3.8-27B INT4 | Dense | 1 | 32 | 705.11 | 723.89 | +2.66% | 100.00% | 100.00% | 100.00% PASS | 97.95% | MATCH_OBSERVED | rfc_qwen38_tp1 |
-| Qwen3.8-27B INT4 | Dense | 1 | 64 | 721.58 | 749.58 | +3.88% | 100.00% | 100.00% | 100.00% INCOMPLETE | 93.97% | INCOMPLETE | rfc_qwen38_tp1 |
-| Qwen3.8-27B INT4 | Dense | 2 | 1 | 71.76 | 73.35 | +2.22% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_qwen38 |
-| Qwen3.8-27B INT4 | Dense | 2 | 16 | 606.38 | 631.08 | +4.07% | 68.75% | 68.75% | 100.00% PASS | 99.22% | STOCK_NONDETERMINISTIC | rfc_qwen38 |
-| Qwen3.8-27B INT4 | Dense | 2 | 32 | 975.06 | 1045.47 | +7.22% | 73.14% | 73.14% | 100.00% PASS | 99.22% | STOCK_NONDETERMINISTIC | rfc_qwen38 |
-| Qwen3.8-27B INT4 | Dense | 2 | 64 | 973.08 | 928.60 | -4.57% | 76.78% | 76.78% | 100.00% INCOMPLETE | 0.00% | NO_ATTEMPTS | rfc_qwen38 |
-| Gemma4 E4B INT4 | Dense | 1 | 1 | 123.32 | 137.87 | +11.80% | 100.00% | 100.00% | 100.00% PASS | 98.44% | MATCH_OBSERVED | rfc_gemma4_e4b_tp1 |
-| Gemma4 E4B INT4 | Dense | 1 | 16 | 1378.37 | 1536.44 | +11.47% | 100.00% | 100.00% | 100.00% PASS | 98.68% | MATCH_OBSERVED | rfc_gemma4_e4b_tp1 |
-| Gemma4 E4B INT4 | Dense | 1 | 32 | 2377.26 | 2726.28 | +14.68% | 100.00% | 100.00% | 100.00% PASS | 98.68% | MATCH_OBSERVED | rfc_gemma4_e4b_tp1 |
-| Gemma4 E4B INT4 | Dense | 1 | 64 | 3679.69 | 4530.21 | +23.11% | 100.00% | 100.00% | 100.00% PASS | 98.45% | MATCH_OBSERVED | rfc_gemma4_e4b_tp1 |
-| Gemma4 E4B INT4 | Dense | 2 | 1 | 149.57 | 149.78 | +0.14% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_gemma4_e4b_tp2 |
-| Gemma4 E4B INT4 | Dense | 2 | 16 | 1349.42 | 1472.07 | +9.09% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_gemma4_e4b_tp2 |
-| Gemma4 E4B INT4 | Dense | 2 | 32 | 2294.70 | 2777.92 | +21.06% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_gemma4_e4b_tp2 |
-| Gemma4 E4B INT4 | Dense | 2 | 64 | 3494.04 | 4940.59 | +41.40% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_gemma4_e4b_tp2 |
-| Qwen3.6-35B-A3B INT4 | MoE | 1 | 1 | 116.83 | 127.39 | +9.04% | 100.00% | 100.00% | 100.00% PASS | 100.00% | MATCH_OBSERVED | rfc_qwen36_tp1 |
-| Qwen3.6-35B-A3B INT4 | MoE | 1 | 16 | 933.83 | 1018.88 | +9.11% | 87.65% | 82.74% | 100.00% PASS | 99.95% | STOCK_NONDETERMINISTIC | rfc_qwen36_tp1 |
-| Qwen3.6-35B-A3B INT4 | MoE | 1 | 32 | 1406.52 | 1562.94 | +11.12% | 87.16% | 89.28% | 100.00% PASS | 99.99% | STOCK_NONDETERMINISTIC | rfc_qwen36_tp1 |
-| Qwen3.6-35B-A3B INT4 | MoE | 1 | 64 | 1914.39 | 2192.66 | +14.54% | 83.62% | 82.56% | 100.00% PASS | 99.96% | STOCK_NONDETERMINISTIC | rfc_qwen36_tp1 |
-| Qwen3.6-35B-A3B INT4 | MoE | 2 | 1 | 151.53 | 141.05 | -6.91% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_qwen36 |
-| Qwen3.6-35B-A3B INT4 | MoE | 2 | 16 | 1253.90 | 1301.71 | +3.81% | 80.13% | 81.64% | 100.00% PASS | 99.22% | STOCK_NONDETERMINISTIC | rfc_qwen36 |
-| Qwen3.6-35B-A3B INT4 | MoE | 2 | 32 | 1913.70 | 2146.22 | +12.15% | 86.89% | 86.63% | 100.00% PASS | 99.22% | STOCK_NONDETERMINISTIC | rfc_qwen36 |
-| Qwen3.6-35B-A3B INT4 | MoE | 2 | 64 | 2687.26 | 3311.58 | +23.23% | 82.46% | 81.36% | 100.00% PASS | 99.22% | STOCK_NONDETERMINISTIC | rfc_qwen36 |
-| Gemma4-26B-A4B FP8 | MoE | 2 | 1 | 146.81 | 146.25 | -0.38% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_gemma4 |
-| Gemma4-26B-A4B FP8 | MoE | 2 | 16 | 914.13 | 964.77 | +5.54% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_gemma4 |
-| Gemma4-26B-A4B FP8 | MoE | 2 | 32 | 1498.14 | 1672.09 | +11.61% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_gemma4 |
-| Gemma4-26B-A4B FP8 | MoE | 2 | 64 | 2336.28 | 2868.88 | +22.80% | 100.00% | 100.00% | 100.00% PASS | 99.22% | MATCH_OBSERVED | rfc_gemma4 |
+**E2E agreement:** ○ = exact token agreement; × = mismatch despite reproducible Stock; − = the unmodified Stock vLLM runs already disagree with each other. For −, both Stock runs had LightHead disabled and used the same workload and sampling seeds. Independent end-to-end agreement is therefore not a valid isolated test of LightHead correctness for that configuration. N/A = not measured.
 
-**Interpretation**
+| Model | Type | TP | C1 | C16 | C32 | C64 |
+|---|---|---:|:---:|:---:|:---:|:---:|
+| Qwen3.5-9B INT4 | Dense | 1 | ○ | ○ | ○ | ○ |
+| Qwen3.5-9B INT4 | Dense | 2 | ○ | ○ | ○ | ○ |
+| Qwen3.8-27B INT4 | Dense | 1 | ○ | ○ | ○ | ○ * |
+| Qwen3.8-27B INT4 | Dense | 2 | ○ | − | − | − † |
+| Gemma4 E4B INT4 | Dense | 1 | ○ | ○ | ○ | ○ |
+| Gemma4 E4B INT4 | Dense | 2 | ○ | ○ | ○ | ○ |
+| Qwen3.6-35B-A3B INT4 | MoE | 1 | ○ | − | − | − |
+| Qwen3.6-35B-A3B INT4 | MoE | 2 | ○ | − | − | − |
+| Gemma4-26B-A4B FP8 | MoE | 2 | ○ | ○ | ○ | ○ |
+| Gemma4-26B-A4B INT4 | MoE | 1 | N/A | N/A | N/A | N/A |
+| Gemma4-26B-A4B INT4 | MoE | 2 | N/A | N/A | N/A | N/A |
 
-- Dense Qwen3.5-9B and Gemma4 E4B: stock and LightHead E2E token agreement 100% at every measured C and TP. Gemma4 E4B TP2 C64: +41.40%.
-- Qwen3.6-35B-A3B MoE: stock itself diverges at C≥16 for TP1 and TP2, while same-state verification passes. This is not evidence that LightHead alone causes divergence.
-- Dense Qwen3.8-27B: TP1 stock and LightHead agree; TP2 stock itself diverges at C≥16. C64 TP2 has zero fast attempts; C64 TP1 and TP2 diagnostic coverage is incomplete.
-- Gemma4-26B-A4B FP8 MoE TP2 is fully reproducible in this experiment. Therefore MoE versus dense is an interesting explanatory factor, but neither architecture nor TP alone explains all observations. Compare model body backend/quantization, expert routing, batch shape and floating-point reductions before making causal claims.
-- Same-state agreement is 100% among checked tokens in all rows; PASS only where the verification completed. INCOMPLETE is not a PASS. E2E agreement is measured against stock1 with seeded stochastic sampling; stock repeat compares stock2 with stock1.
+\* Incomplete acceleration / same-state verification coverage. † No LightHead acceleration was attempted.
+
+**Same-state verification:** 34 of 36 configurations completed and passed; every checked token agreed with native vLLM. The two incomplete configurations (Qwen3.8-27B, C=64, TP=1 and TP=2) are not counted as passes. This check compares identical live hidden states and sampling inputs, independently of model-level non-determinism.
+
+## L40S detailed throughput
+
+<details>
+<summary>Show absolute throughput, agreement and fast-path coverage (36 configurations)</summary>
+
+Same-state symbols: ○ = completed verification with exact agreement; × = verification detected a mismatch; △ = incomplete verification (not a pass). E2E symbols have the meaning defined above.
+
+| Model | TP | C | Stock tok/s | LightHead tok/s | Gain | E2E | Same-state | Fast coverage | Run |
+|---|---:|---:|---:|---:|---:|:---:|:---:|---:|---|
+| Qwen3.5-9B INT4 | 1 | 1 | 82.89 | 95.55 | +15.27% | ○ | ○ | 99.22% | rfc_qwen35_9b_tp1 |
+| Qwen3.5-9B INT4 | 1 | 16 | 985.44 | 1148.19 | +16.51% | ○ | ○ | 100.00% | rfc_qwen35_9b_tp1 |
+| Qwen3.5-9B INT4 | 1 | 32 | 1609.27 | 1883.27 | +17.03% | ○ | ○ | 99.90% | rfc_qwen35_9b_tp1 |
+| Qwen3.5-9B INT4 | 1 | 64 | 2285.63 | 2747.12 | +20.19% | ○ | ○ | 99.96% | rfc_qwen35_9b_tp1 |
+| Qwen3.5-9B INT4 | 2 | 1 | 132.31 | 140.35 | +6.07% | ○ | ○ | 99.22% | rfc_qwen35_9b_tp2 |
+| Qwen3.5-9B INT4 | 2 | 16 | 1238.65 | 1384.84 | +11.80% | ○ | ○ | 99.22% | rfc_qwen35_9b_tp2 |
+| Qwen3.5-9B INT4 | 2 | 32 | 2022.38 | 2422.79 | +19.80% | ○ | ○ | 99.22% | rfc_qwen35_9b_tp2 |
+| Qwen3.5-9B INT4 | 2 | 64 | 2912.37 | 3811.53 | +30.87% | ○ | ○ | 99.22% | rfc_qwen35_9b_tp2 |
+| Qwen3.8-27B INT4 | 1 | 1 | 45.24 | 48.82 | +7.91% | ○ | ○ | 98.44% | rfc_qwen38_tp1 |
+| Qwen3.8-27B INT4 | 1 | 16 | 450.77 | 467.33 | +3.67% | ○ | ○ | 97.95% | rfc_qwen38_tp1 |
+| Qwen3.8-27B INT4 | 1 | 32 | 705.11 | 723.89 | +2.66% | ○ | ○ | 97.95% | rfc_qwen38_tp1 |
+| Qwen3.8-27B INT4 | 1 | 64 | 721.58 | 749.58 | +3.88% | ○ | △ | 93.97% | rfc_qwen38_tp1 |
+| Qwen3.8-27B INT4 | 2 | 1 | 71.76 | 73.35 | +2.22% | ○ | ○ | 99.22% | rfc_qwen38 |
+| Qwen3.8-27B INT4 | 2 | 16 | 606.38 | 631.08 | +4.07% | − | ○ | 99.22% | rfc_qwen38 |
+| Qwen3.8-27B INT4 | 2 | 32 | 975.06 | 1045.47 | +7.22% | − | ○ | 99.22% | rfc_qwen38 |
+| Qwen3.8-27B INT4 | 2 | 64 | 973.08 | 928.60 | -4.57% | − | △ | 0.00% | rfc_qwen38 |
+| Gemma4 E4B INT4 | 1 | 1 | 123.32 | 137.87 | +11.80% | ○ | ○ | 98.44% | rfc_gemma4_e4b_tp1 |
+| Gemma4 E4B INT4 | 1 | 16 | 1378.37 | 1536.44 | +11.47% | ○ | ○ | 98.68% | rfc_gemma4_e4b_tp1 |
+| Gemma4 E4B INT4 | 1 | 32 | 2377.26 | 2726.28 | +14.68% | ○ | ○ | 98.68% | rfc_gemma4_e4b_tp1 |
+| Gemma4 E4B INT4 | 1 | 64 | 3679.69 | 4530.21 | +23.11% | ○ | ○ | 98.45% | rfc_gemma4_e4b_tp1 |
+| Gemma4 E4B INT4 | 2 | 1 | 149.57 | 149.78 | +0.14% | ○ | ○ | 99.22% | rfc_gemma4_e4b_tp2 |
+| Gemma4 E4B INT4 | 2 | 16 | 1349.42 | 1472.07 | +9.09% | ○ | ○ | 99.22% | rfc_gemma4_e4b_tp2 |
+| Gemma4 E4B INT4 | 2 | 32 | 2294.70 | 2777.92 | +21.06% | ○ | ○ | 99.22% | rfc_gemma4_e4b_tp2 |
+| Gemma4 E4B INT4 | 2 | 64 | 3494.04 | 4940.59 | +41.40% | ○ | ○ | 99.22% | rfc_gemma4_e4b_tp2 |
+| Qwen3.6-35B-A3B INT4 | 1 | 1 | 116.83 | 127.39 | +9.04% | ○ | ○ | 100.00% | rfc_qwen36_tp1 |
+| Qwen3.6-35B-A3B INT4 | 1 | 16 | 933.83 | 1018.88 | +9.11% | − | ○ | 99.95% | rfc_qwen36_tp1 |
+| Qwen3.6-35B-A3B INT4 | 1 | 32 | 1406.52 | 1562.94 | +11.12% | − | ○ | 99.99% | rfc_qwen36_tp1 |
+| Qwen3.6-35B-A3B INT4 | 1 | 64 | 1914.39 | 2192.66 | +14.54% | − | ○ | 99.96% | rfc_qwen36_tp1 |
+| Qwen3.6-35B-A3B INT4 | 2 | 1 | 151.53 | 141.05 | -6.91% | ○ | ○ | 99.22% | rfc_qwen36 |
+| Qwen3.6-35B-A3B INT4 | 2 | 16 | 1253.90 | 1301.71 | +3.81% | − | ○ | 99.22% | rfc_qwen36 |
+| Qwen3.6-35B-A3B INT4 | 2 | 32 | 1913.70 | 2146.22 | +12.15% | − | ○ | 99.22% | rfc_qwen36 |
+| Qwen3.6-35B-A3B INT4 | 2 | 64 | 2687.26 | 3311.58 | +23.23% | − | ○ | 99.22% | rfc_qwen36 |
+| Gemma4-26B-A4B FP8 | 2 | 1 | 146.81 | 146.25 | -0.38% | ○ | ○ | 99.22% | rfc_gemma4 |
+| Gemma4-26B-A4B FP8 | 2 | 16 | 914.13 | 964.77 | +5.54% | ○ | ○ | 99.22% | rfc_gemma4 |
+| Gemma4-26B-A4B FP8 | 2 | 32 | 1498.14 | 1672.09 | +11.61% | ○ | ○ | 99.22% | rfc_gemma4 |
+| Gemma4-26B-A4B FP8 | 2 | 64 | 2336.28 | 2868.88 | +22.80% | ○ | ○ | 99.22% | rfc_gemma4 |
+
+</details>
+
+### Interpretation
+
+- Qwen3.5-9B and Gemma4 E4B show complete E2E agreement at every measured concurrency and both TP sizes. Gemma4 E4B TP2 reaches +41.40% at C64.
+- On Qwen3.6-35B-A3B at C≥16 for both TP sizes and Qwen3.8-27B at C≥16 for TP2, repeated **Stock vLLM without LightHead** already produced different output tokens. Same-state checks passed where coverage completed.
+- Gemma4-26B-A4B FP8 shows exact E2E agreement at every measured C on TP2. Architecture and TP alone do not explain the observed baseline non-determinism.
+- Qwen3.8-27B TP2 at C64 had zero fast-path attempts. Its measured time is not evidence of accelerated throughput.
 
 ## Reproduce measurements
 
