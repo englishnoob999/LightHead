@@ -1,6 +1,6 @@
 # LightHead RFC benchmark log (L40S / DGX Spark)
 
-Snapshot: 2026-12-22 JST. Source: 44 measured model/TP/concurrency combinations. This is a working record, not yet a publication claim.
+Snapshot: 2026-12-23 JST. Source: 44 measured model/TP/concurrency combinations. This is a working record, not yet a publication claim.
 
 ## Hardware and experiment settings
 
@@ -9,7 +9,7 @@ Snapshot: 2026-12-22 JST. Source: 44 measured model/TP/concurrency combinations.
 | L40S server | NVIDIA L40S × 2, 48 GB VRAM per GPU | 1, 2 | Measured below |
 | DGX Spark | NVIDIA GB10, single GPU, unified memory | 1 | Planned; no results yet |
 
-- Stock: vLLM without Qrita, same model and sampling settings as LightHead; stock and speed each run twice. Gains below use the ratio of the two mean throughputs.
+- Stock: vLLM without Qrita, same model and sampling settings as LightHead; stock and speed each run twice. Gains below use the ratio of the two mean throughputs unless noted.
 - C = concurrency (1, 16, 32, 64); input 1024 tokens; output 128 tokens; max model length 2048; fixed output length; temperature 0.6; top-k 20; top-p 0.95.
 - `VLLM_ENABLE_V1_MULTIPROCESSING=0`; `--linear-backend auto`; performance mode; TP2 native seed + direct_fused_global + query fallback. Qwen3.5/3.6 coarse INT5, Qwen3.8/Gemma4 coarse INT7. Body quantization and coarse head bit width are different.
 - vLLM, torch, CUDA, driver, actual selected linear/MoE backend, exact commit and GPU topology were not included in the attached results. Capture them alongside the next run; do not infer exact software versions from the table.
@@ -37,7 +37,7 @@ Each cell: **Stock vLLM → LightHead throughput (tok/s), with relative gain in 
 | Qwen3.5-9B INT4 | Dense | 1 | 82.89 → 95.55 (+15.27%) | 985.44 → 1148.19 (+16.51%) | 1609.27 → 1883.27 (+17.03%) | 2285.63 → 2747.12 (+20.19%) |
 | Qwen3.5-9B INT4 | Dense | 2 | 132.31 → 140.35 (+6.07%) | 1238.65 → 1384.84 (+11.80%) | 2022.38 → 2422.79 (+19.80%) | 2912.37 → 3811.53 (+30.87%) |
 | Qwen3.8-27B INT4 | Dense | 1 | 45.24 → 48.82 (+7.91%) | 450.77 → 467.33 (+3.67%) | 705.11 → 723.89 (+2.66%) | 721.58 → 749.58 (+3.88%) |
-| Qwen3.8-27B INT4 | Dense | 2 | 71.76 → 73.35 (+2.22%) | 606.38 → 631.08 (+4.07%) | 975.06 → 1045.47 (+7.22%) | 973.08 → 928.60 (-4.57%) † |
+| Qwen3.8-27B INT4 | Dense | 2 | 71.76 → 73.35 (+2.22%) | 606.38 → 631.08 (+4.07%) | 975.06 → 1045.47 (+7.22%) | 973.82 → 1044.01 (+7.21%) † |
 | Gemma4 E4B INT4 | Dense | 1 | 123.32 → 137.87 (+11.80%) | 1378.37 → 1536.44 (+11.47%) | 2377.26 → 2726.28 (+14.68%) | 3679.69 → 4530.21 (+23.11%) |
 | Gemma4 E4B INT4 | Dense | 2 | 149.57 → 149.78 (+0.14%) | 1349.42 → 1472.07 (+9.09%) | 2294.70 → 2777.92 (+21.06%) | 3494.04 → 4940.59 (+41.40%) |
 | Qwen3.6-35B-A3B INT4 | MoE | 1 | 116.83 → 127.39 (+9.04%) | 933.83 → 1018.88 (+9.11%) | 1406.52 → 1562.94 (+11.12%) | 1914.39 → 2192.66 (+14.54%) |
@@ -46,7 +46,7 @@ Each cell: **Stock vLLM → LightHead throughput (tok/s), with relative gain in 
 | Gemma4-26B-A4B AWQ INT4 G32 | MoE | 1 | 124.11 → 142.00 (+14.41%) | 932.19 → 1016.13 (+9.00%) | 1503.21 → 1676.30 (+11.51%) | 2350.55 → 2739.75 (+16.56%) |
 | Gemma4-26B-A4B AWQ INT4 G32 | MoE | 2 | 158.10 → 157.12 (-0.62%) | 1122.75 → 1197.13 (+6.62%) | 1820.31 → 2088.27 (+14.72%) | 2752.60 → 3532.16 (+28.32%) |
 
-† No LightHead attempts; not an accelerated comparison.
+† Qwen3.8 TP2/C64 was retested after mixed-prefill and M-padding support. The previous bypass-only result was −4.57%. The new gain uses the supplied Stock run 1 and the mean of two LightHead runs; Stock run 2 throughput was not supplied.
 
 ## L40S token agreement
 
@@ -62,7 +62,7 @@ Each cell: **E2E / same-state**.
 | Qwen3.5-9B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
 | Qwen3.5-9B INT4 | Dense | 2 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
 | Qwen3.8-27B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / △ |
-| Qwen3.8-27B INT4 | Dense | 2 | ○ / ○ | − / ○ | − / ○ | − / △ |
+| Qwen3.8-27B INT4 | Dense | 2 | ○ / ○ | − / ○ | − / ○ | ○ / ○ |
 | Gemma4 E4B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
 | Gemma4 E4B INT4 | Dense | 2 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
 | Qwen3.6-35B-A3B INT4 | MoE | 1 | ○ / ○ | − / ○ | − / ○ | − / ○ |
@@ -71,7 +71,8 @@ Each cell: **E2E / same-state**.
 | Gemma4-26B-A4B AWQ INT4 G32 | MoE | 1 | − / ○ | − / ○ | − / ○ | − / ○ |
 | Gemma4-26B-A4B AWQ INT4 G32 | MoE | 2 | − / ○ | − / ○ | − / ○ | − / **×** |
 
-- Same-state verification: 41 of 44 configurations passed, two were incomplete, and one failed. Gemma4-26B-A4B AWQ INT4 G32, TP2/C64: **8,190/8,192 tokens matched**, with two mismatches despite verified identical hidden states and sampling inputs.
+- Qwen3.8 TP2/C64 retest: both LightHead runs matched Stock run 1 for all 64 sequences; same-state verification matched all 8,192 tokens, all on the fast path. Independent Stock repeatability was not reported for this retest; the earlier run was non-deterministic.
+- Same-state verification: 42 of 44 configurations passed, one was incomplete, and one failed. Gemma4-26B-A4B AWQ INT4 G32, TP2/C64: **8,190/8,192 tokens matched**, with two mismatches despite verified identical hidden states and sampling inputs.
 - Gemma4's logit softcap can produce rounded ties, and FP16/BF16 logit GEMM accumulation order can affect sampling near boundaries. These are potential causes of mismatches.
 - A separate TP2/C64 query-shadow rerun for that AWQ checkpoint matched all 8,128 checked accelerated rows and found no audited top-k candidate omissions or threshold violations. However, 17 of 520,192 retained logits differed from the native projection (maximum absolute error 0.0625). The original mismatch remains recorded above.
 
@@ -92,21 +93,22 @@ for i in range(torch.cuda.device_count()):
 PY
 ```
 
-General helper, parameterized by device list, TP, checkpoint, dtype, coarse bits, KV-cache budget per GPU (GiB), GPU memory utilization and run directory:
+General helper, parameterized by device list, TP, checkpoint, dtype, coarse bits, KV-cache budget per GPU (GiB), GPU memory utilization, run directory and optional single concurrency:
 
 ```bash
 export VLLM_ENABLE_V1_MULTIPROCESSING=0
 
 bench() {
   local devices=$1 tp=$2 model=$3 dtype=$4 bits=$5 kv=$6 util=$7 run=$8
-  local -a tp_args=()
+  local -a tp_args=() cs=(1 16 32 64)
+  if [ "$#" -ge 9 ]; then cs=("$9"); fi
   if [ "$tp" = 2 ]; then
     tp_args=(--tp2-query-fallback --tp2-query-mode direct_fused_global)
   fi
   CUDA_VISIBLE_DEVICES="$devices" python scripts/benchmark_speed.py \
     --model "$model" --dtype "$dtype" --tp "$tp" \
     --linear-backend auto --lighthead-mode performance \
-    --batch-sizes 1 16 32 64 --max-m 64 \
+    --batch-sizes "${cs[@]}" --max-m 64 \
     --head-shapes $(seq 1 16) 32 64 \
     --progressive-base-bits "$bits" "${tp_args[@]}" \
     --gpu-memory-utilization "$util" \
@@ -132,7 +134,7 @@ bench 0 1 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.9 runs/rfc
 
 ### L40S TP2
 
-Historical Qwen3.6/Qwen3.8/FP8 Gemma4 used the default 4 GiB per GPU and 0.6 utilization in the previously supplied commands. The Qwen3.5 and E4B TP2 commands used 0.9 utilization with explicit budgets. The planned Gemma4 26B INT4 TP2 command uses 8 GiB. If retesting Qwen3.8 C64 with increased KV budget, use a new run directory; do not replace the NO_ATTEMPTS historical result.
+Historical Qwen3.6/Qwen3.8/FP8 Gemma4 used the default 4 GiB per GPU and 0.6 utilization in the previously supplied commands. The Qwen3.5 and E4B TP2 commands used 0.9 utilization with explicit budgets. The planned Gemma4 26B INT4 TP2 command uses 8 GiB. The Qwen3.8 TP2/C64 result above is the retest after mixed-prefill and M-padding support, with the same 4 GiB KV budget and 0.6 utilization.
 
 ```bash
 bench 0,1 2 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.9 runs/rfc_qwen35_9b_tp2
@@ -142,8 +144,10 @@ bench 0,1 2 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 4 0.6 runs/rfc_qwen36
 bench 0,1 2 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.9 runs/rfc_gemma4_int4_tp2
 # Historical FP8 comparison only
 bench 0,1 2 RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic bfloat16 7 4 0.6 runs/rfc_gemma4
-# Optional C64 coverage rerun; larger KV budget is a hypothesis, not a confirmed fix
-bench 0,1 2 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 12 0.9 runs/rfc_qwen38_tp2_kv12
+# C64-only retest after mixed-prefill and M-padding support:
+# Use the same command settings above, change --batch-sizes to 64 and use a new run directory.
+# For example, with the helper below, pass the optional concurrency argument.
+bench 0,1 2 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 4 0.6 runs/rfc_qwen38_tp2_mixed_c64 64
 ```
 
 ### Additional L40S AWQ INT4 G32
@@ -155,14 +159,14 @@ bench 0,1 2 axteam/gemma-4-26B-A4B-it-AWQ-4bit bfloat16 7 8 0.9 runs/rfc_gemma4_
 
 ### DGX Spark (planned)
 
-Run on the GB10 host, TP1 only. Use separate `runs/spark` so L40S and Spark results never mix. Same checkpoint and sampling settings; check unified-memory availability and native quantization support; adjust KV budget only when required and document any changes. These commands are not yet executed on Spark.
+Run on the GB10 host, TP1 only. Use separate `runs/spark` so L40S and Spark results never mix. Same checkpoint and sampling settings; check unified-memory availability and native quantization support; adjust KV budget only when required and document any changes. Use GPU memory utilization 0.75 for unified memory; keep the explicit KV budget identical between Stock and LightHead. Spark results are pending.
 
 ```bash
-bench 0 1 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.9 runs/spark/rfc_qwen35_9b_tp1
-bench 0 1 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 12 0.9 runs/spark/rfc_qwen38_tp1
-bench 0 1 google/gemma-4-E4B-it-qat-w4a16-ct bfloat16 7 4 0.9 runs/spark/rfc_gemma4_e4b_tp1
-bench 0 1 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 8 0.9 runs/spark/rfc_qwen36_tp1
-bench 0 1 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.9 runs/spark/rfc_gemma4_int4_tp1
+bench 0 1 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.75 runs/spark/rfc_qwen35_9b_tp1
+bench 0 1 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 12 0.75 runs/spark/rfc_qwen38_tp1
+bench 0 1 google/gemma-4-E4B-it-qat-w4a16-ct bfloat16 7 4 0.75 runs/spark/rfc_gemma4_e4b_tp1
+bench 0 1 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 8 0.75 runs/spark/rfc_qwen36_tp1
+bench 0 1 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.75 runs/spark/rfc_gemma4_int4_tp1
 ```
 
 ## Benchmark output files
