@@ -1,6 +1,6 @@
 # LightHead RFC benchmark log (L40S / DGX Spark)
 
-Snapshot: 2026-12-22 JST. Source: supplied aggregate CSV/Markdown output (36 measured model/TP/concurrency combinations). This is a working record, not yet a publication claim. Historical checkpoint revisions are recorded below.
+Snapshot: 2026-12-22 JST. Source: supplied aggregate CSV/Markdown output (36 measured model/TP/concurrency combinations). This is a working record, not yet a publication claim.
 
 ## Hardware and experiment settings
 
@@ -16,14 +16,14 @@ Snapshot: 2026-12-22 JST. Source: supplied aggregate CSV/Markdown output (36 mea
 
 ## Checkpoints
 
-| Model | Architecture | HF checkpoint | Snapshot revision observed |
-|---|---|---|---|
-| Gemma4 E4B INT4 | Dense | google/gemma-4-E4B-it-qat-w4a16-ct | 6cd26aaa2357fb2bad8c51699a7558a4d1a965bb |
-| Qwen3.5-9B INT4 | Dense | InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 | 7c547e676b704a12ae979d8bc0458fbaf9ddae1f |
-| Qwen3.8-27B INT4 | Dense | RedHatAI/Qwen3.8-27B-INT4 | 23af0959d2c3a48290e57392f450dfcdce98246f |
-| Gemma4-26B-A4B FP8 | MoE | RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic | 24225d6fc3613bb4367d1b48953d2c35722c9135 |
-| Qwen3.6-35B-A3B INT4 | MoE | QuantTrio/Qwen3.6-35B-A3B-AWQ | 119886a1072372348f73ef0df2d801cdcc0f455b |
-| Gemma4-26B-A4B INT4 | MoE | InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 | Pending |
+| Model | Architecture | HF checkpoint |
+|---|---|---|
+| Gemma4 E4B INT4 | Dense | google/gemma-4-E4B-it-qat-w4a16-ct |
+| Qwen3.5-9B INT4 | Dense | InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 |
+| Qwen3.8-27B INT4 | Dense | RedHatAI/Qwen3.8-27B-INT4 |
+| Gemma4-26B-A4B FP8 | MoE | RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic |
+| Qwen3.6-35B-A3B INT4 | MoE | QuantTrio/Qwen3.6-35B-A3B-AWQ |
+| Gemma4-26B-A4B INT4 | MoE | InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 |
 
 Gemma4 E4B is the official QAT W4A16 checkpoint. The 26B FP8 row is a separate earlier experiment, not a substitute for the intended 26B INT4 row.
 
@@ -138,7 +138,7 @@ bench() {
 }
 ```
 
-These commands reconstruct the previously supplied commands and planned INT4 measurements; inspect each run's `c*/stock1/config.json` for authoritative settings. Snapshot IDs above permit matching checkpoint revisions; use a pinned local HF snapshot path when repeating after upstream changes.
+These commands reconstruct the previously supplied commands and planned INT4 measurements; inspect each run's `c*/stock1/config.json` for authoritative settings. Use a pinned local HF snapshot path when repeating after upstream changes.
 
 ### L40S TP1
 ```bash
