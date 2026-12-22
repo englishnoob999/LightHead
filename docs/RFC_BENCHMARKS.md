@@ -141,6 +141,8 @@ Checkpoint: `axteam/gemma-4-26B-A4B-it-AWQ-4bit` (L40S, stochastic top-k/top-p, 
 
 Gemma 4's logit softcap can produce rounded ties. Differences in floating-point accumulation order during FP16/BF16 logit computation can also change values near sampling boundaries. These are potential sources of token mismatches; the specific cause of the two observed mismatches has not yet been established.
 
+A separate TP2 C64 query-shadow rerun checked 8,128 accelerated rows: all sampled tokens matched, with no audited top-k candidate omissions or threshold violations. However, 17 of 520,192 retained logit values differed from the native projection (maximum absolute error 0.0625). This supports investigating numerical differences in recomputation; it does not establish the cause of the original two mismatches or invalidate the earlier failure.
+
 The AWQ correctness results are separate from the initial throughput table pending the complete aggregate throughput data for this checkpoint.
 
 ## Reproduce measurements
