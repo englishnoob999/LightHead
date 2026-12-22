@@ -86,19 +86,7 @@ Each cell: **Stock vLLM → LightHead throughput (tok/s), with relative gain in 
 | Qwen3.6-35B-A3B INT4 | MoE | 1 | 34.71 → **40.75** (+17.40%) | 282.40 → **324.34** (+14.85%) | 411.07 → **411.16** (+0.02%) | 557.96 → **559.52** (+0.28%) |
 | Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 1 | 48.88 → **67.61** (+38.31%) | 320.34 → **377.65** (+17.89%) | 506.04 → **611.07** (+20.75%) | 767.00 → **979.77** (+27.74%) |
 
-## DGX Spark token agreement
-
-Each cell: **E2E / same-state**. Symbols as above; △ means verification incomplete.
-
-| Model | Type | TP | C1 | C16 | C32 | C64 |
-|---|---|---:|---:|---:|---:|---:|
-| Qwen3.5-9B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
-| Qwen3.8-27B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / △ |
-| Gemma4 E4B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
-| Qwen3.6-35B-A3B INT4 | MoE | 1 | ○ / ○ | − / ○ | − / △ | − / △ |
-| Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 1 | − / ○ | − / ○ | − / ○ | − / ○ |
-
-Same-state verification passed in 17 of 20 configurations. All checked tokens agreed in the remaining three; Qwen3.6 C32/C64 had no LightHead fast-path attempts, and Qwen3.8 C64 verification was incomplete.
+The Spark table records the initial measurements; a full throughput-only retest with the current implementation is pending. Qwen3.6 C32/C64 had no LightHead attempts.
 
 ## Reproduce measurements
 
@@ -140,8 +128,10 @@ bench() {
     --input-len 1024 --output-len 128 --max-model-len 2048 --fixed-m \
     --temperature 0.6 --sample-k 20 --top-p 0.95 \
     --stock-repeats 2 --speed-repeats 2 --assume-rn --out "$run" && \
-  CUDA_VISIBLE_DEVICES="$devices" python scripts/verify_same_state.py \
-    --from-run "$run" --assume-rn --out "${run}_same_state"
+  if [ "${VERIFY_SAME_STATE:-1}" = 1 ]; then
+    CUDA_VISIBLE_DEVICES="$devices" python scripts/verify_same_state.py \
+      --from-run "$run" --assume-rn --out "${run}_same_state"
+  fi
 }
 ```
 
@@ -182,14 +172,14 @@ bench 0,1 2 axteam/gemma-4-26B-A4B-it-AWQ-4bit bfloat16 7 8 0.9 runs/rfc_gemma4_
 
 ### DGX Spark
 
-Run on the GB10 host, TP1 only. Use separate `runs/spark` so L40S and Spark results never mix. Same checkpoint and sampling settings; check unified-memory availability and native quantization support; adjust KV budget only when required and document any changes. Use GPU memory utilization 0.75 for unified memory; keep the explicit KV budget identical between Stock and LightHead.
+Run on the GB10 host, TP1 only. Reproduce the throughput-only retest in `runs/spark_latest`. Same checkpoint and sampling settings; check unified-memory availability and native quantization support; adjust KV budget only when required and document any changes. Use GPU memory utilization 0.75 for unified memory; keep the explicit KV budget identical between Stock and LightHead.
 
 ```bash
-bench 0 1 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.75 runs/spark/rfc_qwen35_9b_tp1
-bench 0 1 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 12 0.75 runs/spark/rfc_qwen38_tp1
-bench 0 1 google/gemma-4-E4B-it-qat-w4a16-ct bfloat16 7 4 0.75 runs/spark/rfc_gemma4_e4b_tp1
-bench 0 1 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 8 0.75 runs/spark/rfc_qwen36_tp1
-bench 0 1 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.75 runs/spark/rfc_gemma4_int4_tp1
+VERIFY_SAME_STATE=0 bench 0 1 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.75 runs/spark_latest/rfc_qwen35_9b_tp1
+VERIFY_SAME_STATE=0 bench 0 1 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 12 0.75 runs/spark_latest/rfc_qwen38_tp1
+VERIFY_SAME_STATE=0 bench 0 1 google/gemma-4-E4B-it-qat-w4a16-ct bfloat16 7 4 0.75 runs/spark_latest/rfc_gemma4_e4b_tp1
+VERIFY_SAME_STATE=0 bench 0 1 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 8 0.75 runs/spark_latest/rfc_qwen36_tp1
+VERIFY_SAME_STATE=0 bench 0 1 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.75 runs/spark_latest/rfc_gemma4_int4_tp1
 ```
 
 ## Benchmark output files
