@@ -172,14 +172,14 @@ bench 0,1 2 axteam/gemma-4-26B-A4B-it-AWQ-4bit bfloat16 7 8 0.9 runs/rfc_gemma4_
 
 ### DGX Spark
 
-Run on the GB10 host, TP1 only. Reproduce the throughput-only retest in `runs/spark_latest`. Same checkpoint and sampling settings; check unified-memory availability and native quantization support; adjust KV budget only when required and document any changes. Use GPU memory utilization 0.75 for unified memory; keep the explicit KV budget identical between Stock and LightHead.
+Run on the GB10 host, TP1 only. Reproduce the benchmark in `runs/spark_latest`. Same checkpoint and sampling settings; check unified-memory availability and native quantization support; adjust KV budget only when required and document any changes. Use GPU memory utilization 0.75 for unified memory; keep the explicit KV budget identical between Stock and LightHead.
 
 ```bash
-VERIFY_SAME_STATE=0 bench 0 1 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.75 runs/spark_latest/rfc_qwen35_9b_tp1
-VERIFY_SAME_STATE=0 bench 0 1 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 12 0.75 runs/spark_latest/rfc_qwen38_tp1
-VERIFY_SAME_STATE=0 bench 0 1 google/gemma-4-E4B-it-qat-w4a16-ct bfloat16 7 4 0.75 runs/spark_latest/rfc_gemma4_e4b_tp1
-VERIFY_SAME_STATE=0 bench 0 1 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 8 0.75 runs/spark_latest/rfc_qwen36_tp1
-VERIFY_SAME_STATE=0 bench 0 1 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.75 runs/spark_latest/rfc_gemma4_int4_tp1
+bench 0 1 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.75 runs/spark_latest/rfc_qwen35_9b_tp1
+bench 0 1 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 12 0.75 runs/spark_latest/rfc_qwen38_tp1
+bench 0 1 google/gemma-4-E4B-it-qat-w4a16-ct bfloat16 7 4 0.75 runs/spark_latest/rfc_gemma4_e4b_tp1
+bench 0 1 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 8 0.75 runs/spark_latest/rfc_qwen36_tp1
+bench 0 1 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.75 runs/spark_latest/rfc_gemma4_int4_tp1
 ```
 
 ## Benchmark output files
