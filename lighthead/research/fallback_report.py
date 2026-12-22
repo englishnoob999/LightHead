@@ -60,7 +60,8 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
     else:
         rank=diagnostics[0]
         counts=rank.get('counts',{})
-        ms=set(qualified)
+        ms=set(qualified)|{int(m) for m in rank.get('shapes',{})}
+        dispatch=rank.get('meta',{}).get('dispatch_m',{})
         ms.update(int(match[1]) for key in counts if (match:=re.fullmatch(r'bypass_m(\d+)',key)))
         for m in sorted(ms):
             q=rank['shapes'].get(str(m),{})
@@ -68,7 +69,11 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
             f=q.get('fast_rows',0) if query else m*q.get('global_fast',0)
             dense=q.get('dense_fallback_rows',0) if query else 0
             full=q.get('full_stock_rows',0) if query else m*q.get('global_fallback',0)
-            row=dict(m=m,attempted_tokens=a,compact_fast_tokens=f,dense_fallback_rows=dense,
+            padded_steps=int(counts.get(f'padded_steps_m{m}',0))
+            row=dict(m=m,capture_m=dispatch.get(str(m),m if m in qualified else None),
+                     padded_steps=padded_steps,padded_actual_tokens=m*padded_steps,
+                     padding_rows=int(counts.get(f'padding_rows_m{m}',0)),
+                     skipped_padding_rows=int(counts.get(f'skipped_padding_rows_m{m}',0)),attempted_tokens=a,compact_fast_tokens=f,dense_fallback_rows=dense,
                      full_stock_rows=full,compact_sampler_rescue_rows=q.get('compact_sampler_rescue_rows',0) if query else m*q.get('candidate_native',0),
                      primary_rows=q.get('primary_rows') if query else None,
                      sparse_rescue_rows=q.get('sparse_rescue_rows') if query else None,
@@ -109,8 +114,9 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
                  stock_sampler_reject_rows=sum(r['stock_sampler_reject_rows'] for r in shapes) if tp==1 else None)
     if tp==1:
         summary.update(query_rescue_steps=sum(r['query_rescue_steps'] for r in shapes),
-                       query_saved_rows=sum(r['query_saved_rows'] for r in shapes),
-                       padded_steps=sum(r['padded_steps'] for r in shapes),
+                       query_saved_rows=sum(r['query_saved_rows'] for r in shapes))
+    if tp==1 or any(r['padded_steps'] for r in shapes):
+        summary.update(padded_steps=sum(r['padded_steps'] for r in shapes),
                        padded_actual_tokens=sum(r['padded_actual_tokens'] for r in shapes),
                        padding_rows=sum(r['padding_rows'] for r in shapes),
                        skipped_padding_rows=sum(r['skipped_padding_rows'] for r in shapes))

@@ -272,7 +272,7 @@ CUDA_VISIBLE_DEVICES=0 python3 scripts/verify_same_state.py \
 
 The fixed-output-length workload is deliberate: it isolates the requested
 exact M. Staggered TP1 performance requests use larger qualified captures;
-strict and TP2 can bypass unlisted shapes. To test exact intermediate shapes,
+strict and speculative paths can bypass unlisted shapes. To test exact intermediate shapes,
 include all M you want qualified and budget GPU memory accordingly. For TP2 FP16, use `--tp 2`, two visible GPUs and
 omit `--audit-head` (the TP1-only detailed audit); same-state native sampling
 verification is available without that flag.

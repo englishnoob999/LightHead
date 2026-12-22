@@ -82,9 +82,9 @@ def options(tp, max_m=None, *, decode_widths=None):
     for env,key in (('LIGHTHEAD_MIXED_PREFILL','mixed_prefill'),('LIGHTHEAD_SKIP_PADDING_ROWS','skip_padding_rows'),('LIGHTHEAD_TP1_QUERY_RESCUE','tp1_query_rescue'),('LIGHTHEAD_TP1_PRUNE_BOUNDS','tp1_prune_bounds')):
         flag=os.getenv(env,'1')
         if flag not in ('0','1'):raise ValueError(env+' must be 0 or 1')
-        # Mixed scheduling is shared by ordinary TP1/TP2. Padding and
-        # the other controls still select TP1-only execution mechanisms.
-        supported_tp=tp in (1,2) if key=='mixed_prefill' else tp==1
+        # Mixed scheduling and padded-row skipping are shared by ordinary TP1/TP2.
+        # The TP2 non-query path can still evaluate all padded rows.
+        supported_tp=tp in (1,2) if key in ('mixed_prefill','skip_padding_rows') else tp==1
         cfg[key]=bool(flag=='1' and supported_tp and policy=='performance' and not speculative and not audit)
     cfg['skip_padding_rows'] &= padding
     if policy=='strict' and tp>1 and mode!='stock':

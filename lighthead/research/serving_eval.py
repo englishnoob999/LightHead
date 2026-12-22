@@ -193,6 +193,7 @@ def worker(config):
     shapes=z.get('paths',[]) if tp==1 else z.get('collective_graph_shapes',[])
     if mode=='speed' and any(q.get('variant')!=expected_variant for q in ([z] if tp==1 else [r['meta'] for r in d])):raise RuntimeError('requested head variant not confirmed on every rank')
     if tp==2 and mode=='speed' and any(bool(r['meta'].get('tp2_query_fallback'))!=bool(a.get('tp2_query_fallback')) for r in d):raise RuntimeError('requested query fallback not confirmed on every rank')
+    if tp==2 and mode=='speed' and any(bool(r['meta'].get('padding_enabled'))!=padding_enabled(head_mode,tp) for r in d):raise RuntimeError('requested TP2 M-padding policy not confirmed on every rank')
     if tp==2 and mode=='speed' and any(bool(r['meta'].get('mixed_prefill_enabled'))!=bool(a.get('mixed_prefill',True)) for r in d):raise RuntimeError('requested TP2 mixed-prefill mode not confirmed on every rank')
     if tp==2 and mode=='speed' and a.get('tp2_query_fallback') and any(r['meta'].get('tp2_query_mode')!=a.get('tp2_query_mode') or r['meta'].get('tp2_seed_mode','native')!=a.get('tp2_seed_mode','native') or bool(r['meta'].get('tp2_query_shadow'))!=bool(a.get('tp2_query_shadow')) for r in d):raise RuntimeError('requested query variant or shadow not confirmed on every rank')
     if mode=='speed' and not shapes:raise RuntimeError('no qualified LightHead M')
@@ -267,11 +268,11 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
         fast=sum(z['compact_fast_tokens'] for z in per_shape.values());attempts=sum(m*counts.get(f'lighthead_runtime_m{m}_attempted',0) for m in actual_ms)
         coverage={str(m):dict(attempted=counts.get(f'lighthead_runtime_m{m}_attempted',0),compact_fast=counts.get(f'lighthead_runtime_m{m}_route0',0)+counts.get(f'lighthead_runtime_m{m}_route5',0),fast_rows=z['compact_fast_tokens']) for m,z in per_shape.items()}
     else:
-        z=d[0]['shapes'];fast=sum(m*z[str(m)].get('global_fast',0) for m in shapes);attempts=sum(m*(z[str(m)].get('global_fast',0)+z[str(m)].get('global_fallback',0)) for m in shapes)
-        coverage={str(m):dict(attempted=z[str(m)].get('global_fast',0)+z[str(m)].get('global_fallback',0),compact_fast=z[str(m)].get('global_fast',0)) for m in shapes}
+        z=d[0]['shapes'];actual_ms=sorted(set(shapes)|{int(m) for m in z});fast=sum(m*z.get(str(m),{}).get('global_fast',0) for m in actual_ms);attempts=sum(m*(z.get(str(m),{}).get('global_fast',0)+z.get(str(m),{}).get('global_fallback',0)) for m in actual_ms)
+        coverage={str(m):dict(attempted=z.get(str(m),{}).get('global_fast',0)+z.get(str(m),{}).get('global_fallback',0),compact_fast=z.get(str(m),{}).get('global_fast',0)) for m in actual_ms}
         if a.get('tp2_query_fallback'):
             fields=('attempted_rows','fast_rows','primary_rows','sparse_rescue_rows','dense_fallback_rows','full_stock_rows','compact_sampler_rescue_rows')
-            coverage={str(m):{**coverage[str(m)],**{key:z[str(m)].get(key,0) for key in fields}} for m in shapes}
+            coverage={str(m):{**coverage[str(m)],**{key:z.get(str(m),{}).get(key,0) for key in fields}} for m in actual_ms}
             fast=sum(v['fast_rows'] for v in coverage.values());attempts=sum(v['attempted_rows'] for v in coverage.values())
     write(root/'diagnostics.json',d)
     if tp==1 and a.get('tp_profile'):
@@ -319,7 +320,7 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
         shadow_fields=('shadow_checked_rows','shadow_mismatch_rows','shadow_native_not_in_packet','shadow_ref_rank_bad','shadow_actual_rank_bad')
         from lighthead.integration.tensor_parallel.query_shadow_audit import FIELDS,MAX_FIELDS,FAIL_FIELDS
         shadow_fields+=FIELDS
-        shadow=[{key:(max if key in MAX_FIELDS else sum)(rank['shapes'][str(m)].get(key,0) for m in shapes) for key in shadow_fields} for rank in d]
+        shadow=[{key:(max if key in MAX_FIELDS else sum)(rank['shapes'].get(str(m),{}).get(key,0) for m in actual_ms) for key in shadow_fields} for rank in d]
         if shadow[0]!=shadow[1] or shadow[0]['shadow_checked_rows']!=attempts-result['full_stock_rows'] or not shadow[0]['shadow_checked_rows']:
             raise RuntimeError('TP2 query shadow coverage incomplete')
         if shadow[0]['shadow_topk_checked_rows']!=shadow[0]['shadow_checked_rows']:
@@ -344,7 +345,7 @@ def parser(verify, same_state=False):
     p.add_argument('--model',help='Hugging Face model ID or local checkpoint directory');p.add_argument('--trust-remote-code',action='store_true',help='Allow trusted checkpoint Python code (required for the native Qwen4 tokenizer)');p.add_argument('--out',type=Path);p.add_argument('--tp',type=int,choices=[1,2],default=1);p.add_argument('--batch-sizes',type=int,nargs='+',default=[1,2,4,8,16]);p.add_argument('--max-m',type=int,choices=range(1,65),default=None,help='default: largest requested concurrency');p.add_argument('--head-shapes',type=int,nargs='+',help='exact M shapes to qualify/capture; TP1 performance can pad intermediate M');p.add_argument('--dtype',choices=['auto','half','bfloat16'],default='auto',help='default: checkpoint native FP16/BF16');p.add_argument('--waves',type=int,default=1,help='measured waves per engine (default: 1)');p.add_argument('--input-len',type=int,default=128);p.add_argument('--output-len',type=int,default=512);p.add_argument('--warmup-output-len',type=int,default=64);p.add_argument('--max-model-len',type=int,default=None,help='default: at least 1024, large enough for the workload');p.add_argument('--seed',type=int,default=1270000);p.add_argument('--sample-k',type=int,default=20);p.add_argument('--seed-count',type=int,default=32);p.add_argument('--top-p',type=float,default=.95);p.add_argument('--temperature',type=float,default=.6);p.add_argument('--gpu-memory-utilization',type=float,default=.6);p.add_argument('--kv-cache-memory-bytes',type=int,default=4294967296);p.add_argument('--linear-backend',choices=['marlin','humming','auto'],default='auto',help='Let vLLM select the quantization backend by default');p.add_argument('--stock-repeats','--vanilla-repeats',dest='stock_repeats',type=int,default=2 if verify else 1) if not same_state else p.set_defaults(stock_repeats=1);p.add_argument('--speed-repeats',type=int,default=1);p.add_argument('--prompts',type=Path);p.add_argument('--random-input',action='store_true');p.add_argument('--fixed-m',action='store_true',default=not (verify or same_state),help='Equal output lengths (default for speed benchmarks)');p.add_argument('--assume-rn',action='store_true')
     p.add_argument('--lighthead-mode',choices=['performance','strict'],default=os.getenv('LIGHTHEAD_MODE','performance'),help='TP1 performance pads missing M; strict uses qualified exact M only')
     p.add_argument('--no-mixed-prefill',dest='mixed_prefill',action='store_false',help='TP1/TP2 fixed-request performance ablation: bypass non-decode schedules')
-    p.add_argument('--no-skip-padding-rows',dest='skip_padding_rows',action='store_false',help='TP1 performance ablation: evaluate every padded Graph row')
+    p.add_argument('--no-skip-padding-rows',dest='skip_padding_rows',action='store_false',help='Performance ablation: evaluate every padded Graph row (TP1 / TP2 query fallback)')
     p.add_argument('--tp1-rescore-mode',choices=TP1_RESCORE_MODES,default='native',help='Experimental TP1 direct_fused final rescore; native union GEMM is the default')
     p.add_argument('--no-tp1-query-rescue',dest='tp1_query_rescue',action='store_false',help='Disable bounded TP1 performance query rescue')
     p.add_argument('--no-tp1-prune-bounds',dest='tp1_prune_bounds',action='store_false',help='Disable fixed-cutoff TP1 performance bound write pruning')

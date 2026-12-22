@@ -40,12 +40,13 @@ def _dense_packet(Indices, Logits, Valid, Rows, Count, K, Packet,
 
 @tr.jit
 def _plan_sparse(Packet, RowBad, Counts, Force, Flag,
-                 M:tl.constexpr,W:tl.constexpr,C:tl.constexpr,B:tl.constexpr):
+                 M:tl.constexpr,W:tl.constexpr,C:tl.constexpr,B:tl.constexpr,ActualM=None):
     r=tl.arange(0,B)
     status=tl.load(Packet+r*(W+1),r<M,1)
     bad=tl.load(RowBad+r,r<M,1)
     count=tl.load(Counts+r,r<M,C+1)
-    any_retry=tl.sum(((r<M)&(status==0)&(bad==0)&(count<=C)).to(tl.int32),0)>0
+    real=M if ActualM is None else tl.load(ActualM)
+    any_retry=tl.sum(((r<real)&(status==0)&(bad==0)&(count<=C)).to(tl.int32),0)>0
     tl.store(Flag,any_retry&~tl.load(Force))
 
 def buckets(m):

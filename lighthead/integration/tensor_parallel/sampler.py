@@ -15,7 +15,7 @@ from .wire import decode_into
 class DeferredSampler(BatchSampler):
     def __init__(self,m,n,local_cap,device,topk,p,temp,fp64=False,sync_rows=None,graph=True,sync_allow_pad=False,dynamic=False,query_fallback=False,dtype=torch.float16,softcap=None):
         super().__init__(m,n,2*local_cap,device,topk,p,temp,fp64,dynamic=dynamic,dtype=dtype)
-        self.native_dtype=dtype;self.softcap=softcap
+        self.native_dtype=dtype;self.softcap=softcap;self.wire_actual_m=None
         self.query_fallback=query_fallback
         self.row_kind=torch.zeros(m,device=device,dtype=torch.int32) if query_fallback else None
         self.local_cap=local_cap;self.sync_rows=sync_rows;self.sync_rank_major=False;self.sync_allow_pad=sync_allow_pad
@@ -42,7 +42,7 @@ class DeferredSampler(BatchSampler):
             self.head_good=decode_into(self.packet,self.keys,self.scaled,self.n,self.local_cap,dtype=self.native_dtype)
         else:
             from .sync_kernels import decode_sync
-            self.head_good,self.sync_ready=decode_sync(self.packet,self.keys,self.scaled,self.seeds,self.pos,self.n,self.local_cap,rank_major=self.sync_rank_major,topk=self.k,allow_pad=self.sync_allow_pad,params=(self.K,self.P,self.temperature) if self.dynamic else None,row_kind=self.row_kind,dtype=self.native_dtype)
+            self.head_good,self.sync_ready=decode_sync(self.packet,self.keys,self.scaled,self.seeds,self.pos,self.n,self.local_cap,rank_major=self.sync_rank_major,topk=self.k,allow_pad=self.sync_allow_pad,params=(self.K,self.P,self.temperature) if self.dynamic else None,row_kind=self.row_kind,dtype=self.native_dtype,actual_m=self.wire_actual_m)
         if self.softcap is not None:
             self.scaled.copy_(self.softcap.compact(self.scaled.to(self.native_dtype),self.keys,self.n))
         self.certify_and_draw(self.keys,self.head_good)

@@ -14,7 +14,7 @@ def execution_mode(value=None):
 
 
 def padding_enabled(mode,tp,*,speculative=False,audit=False):
-    return execution_mode(mode)=='performance' and tp==1 and not speculative and not audit
+    return execution_mode(mode)=='performance' and tp in (1,2) and not speculative and not audit
 
 
 def shapes(max_m, explicit=None, *, decode_widths=None, split_seeds=False, padding=False):

@@ -5,16 +5,20 @@ import triton.language as tl
 
 @tr.jit
 def attach(Packet, Seeds, Mapping, Positions, Indices, Out, Enabled,
-           M:tl.constexpr, K:tl.constexpr, B:tl.constexpr, HAS_ENABLED:tl.constexpr, PK=None, PP=None, PT=None, DYNAMIC:tl.constexpr=False):
+           M:tl.constexpr, K:tl.constexpr, B:tl.constexpr, HAS_ENABLED:tl.constexpr, PK=None, PP=None, PT=None, DYNAMIC:tl.constexpr=False, ActualM=None):
     r=tl.program_id(0);j=tl.arange(0,B);w=K+4+(3 if DYNAMIC else 0)
     active=r<M
     if HAS_ENABLED:active=active&tl.load(Enabled)
-    v=tl.load(Packet+r*(K+1)+j,active&(j<=K),0)
+    real=M if ActualM is None else tl.load(ActualM)
+    # Real rows keep their own packets. Padded rows use a valid real packet
+    # rather than uninitialized/skipped screening output.
+    source=tl.where(r<real,r,0)
+    v=tl.load(Packet+source*(K+1)+j,active&(j<=K),0)
     req=tl.load(Mapping+r,active,0).to(tl.int64)
     idx=tl.load(Indices+r,active,0).to(tl.int64)
     seed=tl.load(Seeds+req,active,0).to(tl.int64)
     pos=tl.load(Positions+idx,active,0).to(tl.int64)
-    v=tl.where(j==K+1,tl.where(active,M,0),v)
+    v=tl.where(j==K+1,tl.where(active,real,0),v)
     v=tl.where(j==K+2,seed,v);v=tl.where(j==K+3,pos,v)
     if DYNAMIC:
         k=tl.load(PK+r,active,0).to(tl.int64)
@@ -25,7 +29,7 @@ def attach(Packet, Seeds, Mapping, Positions, Indices, Out, Enabled,
 
 @tr.jit
 def unpack(Packet,Keys,Values,Seeds,Pos,Bad,NotReady,
-           N:tl.constexpr,K:tl.constexpr,M:tl.constexpr,B:tl.constexpr,RANK_MAJOR:tl.constexpr,TOPK:tl.constexpr,ALLOW_PAD:tl.constexpr,DYNAMIC:tl.constexpr=False, RowKind=None, QUERY:tl.constexpr=False,DT:tl.constexpr=tl.float16):
+           N:tl.constexpr,K:tl.constexpr,M:tl.constexpr,B:tl.constexpr,RANK_MAJOR:tl.constexpr,TOPK:tl.constexpr,ALLOW_PAD:tl.constexpr,DYNAMIC:tl.constexpr=False, RowKind=None, QUERY:tl.constexpr=False,DT:tl.constexpr=tl.float16,ActualM=None):
     r=tl.program_id(0);j=tl.arange(0,B);w=K+4+(3 if DYNAMIC else 0)
     if RANK_MAJOR:
         base=Packet+r*w;rank_stride=M*w
@@ -34,7 +38,8 @@ def unpack(Packet,Keys,Values,Seeds,Pos,Bad,NotReady,
     m0=tl.load(base+K+1);m1=tl.load(base+rank_stride+K+1)
     s0=tl.load(base+K+2);s1=tl.load(base+rank_stride+K+2)
     p0=tl.load(base+K+3);p1=tl.load(base+rank_stride+K+3)
-    ready=(m0==M)&(m1==M)&(s0==s1)&(p0==p1)
+    real=M if ActualM is None else tl.load(ActualM)
+    ready=(real>=1)&(real<=M)&(m0==real)&(m1==real)&(s0==s1)&(p0==p1)
     if DYNAMIC:
         required=tl.load(base+K+4).to(tl.int32)
         ready=ready&(required>=1)&(required<=K)
@@ -66,21 +71,21 @@ def unpack(Packet,Keys,Values,Seeds,Pos,Bad,NotReady,
     tl.store(Values+r*2*K+j,tl.where(valid,v,-float('inf')),active)
 
 
-def attach_metadata(packet,seeds,mapping,positions,indices,out,enabled=None,params=None):
+def attach_metadata(packet,seeds,mapping,positions,indices,out,enabled=None,params=None,actual_m=None):
     m,width=packet.shape;k=width-1;w=k+4+(3 if params is not None else 0)
     if out.shape[1]!=w or out.shape[0]<m:raise ValueError('sync wire shape')
     extra=(*params,True) if params is not None else ()
-    attach[(out.shape[0],)](packet,seeds,mapping,positions,indices,out,packet if enabled is None else enabled,m,k,tr.next_power_of_2(w),enabled is not None,*extra,num_warps=1)
+    attach[(out.shape[0],)](packet,seeds,mapping,positions,indices,out,packet if enabled is None else enabled,m,k,tr.next_power_of_2(w),enabled is not None,*extra,ActualM=actual_m,num_warps=1)
     return out
 
 
-def decode_sync(packet,keys,values,seeds,pos,n,k,rank_major=False,topk=None,allow_pad=False,params=None,row_kind=None,dtype=torch.float16):
+def decode_sync(packet,keys,values,seeds,pos,n,k,rank_major=False,topk=None,allow_pad=False,params=None,row_kind=None,dtype=torch.float16,actual_m=None):
     from .wire import wire_dtype
     m=keys.shape[0];w=k+4+(3 if params is not None else 0)
     if rank_major and tuple(packet.shape)!=(2*m,w):raise ValueError('rank-major packet geometry')
     bad=torch.zeros((),device=packet.device,dtype=torch.int32)
     not_ready=torch.zeros_like(bad)
-    unpack[(m,)](packet,keys,values,seeds,pos,bad,not_ready,n,k,m,tr.next_power_of_2(2*k),rank_major,k if topk is None else topk,allow_pad,params is not None,row_kind if row_kind is not None else bad,row_kind is not None,DT=wire_dtype(dtype),num_warps=4)
+    unpack[(m,)](packet,keys,values,seeds,pos,bad,not_ready,n,k,m,tr.next_power_of_2(2*k),rank_major,k if topk is None else topk,allow_pad,params is not None,row_kind if row_kind is not None else bad,row_kind is not None,DT=wire_dtype(dtype),ActualM=actual_m,num_warps=4)
     return bad==0,not_ready==0
 
 
@@ -136,17 +141,19 @@ def query_sampler_plan(head,good,reason,retry,flag,route):
 
 
 @tr.jit
-def _query_decision(Ready,Route,LocalRoute,Union,Kind,Retry,Out,M:tl.constexpr,B:tl.constexpr):
+def _query_decision(Ready,Route,LocalRoute,Union,Kind,Retry,Out,M:tl.constexpr,B:tl.constexpr,ActualM=None):
     tl.store(Out,tl.load(Ready).to(tl.int32))
     tl.store(Out+1,tl.load(Route).to(tl.int32))
     tl.store(Out+2,tl.load(LocalRoute).to(tl.int32))
     tl.store(Out+3,tl.load(Union).to(tl.int32))
-    r=tl.arange(0,B);kind=tl.load(Kind+r,r<M,0)
-    retry=tl.load(Retry+r,r<M,False)
+    r=tl.arange(0,B);real=M if ActualM is None else tl.load(ActualM)
+    active=r<real
+    kind=tl.load(Kind+r,active,0)
+    retry=tl.load(Retry+r,active,False)
     for i in tl.static_range(1,4):
-        tl.store(Out+3+i,tl.sum(((r<M)&(kind==i)).to(tl.int32),0))
+        tl.store(Out+3+i,tl.sum((active&(kind==i)).to(tl.int32),0))
     tl.store(Out+7,tl.sum(retry.to(tl.int32),0))
 
-def query_decision(ready,route,local_route,union,kind,retry,out):
+def query_decision(ready,route,local_route,union,kind,retry,out,actual_m=None):
     m=kind.numel()
-    _query_decision[(1,)](ready,route,local_route,union,kind,retry,out,m,tr.next_power_of_2(m),num_warps=1)
+    _query_decision[(1,)](ready,route,local_route,union,kind,retry,out,m,tr.next_power_of_2(m),ActualM=actual_m,num_warps=1)

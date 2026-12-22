@@ -7,6 +7,7 @@ Host dispatch of the original distributed fallback happens after one readback.
 from datetime import timedelta
 from time import perf_counter
 import torch
+import triton as tr
 import torch.distributed as dist
 from lighthead.integration.graph_runtime.conditional import capture_if
 from .sync_kernels import attach_metadata,decision
@@ -22,7 +23,7 @@ def new_graph_group(rank):
 
 
 class CollectiveHeadGraph:
-    def __init__(self,path,sampler,group,profile=False):
+    def __init__(self,path,sampler,group,profile=False,*,padding=False,skip_padding_rows=False):
         self.path=path;self.sampler=sampler;self.group=group
         m=path.m;k=path.packet_cap;dev=path.x.device
         if path.graph is not None or sampler.graph is not None:
@@ -41,6 +42,10 @@ class CollectiveHeadGraph:
         sampler.packet=self.rank_major;sampler.sync_rank_major=True
         if self.dynamic:path.runtime_k=sampler.K
         self.query_fallback=getattr(path,'row_fallback',False)
+        self.actual_m=torch.full((),m,device=dev,dtype=torch.int32) if padding else None
+        sampler.wire_actual_m=self.actual_m
+        if self.query_fallback:
+            path.actual_m=self.actual_m if skip_padding_rows else None
         self.readback=torch.empty(8 if self.query_fallback else 4,device=dev,dtype=torch.int32)
         self.graph=torch.cuda.CUDAGraph()
         self.events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if profile else None
@@ -62,7 +67,7 @@ class CollectiveHeadGraph:
         if self.events:self.events[0].record()
         packet=p.execute(if_body,warm=warm)
         if self.events:self.events[1].record()
-        attach_metadata(packet,self.seeds,self.identity,self.pos,self.identity,self.wire,enabled=self.enabled,params=(s.K,s.P,s.temperature) if self.dynamic else None)
+        attach_metadata(packet,self.seeds,self.identity,self.pos,self.identity,self.wire,enabled=self.enabled,params=(s.K,s.P,s.temperature) if self.dynamic else None,actual_m=self.actual_m)
         # Disabled ranks send a zero header AND zero payload, independent of
         # stale static buffers. The NCCL node is unconditional, even on bypass.
         if self.events:self.events[2].record()
@@ -73,7 +78,7 @@ class CollectiveHeadGraph:
         if self.events:self.events[4].record()
         if self.query_fallback:
             from .sync_kernels import query_decision
-            query_decision(s.sync_ready,s.route,p.route,p.packed_count,s.row_kind,s.query_sampler_retry,self.readback)
+            query_decision(s.sync_ready,s.route,p.route,p.packed_count,s.row_kind,s.query_sampler_retry,self.readback,self.actual_m)
         else:
             decision(s.sync_ready,s.route,p.route,p.packed_count,self.readback)
         if self.events:
@@ -81,19 +86,27 @@ class CollectiveHeadGraph:
             if self.query_fallback:
                 # One tiny diagnostic reduction after the timed graph span.
                 from .global_threshold import candidate_summary
-                self.candidate_counts=candidate_summary(self.path.state)
+                self.candidate_counts=candidate_summary(self.path.state,self.actual_m)
 
     def replay(self,eligible,hidden=None,indices=None,seeds=None,mapping=None,positions=None,*,force_local=False,states=None):
         t0=perf_counter() if self.events else 0
         if self.events:self.profile_start.record()
         self.enabled.fill_(eligible);self.path.force.fill_(force_local or not eligible)
+        real=indices.numel() if eligible else self.m
+        if eligible and (not 1<=real<=self.m or (real!=self.m and self.actual_m is None)):
+            raise ValueError('invalid collective graph real rows')
+        if self.actual_m is not None and not eligible:self.actual_m.fill_(self.m)
         if eligible:
             # Stage dynamic vLLM input addresses outside capture. No host
             # read or new static graph on shape changes. The source tensors
             # are consumed on the caller stream before graph launch.
             if self.dynamic and states is not None:
                 from lighthead.sampling.kernels import stage_request
-                stage_request(hidden,indices,seeds,mapping,positions,self.path.x,self.seeds,self.pos,self.sampler,states)
+                stage_request(hidden,indices,seeds,mapping,positions,self.path.x,self.seeds,self.pos,self.sampler,states,self.actual_m)
+            elif self.actual_m is not None:
+                from lighthead.sampling.kernels import stage_inputs
+                d=self.path.d
+                stage_inputs[(self.m,)](hidden,indices,seeds,mapping,positions,self.path.x,self.seeds,self.pos,d,tr.next_power_of_2(d),real,self.actual_m,num_warps=4)
             else:
                 torch.index_select(hidden,0,indices,out=self.path.x)
                 self.seeds.copy_(seeds.index_select(0,mapping))
@@ -121,7 +134,7 @@ class CollectiveHeadGraph:
                     refinement_gpu=hd.elapsed_time(he)*1000,validate_gpu=he.elapsed_time(hf)*1000)
                 cs=self.candidate_counts.tolist()
                 for i,stage in enumerate(('initial','refine1','refine2','refine3')):
-                    self.last_profile['candidate_'+stage+'_mean_count']=cs[2*i]/self.m
+                    self.last_profile['candidate_'+stage+'_mean_count']=cs[2*i]/real
                     self.last_profile['candidate_'+stage+'_max_count']=cs[2*i+1]
             self.last_row_counts=result[4:]
             return result[:4]
@@ -141,4 +154,14 @@ class CollectiveHeadGraph:
             ready,route,local,_=self.replay(enabled,x,ids,self.seeds,ids,self.pos,force_local=force)
             if ready!=int(case>=2) or route!=3 or (force and local!=0):
                 raise RuntimeError(f'collective graph forced bypass/fallback failed case={case}: {(ready,route,local)}')
+        if self.actual_m is not None and self.m>1:
+            # Validate the live padded graph and disagreement fail-closed on
+            # both ranks, including the unconditional NCCL nodes.
+            for mismatch in (False,True):
+                real=self.m if mismatch and rank==1 else self.m-1
+                sub=ids[:real]
+                ready,route,_,_=self.replay(True,x,sub,self.seeds,sub,self.pos,force_local=True)
+                if ready!=int(not mismatch) or route!=3:
+                    raise RuntimeError(f'padded collective check failed {mismatch=}: {(ready,route)}')
+            self.actual_m.fill_(self.m)
         self.path.force.zero_();self.enabled.fill_(True);self.path.stats.zero_()

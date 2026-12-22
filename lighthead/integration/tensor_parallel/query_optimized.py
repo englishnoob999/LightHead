@@ -14,11 +14,12 @@ from .query_fallback import _emit, _dense_packet, _plan_sparse, buckets
 @tr.jit
 def _tiled_terminal(X,Weight,Terminal,Count,RowBad,Packet,Vals,
                     N:tl.constexpr,D:tl.constexpr,S:tl.constexpr,C:tl.constexpr,
-                    W:tl.constexpr,BD:tl.constexpr,T:tl.constexpr,CTA:tl.constexpr):
+                    W:tl.constexpr,BD:tl.constexpr,T:tl.constexpr,CTA:tl.constexpr,ActualM=None):
     row=tl.program_id(1);pid=tl.program_id(0)
     count=tl.load(Count+row)
+    real=tl.num_programs(1) if ActualM is None else tl.load(ActualM)
     # Only NONSEED rows need a dot product. Empty CTAs do not read X.
-    if (tl.load(Packet+row*(W+1))==0)&(tl.load(RowBad+row)==0)&(count>=0)&(count+S<=C)&(pid*T<count):
+    if (row<real)&(tl.load(Packet+row*(W+1))==0)&(tl.load(RowBad+row)==0)&(count>=0)&(count+S<=C)&(pid*T<count):
         d=tl.arange(0,BD);u=tl.arange(0,T)
         x=tl.load(X+row*D+d,d<D,0).to(tl.float32)
         for start in range(pid*T,count,CTA*T):
@@ -53,9 +54,10 @@ def _pack_tiled_list(Seed,SeedValues,Terminal,Mask,V,K,Packet,row,count,
 @tr.jit
 def _tiled_packet(Seed,SeedValues,Terminal,Mask,V,Count,RowBad,K,Packet,
                   N:tl.constexpr,S:tl.constexpr,C:tl.constexpr,W:tl.constexpr,
-                  RANK:tl.constexpr,B:tl.constexpr,SMALL_B:tl.constexpr,DT:tl.constexpr=tl.float16):
+                  RANK:tl.constexpr,B:tl.constexpr,SMALL_B:tl.constexpr,DT:tl.constexpr=tl.float16,ActualM=None):
     row=tl.program_id(0);count=tl.load(Count+row)
-    if (tl.load(Packet+row*(W+1))==0)&(tl.load(RowBad+row)==0)&(count>=0)&(count+S<=C):
+    real=tl.num_programs(0) if ActualM is None else tl.load(ActualM)
+    if (row<real)&(tl.load(Packet+row*(W+1))==0)&(tl.load(RowBad+row)==0)&(count>=0)&(count+S<=C):
         # Qwen-style lists are usually around 32..64 including seeds. Avoid
         # sorting 512 slots in the common case; large lists remain complete.
         if count+S<=SMALL_B:
@@ -67,9 +69,10 @@ def _tiled_packet(Seed,SeedValues,Terminal,Mask,V,Count,RowBad,K,Packet,
 @tr.jit
 def _fused_short(X,Weight,Seed,SeedValues,Terminal,Mask,Count,RowBad,K,Force,Packet,
                  N:tl.constexpr,D:tl.constexpr,S:tl.constexpr,C:tl.constexpr,
-                 W:tl.constexpr,RANK:tl.constexpr,BD:tl.constexpr,T:tl.constexpr,B:tl.constexpr,DT:tl.constexpr=tl.float16):
+                 W:tl.constexpr,RANK:tl.constexpr,BD:tl.constexpr,T:tl.constexpr,B:tl.constexpr,DT:tl.constexpr=tl.float16,ActualM=None):
     row=tl.program_id(0);count=tl.load(Count+row)
-    if (tl.load(Packet+row*(W+1))==0)&(tl.load(RowBad+row)==0)&(count>=0)&(count<=T)&(count+S<=C)&~tl.load(Force):
+    real=tl.num_programs(0) if ActualM is None else tl.load(ActualM)
+    if (row<real)&(tl.load(Packet+row*(W+1))==0)&(tl.load(RowBad+row)==0)&(count>=0)&(count<=T)&(count+S<=C)&~tl.load(Force):
         u=tl.arange(0,T);d=tl.arange(0,BD);j=tl.arange(0,B)
         dots=tl.full((T,),0.,tl.float32)
         if count>0:
@@ -86,9 +89,10 @@ def _fused_short(X,Weight,Seed,SeedValues,Terminal,Mask,Count,RowBad,K,Force,Pac
 
 @tr.jit
 def _plan_dense_scan(Packet,Force,Rows,Count,Flags,
-                     M:tl.constexpr,W:tl.constexpr,B:tl.constexpr,BUCKETS:tl.constexpr):
+                     M:tl.constexpr,W:tl.constexpr,B:tl.constexpr,BUCKETS:tl.constexpr,ActualM=None):
     r=tl.arange(0,B)
-    missing=(r<M)&(tl.load(Packet+r*(W+1),r<M,1)==0)
+    real=M if ActualM is None else tl.load(ActualM)
+    missing=(r<real)&(tl.load(Packet+r*(W+1),r<M,1)==0)
     count=tl.sum(missing.to(tl.int32),0)
     # Exclusive row partition by prefix sum instead of a sort. The first
     # count IDs are precisely the missing rows; padding uses real other IDs.
@@ -104,11 +108,12 @@ def _plan_dense_scan(Packet,Force,Rows,Count,Flags,
 
 
 @tr.jit
-def _finish_query(Packet,Force,Count,Terminal,RowBad,Route,Stats, M:tl.constexpr,W:tl.constexpr,B:tl.constexpr):
+def _finish_query(Packet,Force,Count,Terminal,RowBad,Route,Stats, M:tl.constexpr,W:tl.constexpr,B:tl.constexpr,ActualM=None):
     r=tl.arange(0,B)
+    real=M if ActualM is None else tl.load(ActualM)
     status=tl.load(Packet+r*(W+1),r<M,1)
     force=tl.load(Force)
-    good=(tl.sum(((r<M)&((status<=0)|(status==3)|(status>4))).to(tl.int32),0)==0)&~force
+    good=(tl.sum(((r<real)&((status<=0)|(status==3)|(status>4))).to(tl.int32),0)==0)&~force
     # Internal status 4 records the fused route, then normalize to the
     # existing status 2 before the NCCL wire. No extra packet words.
     tl.store(Packet+r*(W+1),tl.where(force,0,tl.where(status==4,2,status)),r<M)
@@ -118,7 +123,7 @@ def _finish_query(Packet,Force,Count,Terminal,RowBad,Route,Stats, M:tl.constexpr
     # Direct path deliberately does not measure a packed union.
     count=tl.load(Count).to(tl.int64)
     tl.store(Stats+2,tl.load(Stats+2)+tl.maximum(count,0))
-    active=(r<M)&~force
+    active=(r<real)&~force
     terminal=tl.load(Terminal+r,r<M,0)
     valid=active&(tl.load(RowBad+r,r<M,1)==0)&(terminal>=0)
     tl.store(Stats+3,tl.load(Stats+3)+tl.sum((active&(status==4)).to(tl.int64),0))
@@ -137,6 +142,7 @@ class OptimizedQueryFallbackPath(LocalPath):
         self.fixed_k=torch.full((self.m,),head.sample_k,device=x.device,dtype=torch.int32)
         self.rescue_cap=min(self.n,max(512,seed_count))
         self.row_fallback=True
+        self.actual_m=None
         self.query_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(4)] if profile else None
         if seed_mode not in ('native','rowwise','rowwise_splitk'):raise ValueError('unknown seed projection')
         self.seed_mode=seed_mode
@@ -171,7 +177,7 @@ class OptimizedQueryFallbackPath(LocalPath):
                                runtime_k=k if self.dynamic else None,
                                max_k=self.seed_count,if_body=if_body,seed_mode=self.seed_mode,seed_events=self.seed_events,
                                head_events=self.head_events,profile_counts=self.head_events is not None,
-                               threshold_reduce=self.reduce_threshold if self.global_threshold else None)
+                               threshold_reduce=self.reduce_threshold if self.global_threshold else None,actual_m=self.actual_m)
         self.state=s;row_bad=s['bad'];self.bad=row_bad
         packet=torch.zeros((m,w+1),device=dev,dtype=torch.int64)
         mb=tr.next_power_of_2(m);bd=tr.next_power_of_2(self.d)
@@ -188,7 +194,7 @@ class OptimizedQueryFallbackPath(LocalPath):
         t=self.short_tile
         _fused_short[(m,)](x,h.w,s['seed'],s['seed_values'],s['terminal_ids'],
             s['mask'],s['terminal'],row_bad,k,self.force,packet,n,self.d,
-            self.seed_count,rc,w,self.rank,bd,t,tr.next_power_of_2(self.seed_count+t),DT=wire_dtype(x.dtype),
+            self.seed_count,rc,w,self.rank,bd,t,tr.next_power_of_2(self.seed_count+t),DT=wire_dtype(x.dtype),ActualM=self.actual_m,
             num_warps=8 if bd*t>=8192 else 4,enable_fp_fusion=False)
 
         def tiled():
@@ -197,13 +203,13 @@ class OptimizedQueryFallbackPath(LocalPath):
             vals=torch.empty((m,rc),device=dev,dtype=torch.float32)
             t=self.tile;cta=min(self.tile_ctas,tr.cdiv(rc,t))
             _tiled_terminal[(cta,m)](x,h.w,s['terminal_ids'],s['terminal'],row_bad,
-                packet,vals,n,self.d,self.seed_count,rc,w,bd,t,cta,
+                packet,vals,n,self.d,self.seed_count,rc,w,bd,t,cta,ActualM=self.actual_m,
                 num_warps=8 if bd*t>=8192 else 4,enable_fp_fusion=False)
             _tiled_packet[(m,)](s['seed'],s['seed_values'],s['terminal_ids'],s['mask'],
                 vals,s['terminal'],row_bad,k,packet,n,self.seed_count,rc,w,self.rank,
-                tr.next_power_of_2(rc),min(tr.next_power_of_2(rc),max(64,tr.next_power_of_2(self.seed_count+8))),DT=wire_dtype(x.dtype),num_warps=4)
+                tr.next_power_of_2(rc),min(tr.next_power_of_2(rc),max(64,tr.next_power_of_2(self.seed_count+8))),DT=wire_dtype(x.dtype),ActualM=self.actual_m,num_warps=4)
         flag=torch.empty((),device=dev,dtype=torch.bool)
-        _plan_sparse[(1,)](packet,row_bad,s['counts'],self.force,flag,m,w,rc,mb,num_warps=1)
+        _plan_sparse[(1,)](packet,row_bad,s['counts'],self.force,flag,m,w,rc,mb,ActualM=self.actual_m,num_warps=1)
         if_body(flag,tiled)
         if self.query_events:self.query_events[2].record()
 
@@ -211,7 +217,7 @@ class OptimizedQueryFallbackPath(LocalPath):
         count=torch.empty(1,device=dev,dtype=torch.int32)
         rows=torch.empty(m,device=dev,dtype=torch.int64)
         flags=torch.empty(len(bs),device=dev,dtype=torch.bool)
-        _plan_dense_scan[(1,)](packet,self.force,rows,count,flags,m,w,mb,tuple(bs),num_warps=1)
+        _plan_dense_scan[(1,)](packet,self.force,rows,count,flags,m,w,mb,tuple(bs),ActualM=self.actual_m,num_warps=1)
         for i,b in enumerate(bs):
             def dense(b=b):
                 rr=rows[:b]
@@ -221,6 +227,6 @@ class OptimizedQueryFallbackPath(LocalPath):
                 _dense_packet[(b,)](idx,vals,valid,rr,count,k,packet,n,w,self.rank,tr.next_power_of_2(w),DT=wire_dtype(x.dtype),num_warps=4)
             if_body(flags[i],dense)
         if self.query_events:self.query_events[3].record()
-        _finish_query[(1,)](packet,self.force,ct,s['terminal'],row_bad,self.route,self.stats,m,w,mb,num_warps=1)
+        _finish_query[(1,)](packet,self.force,ct,s['terminal'],row_bad,self.route,self.stats,m,w,mb,ActualM=self.actual_m,num_warps=1)
         self.y=packet
         return packet

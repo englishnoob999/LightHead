@@ -60,10 +60,10 @@ measure fast-path coverage to establish actual acceleration. See
 
 ## Performance and strict modes
 
-| Mode | Ordinary TP1 | Ordinary TP2 and speculative serving |
-|---|---|---|
-| `performance` (default) | Can pad actual rows to the smallest qualified capture that fits | Guarded performance paths |
-| `strict` | Only independently qualified exact-M graphs | Stock vLLM |
+| Mode | Ordinary TP1 | Ordinary TP2 | Speculative serving |
+|---|---|---|---|
+| `performance` (default) | Smallest qualified capture that fits | Smallest qualified capture that fits | Guarded exact-M paths |
+| `strict` | Independently qualified exact-M graphs | Stock vLLM | Stock vLLM |
 
 M is the number of logits rows vLLM gathers for sampling, including mixed
 prefill/decode and any speculative verification rows. Ordinary serving
@@ -71,13 +71,16 @@ defaults to a maximum M of 16 (or the smaller engine limit). To use larger
 batches, set `LIGHTHEAD_MAX_M=64` with `--max-num-seqs 64`. Default captures are
 1–16, 32, 64 and the configured maximum within the limit.
 Ordinary fixed-request performance mode enables mixed prefill/decode on both
-TP1 and TP2, with the same scheduling and sampler guards. TP2 uses exact
-qualified M, not TP1's padded capture dispatch. To disable mixed scheduling
+TP1 and TP2, with the same scheduling and sampler guards. Both use the
+same qualified padded capture dispatch. To disable mixed scheduling
 for an offline benchmark, pass `--no-mixed-prefill`.
 
-For TP1 only, intermediate actual M can use a larger qualified graph without
+For ordinary TP1 and TP2, intermediate actual M can use a larger qualified graph without
 adding scheduler requests or KV-cache entries. For example, M=21 can use
-the M=32 capture.
+the M=32 capture. In TP2 the collective uses the qualified bucket size;
+only real rows are emitted or counted. The query-local path skips dummy
+screening and rescue rows; coarse/seed GEMMs still use the bucket size.
+Strict and speculative routes retain exact-M dispatch.
 
 For a tighter graph-memory budget, set
 `LIGHTHEAD_BATCH_SIZES=1,2,4,8,16,32,64` with a compatible maximum.

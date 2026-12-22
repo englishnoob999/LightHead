@@ -17,7 +17,9 @@ class PaddingPolicy(unittest.TestCase):
             execution_mode('unknown')
         self.assertTrue(padding_enabled('performance', 1))
         self.assertFalse(padding_enabled('strict', 1))
-        self.assertFalse(padding_enabled('performance', 2))
+        self.assertTrue(padding_enabled('performance', 2))
+        self.assertFalse(padding_enabled('performance', 2, speculative=True))
+        self.assertFalse(padding_enabled('performance', 2, audit=True))
         self.assertFalse(padding_enabled('performance', 1, speculative=True))
         self.assertFalse(padding_enabled('performance', 1, audit=True))
         # Padding must not allocate more graphs than the original exact-M plan.
@@ -40,9 +42,9 @@ class PaddingPolicy(unittest.TestCase):
             self.assertEqual(cfg['batch_sizes'],shapes(64))
             self.assertEqual(dispatch_shapes(cfg['batch_sizes'],padding=True)[17],32)
             self.assertEqual(dispatch_shapes(cfg['batch_sizes'],padding=True)[33],64)
-            self.assertFalse(options(2,64)['pad_m'])
+            self.assertTrue(options(2,64)['pad_m'])
             self.assertTrue(options(2,64)['mixed_prefill'])
-            self.assertFalse(options(2,64)['skip_padding_rows'])
+            self.assertTrue(options(2,64)['skip_padding_rows'])
             self.assertFalse(options(2,64,decode_widths={4:16})['mixed_prefill'])
             os.environ.update(LIGHTHEAD_MIXED_PREFILL='0',LIGHTHEAD_SKIP_PADDING_ROWS='0')
             self.assertFalse(options(1,64)['mixed_prefill']);self.assertFalse(options(1,64)['skip_padding_rows'])
@@ -70,6 +72,30 @@ class PaddingPolicy(unittest.TestCase):
         self.assertNotIn(65,plan)
         self.assertEqual(dispatch_shapes([1,3,16]),{1:1,3:3,16:16})
         self.assertEqual(dispatch_shapes([],padding=True),{})
+
+    def test_tp2_padded_dispatch_and_accounting(self):
+        from lighthead.integration.tensor_parallel.strategies import select_graph
+        qualified=[1,16,32,64]
+        dispatch=dispatch_shapes(qualified,padding=True)
+        self.assertEqual([select_graph(m,qualified,dispatch) for m in (24,40,32,64,0,65)],[32,64,32,64,1,1])
+        # Both ranks record actual M, not the CUDA graph's physical rows.
+        counts={'padded_steps_m24':128,'padding_rows_m24':1024,'skipped_padding_rows_m24':1024,
+                'padded_steps_m40':128,'padding_rows_m40':3072,'skipped_padding_rows_m40':3072,
+                'mixed_prefill_attempted_m24':1,'mixed_prefill_attempted_m40':1}
+        q={'attempted_rows':24*128,'fast_rows':24*128-2,'dense_fallback_rows':2,'full_stock_rows':0}
+        r={'attempted_rows':40*128,'fast_rows':40*128-40,'dense_fallback_rows':0,'full_stock_rows':40}
+        rank=dict(counts=counts,shapes={'24':q,'40':r,'32':{},'64':{}},meta={'dispatch_m':{str(m):b for m,b in dispatch.items()}})
+        summary,rows=fallback_report([rank,rank],2,qualified,8192,8192,8150,True)
+        self.assertTrue(summary['fallback_accounting_complete'])
+        self.assertEqual(summary['padded_actual_tokens'],8192)
+        self.assertEqual(summary['padding_rows'],4096)
+        self.assertEqual(summary['skipped_padding_rows'],4096)
+        self.assertEqual(summary['mixed_prefill_attempted_rows'],64)
+        self.assertEqual(summary['dense_fallback_rows'],2)
+        self.assertEqual(summary['full_stock_rows'],40)
+        by_m={row['m']:row for row in rows}
+        self.assertEqual(by_m[24]['capture_m'],32)
+        self.assertEqual(by_m[40]['capture_m'],64)
 
     def test_route_accounting_when_m_and_capture_differ(self):
         counts={
@@ -150,6 +176,41 @@ class CudaPadding(unittest.TestCase):
         self.assertTrue(torch.equal(po,top_p[mapping[rows]]))
         self.assertTrue(torch.equal(to,temp[mapping[rows]]))
         self.assertEqual(actual.item(),m)
+
+    def test_tp2_wire_padded_rows_and_actual_count(self):
+        torch=self.cuda()
+        from lighthead.integration.tensor_parallel.sync_kernels import attach_metadata,decode_sync,query_decision
+        from lighthead.integration.tensor_parallel.packet import encode
+        q=5;k=2;n=16;dev='cuda'
+        actual=torch.tensor(3,device=dev,dtype=torch.int32)
+        ids=torch.arange(q,device=dev,dtype=torch.int64)
+        # Padded rows may be uncomputed; only real row packets enter the wire.
+        keys=torch.arange(k,device=dev,dtype=torch.int32).expand(q,-1).contiguous()
+        vals=torch.arange(q*k,device=dev,dtype=torch.float16).reshape(q,k)
+        good=torch.ones((),device=dev,dtype=torch.bool)
+        a=encode(keys,vals,good,n);b=encode(keys+n//2,vals,good,n)
+        a[3:].zero_();b[3:].zero_()
+        rng=torch.tensor([10,11,12,10,10],device=dev,dtype=torch.int64)
+        pos=rng+100
+        wa=torch.empty((q,k+4),device=dev,dtype=torch.int64);wb=torch.empty_like(wa)
+        attach_metadata(a,rng,ids,pos,ids,wa,actual_m=actual)
+        attach_metadata(b,rng,ids,pos,ids,wb,actual_m=actual)
+        self.assertTrue(torch.equal(wa[3:],wa[0].expand(2,-1)))
+        merged=torch.cat((wa,wb));outk=torch.empty((q,2*k),device=dev,dtype=torch.int32)
+        outv=torch.empty((q,2*k),device=dev,dtype=torch.float32)
+        seeds=torch.empty_like(rng);outpos=torch.empty_like(pos)
+        kind=torch.empty(q,device=dev,dtype=torch.int32)
+        head,ready=decode_sync(merged,outk,outv,seeds,outpos,n,k,rank_major=True,row_kind=kind,actual_m=actual)
+        self.assertTrue(head.item() and ready.item())
+        route=torch.zeros((),device=dev,dtype=torch.int32)
+        local=torch.ones_like(route);union=torch.zeros_like(route)
+        retry=torch.tensor([False,True,False,True,True],device=dev)
+        out=torch.empty(8,device=dev,dtype=torch.int32)
+        query_decision(ready,route,local,union,kind,retry,out,actual)
+        self.assertEqual(out.tolist(),[1,0,1,0,3,0,0,1])
+        actual.fill_(4)
+        head,ready=decode_sync(merged,outk,outv,seeds,outpos,n,k,rank_major=True,row_kind=kind,actual_m=actual)
+        self.assertFalse(ready.item())
 
     def test_captured_account_selects_actual_m_each_replay(self):
         torch=self.cuda()
