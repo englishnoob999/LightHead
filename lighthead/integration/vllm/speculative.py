@@ -130,7 +130,10 @@ def qualify_tp1_padding(paths, stock_projection, *, role, stock_draft_tokens=Non
                 output = lambda: path.target_tokens[:rows]
             else:
                 expected = stock_projection(real).argmax(dim=1)
-                output = lambda: path.y[:rows].argmax(dim=1)
+                if getattr(path,'spec_compact',False):
+                    from lighthead.native.lt_backend.spec_compact_path import materialize
+                    output=lambda:materialize(path)[:rows].argmax(dim=1)
+                else:output = lambda: path.y[:rows].argmax(dim=1)
             try:
                 if getattr(path,'spec_rowwise',False):path.spec_actual_m.fill_(rows)
                 path.force.fill_(True)
@@ -143,8 +146,12 @@ def qualify_tp1_padding(paths, stock_projection, *, role, stock_draft_tokens=Non
                     return False
                 if role=='target_sampling':
                     from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection
-                    if not validate_sampling_projection(stock_projection(real),path.y[:rows],path.spec_max_k,support_only=getattr(path,"spec_rowwise",False)):
+                    actual=materialize(path)[:rows] if getattr(path,'spec_compact',False) else path.y[:rows]
+                    if not validate_sampling_projection(stock_projection(real),actual,path.spec_max_k,support_only=getattr(path,"spec_rowwise",False)):
                         return False
+                    if getattr(path,'spec_compact',False):
+                        from lighthead.native.lt_backend.spec_compact_path import check_results
+                        if not check_results(path,stock_projection(path.x)):return False
             finally:
                 path.force.zero_()
                 if getattr(path,'spec_rowwise',False):path.spec_actual_m.fill_(path.m)
@@ -174,7 +181,7 @@ def verification_issue(runner,sampler,batch,grammar_output,rows,paths,*,target_v
     if sampler.get_logprobs_dims(indices) is not None:return 'logprobs requested'
     if sampling_k is not None:
         from .spec_sampling import stochastic_request_issue
-        return stochastic_request_issue(runner,sampler,batch,sampling_k)
+        return stochastic_request_issue(runner,sampler,batch,sampling_k,allow_no_draft=getattr(paths[bucket],"spec_compact",False))
     states=sampler.sampling_states
     if batch.num_draft_tokens==0:
         if (states.top_p.np[indices]!=1.0).any() or (states.top_k.np[indices]!=states.vocab_size).any():return 'ordinary top-k/top-p'
@@ -217,10 +224,11 @@ class GreedyProjection:
                 values=list(map(int,buffer.tolist()))
                 dense,sparse,partial=values[:3]
                 resolved=''
-                if len(values)==7:
+                if len(values)>=7:
                     if self.role=='target_sampling':
-                        certified,rescued,full_rows,computed=values[3:]
+                        certified,rescued,full_rows,computed=values[3:7]
                         resolved=f'; graph rows certified={certified} dense_rescue={rescued} full_fallback={full_rows} dense_computed={computed}'
+                        if len(values)>7:resolved+=f' direct={values[7]}'
                     else:
                         early,direct,native,dense_rows=values[3:]
                         resolved=f'; graph rows interval={early} direct={direct} native_rescue={native} dense={dense_rows}' 
@@ -238,10 +246,13 @@ class GreedyProjection:
         replay_count=self.counts[f'lighthead_speculative_{self.role}_m{m}_attempted']
         if replay_count!=1 and replay_count%128:return
         if m not in self.route_snapshots:
-            self.route_snapshots[m]=(torch.empty(7 if (getattr(path,'greedy_direct',False) or getattr(path,'spec_rowwise',False)) else 3,dtype=torch.int64,pin_memory=True),torch.cuda.Event(),False)
+            self.route_snapshots[m]=(torch.empty(8 if getattr(path,'spec_compact',False) else 7 if (getattr(path,'greedy_direct',False) or getattr(path,'spec_rowwise',False)) else 3,dtype=torch.int64,pin_memory=True),torch.cuda.Event(),False)
         buffer,event,pending=self.route_snapshots[m]
         if not pending:
-            buffer.copy_(path.route_counts[:buffer.numel()],non_blocking=True)
+            if getattr(path,'spec_compact',False):
+                buffer[:7].copy_(path.route_counts[:7],non_blocking=True)
+                buffer[7:].copy_(path.spec_direct_count,non_blocking=True)
+            else:buffer.copy_(path.route_counts[:buffer.numel()],non_blocking=True)
             event.record()
             self.route_snapshots[m]=(buffer,event,True)
 
@@ -274,7 +285,10 @@ class GreedyProjection:
                 if sampling is None:
                     self.bypass(rows,'missing stochastic request metadata');return None
                 from lighthead.native.lt_backend.spec_sampling import stage_sampling
-                stage_sampling(path,rows,*sampling)
+                stage_sampling(path,rows,*sampling[:4])
+                if getattr(path,'spec_compact',False):
+                    from lighthead.native.lt_backend.spec_compact_path import stage_extra
+                    stage_extra(path,rows,sampling[0],*sampling[4:])
             path.graph.replay()
             key = f"lighthead_speculative_{self.role}_m{path.m}_attempted"
             self.counts[key] = self.counts.get(key,0)+1
@@ -290,6 +304,9 @@ class GreedyProjection:
             self._snapshot_route(path)
         if self.role == "target":
             return path.target_tokens[:rows]
+        if getattr(path,'spec_compact',False):
+            from .spec_sampling import CompactTargetOutput
+            return CompactTargetOutput(path,rows)
         return (path.draft_tokens if path.draft_targets is not None else path.y)[:rows]
 
     @contextmanager

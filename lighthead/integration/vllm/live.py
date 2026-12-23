@@ -490,6 +490,11 @@ def install(runtime_config):
                 q_rescue=qualify_rescue_size(lambda t:projection(t,w),
                     (x,torch.randn_like(x)*.125),opt["k"]) if compatible else 0
                 path_options.update(spec_rowwise=True,spec_rescue_q=q_rescue)
+                from .spec_sampling import compact_enabled
+                use_compact=bool(compatible and compact_enabled(runner))
+                path_options.update(spec_compact=use_compact,
+                    spec_direct=use_compact and m>=16 and w.dtype==torch.float16
+                    and os.getenv('LIGHTHEAD_SPEC_STOCH_DIRECT','1')!='0')
             if greedy_logits:
                 from .greedy_policy import speculative_greedy_mode,speculative_seed_mode
                 greedy_direct=speculative_greedy_mode(role,compatible=compatible and mode=='speed',
@@ -523,7 +528,14 @@ def install(runtime_config):
                         output=lambda:p.target_tokens
                     else:
                         expected=stock_projection(probe).argmax(dim=1)
-                        output=lambda:p.y.argmax(dim=1)
+                        if getattr(p,'spec_compact',False):
+                            from lighthead.native.lt_backend.spec_compact_path import materialize,check_results
+                            output=lambda:materialize(p).argmax(dim=1)
+                            stock=stock_projection(probe)
+                            # Verify actual proposals as well as placeholder/bonus.
+                            p.spec_next_draft.copy_(stock.argmax(dim=1))
+                            p.spec_next_draft[::3]=-1
+                        else:output=lambda:p.y.argmax(dim=1)
                     p.force.fill_(True)
                     try:
                         p.x.copy_(probe);p.graph.replay()
@@ -539,8 +551,11 @@ def install(runtime_config):
                     if spec_sampling:
                         from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection
                         stock=stock_projection(probe)
-                        if not validate_sampling_projection(stock,p.y,p.spec_max_k,support_only=p.spec_rowwise):
+                        actual=materialize(p) if p.spec_compact else p.y
+                        if not validate_sampling_projection(stock,actual,p.spec_max_k,support_only=p.spec_rowwise):
                             raise SpecSamplingQualificationError(f'LightHead {role} candidate/native-filter mismatch M={m}')
+                        if p.spec_compact and not check_results(p,stock):
+                            raise SpecSamplingQualificationError(f'LightHead {role} compact rejection mismatch M={m}')
                         if p.spec_rowwise:
                             # Exercise a single intentionally rejected row and
                             # require both its full logits and the other rows'
@@ -548,36 +563,37 @@ def install(runtime_config):
                             p.spec_force_rows[0]=True
                             try:
                                 p.graph.replay()
-                                if (not torch.isfinite(p.y[0]).all().item()
-                                        or not validate_sampling_projection(stock,p.y,p.spec_max_k,support_only=True)):
+                                actual=materialize(p) if p.spec_compact else p.y
+                                if (not torch.isfinite(actual[0]).all().item()
+                                        or not validate_sampling_projection(stock,actual,p.spec_max_k,support_only=True)
+                                        or (p.spec_compact and not check_results(p,stock))):
                                     raise SpecSamplingQualificationError(f'LightHead {role} row rescue mismatch M={m}')
                             finally:p.spec_force_rows.zero_()
 
             if greedy_logits:
                 p=None
                 try:
-                    try:
-                        p=capture_path(path_options)
-                        check_greedy_path(p)
-                    except Exception as exc:
-                        if not path_options.get('spec_rowwise'):raise
-                        print(f'[LightHead] TP1 speculative {role} M={m} row rescue unavailable: {exc}',flush=True)
-                        p=None
-                        torch.cuda.synchronize(w.device)
+                    attempts=[path_options.copy()]
+                    if path_options.get('spec_rowwise'):
+                        if path_options.get('spec_direct'):
+                            attempts.append(dict(attempts[-1],spec_direct=False))
+                        if path_options.get('spec_compact'):
+                            if path_options.get('spec_rescue_q'):
+                                attempts.append(dict(attempts[-1],spec_rescue_q=0))
+                            attempts.append(dict(path_options,spec_compact=False,spec_direct=False))
                         if path_options.get('spec_rescue_q'):
-                            path_options['spec_rescue_q']=0
-                            try:
-                                p=capture_path(path_options)
-                                check_greedy_path(p)
-                            except Exception as retry_exc:
-                                print(f'[LightHead] TP1 speculative {role} M={m} full-M row rescue unavailable: {retry_exc}',flush=True)
-                                p=None
-                                torch.cuda.synchronize(w.device)
-                        if p is None:
-                            print(f'[LightHead] TP1 speculative {role} M={m} trying original Native',flush=True)
-                            path_options.update(spec_rowwise=False,spec_rescue_q=0)
-                            p=capture_path(path_options)
+                            attempts.append(dict(attempts[-1],spec_rescue_q=0))
+                        attempts.append(dict(attempts[-1],spec_rowwise=False,spec_rescue_q=0))
+                    for attempt_index,attempt in enumerate(attempts):
+                        try:
+                            p=capture_path(attempt)
                             check_greedy_path(p)
+                            break
+                        except Exception as exc:
+                            if attempt_index+1==len(attempts):raise
+                            print(f'[LightHead] TP1 speculative {role} M={m} optimized route unavailable (compact={attempt.get("spec_compact",False)}, direct={attempt.get("spec_direct",False)}, Q={attempt.get("spec_rescue_q",0)}): {exc}; trying fallback',flush=True)
+                            p=None
+                            torch.cuda.synchronize(w.device)
                 except SpecSamplingQualificationError as exc:
                     print(f'[LightHead] M={m} Stock only: {exc}',flush=True)
                     p=None
@@ -694,11 +710,18 @@ def install(runtime_config):
                 plugin.LOADED['lighthead_runtime']['speculative_target_sampling_rescue_shapes']=rescue_ms
                 print(f'[LightHead] TP1 speculative target_sampling row rescue qualified M:Q={rescue_ms}',flush=True)
                 if rescue_ms:mode_label+=' (row fallback enabled)'
+                compact_ms=[m for m,p in paths.items() if p.spec_compact]
+                stoch_direct_ms=[m for m,p in paths.items() if p.spec_direct]
+                meta_runtime=plugin.LOADED['lighthead_runtime']
+                meta_runtime['speculative_target_sampling_compact_shapes']=compact_ms
+                meta_runtime['speculative_target_sampling_direct_shapes']=stoch_direct_ms
+                print(f'[LightHead] TP1 speculative target_sampling compact qualified M={compact_ms}; stochastic direct M={stoch_direct_ms}',flush=True)
+                if compact_ms:mode_label+=' (compact rejection enabled)'
             if any(path.rowwise_target for path in paths.values()):
                 mode_label += ' (row fallback enabled)'
             meta=plugin.LOADED['lighthead_runtime']
             direct_ms=sorted(m for m,p in paths.items() if p.greedy_direct)
-            meta[f'speculative_{role}_direct_shapes']=direct_ms
+            meta[f'speculative_{role}_direct_shapes']=stoch_direct_ms if spec_sampling else direct_ms
             meta[f'speculative_{role}_seed_modes']={str(m):p.greedy_seed_mode for m,p in paths.items()}
             meta[f'speculative_{role}_seed_count']=cfg['seed_count']
             if direct_ms:print(f'[LightHead] TP1 speculative {role} seed_count={cfg["seed_count"]}; seed_modes={meta[f"speculative_{role}_seed_modes"]}',flush=True)
@@ -757,11 +780,14 @@ def install(runtime_config):
                                       dispatch=verification.dispatch,sampling_k=sampling_k)
             if reason is None:
                 if sampling_k is not None:
-                    from .spec_sampling import native_verify
+                    from .spec_sampling import native_verify,get_compact_metadata
                     st=s.sampling_states
                     sample_hidden=hidden_states[ib.logits_indices]
-                    logits=verification.project(sample_hidden,
-                        sampling=(ib.expanded_idx_mapping,st.top_k.gpu,st.top_p.gpu,st.temperature.gpu))
+                    sampling=(ib.expanded_idx_mapping,st.top_k.gpu,st.top_p.gpu,st.temperature.gpu)
+                    capture=verification.paths[verification.dispatch[m]]
+                    if getattr(capture,'spec_compact',False):
+                        sampling+=get_compact_metadata(self,ib)
+                    logits=verification.project(sample_hidden,sampling=sampling)
                     if logits is not None:return native_verify(self,logits,ib,sample_hidden,counts)
                 else:
                     tokens = verification.project(hidden_states[ib.logits_indices])

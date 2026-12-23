@@ -112,10 +112,16 @@ def finish_dense(path,if_body,done,project):
             # selected a full-M fallback, and leave its output untouched then.
             safe_count=torch.where(small,count,0)
             _scatter_dense[(tr.cdiv(n,256),q)](values,ids,safe_count,path.y,n,256,num_warps=4)
+            if getattr(path,"spec_compact",False):
+                from .spec_compact_path import dense_rescue
+                dense_rescue(path,values,ids,count,small)
         if_body(small,rescue)
     def dense():
         values=project(path.x)
         _copy_full_failed[(tr.cdiv(n,256),m)](values,done,path.y,n,256,num_warps=4)
+        if getattr(path,"spec_compact",False):
+            from .spec_compact_path import full_rescue
+            full_rescue(path,values,done)
     if_body(full,dense)
 
 
@@ -129,7 +135,8 @@ def execute_rowwise_sampling(path,if_body,state):
     row_bad.bitwise_or_((path.spec_force_rows|inactive).to(row_bad.dtype))
     mask=state['mask']
     done=inactive
-    path.y.fill_(-torch.inf)
+    spec_compact=getattr(path,"spec_compact",False)
+    if not spec_compact:path.y.fill_(-torch.inf)
     ids=torch.empty(capmax,device=device,dtype=torch.int32)
     count=torch.zeros(1,device=device,dtype=torch.int32)
     union_bad=torch.zeros_like(count)
@@ -137,6 +144,23 @@ def execute_rowwise_sampling(path,if_body,state):
     vocab_tile=min(64,4096//row_tile) if m>16 else 256
     union_grid=(tr.cdiv(n,vocab_tile),)
     path.used_capacity.zero_()
+
+    if spec_compact and path.spec_direct:
+        from .stochastic_direct import direct_pack
+        from .spec_compact_path import claim_compact
+        dc=path.spec_direct_cap
+        direct_bad=torch.empty_like(row_bad)
+        emitted=torch.empty_like(state['counts'])
+        direct_pack(path,state,if_body,path.spec_direct_keys,path.spec_direct_raw,
+                    direct_bad,dc,emitted_count=emitted)
+        valid=(direct_bad==0)&~done&~path.force
+        certify_support(path,path.spec_direct_keys,path.spec_direct_raw,union_bad,dc,
+                        head_good=valid,expected_count=emitted)
+        claim_compact(path,path.spec_direct_keys,path.spec_direct_raw,dc,done)
+        direct_rows=(done&~inactive).sum(dtype=torch.int64)
+        path.spec_direct_count.add_(direct_rows)
+        # Completed direct rows do not enter the Native union.
+        row_bad.bitwise_or_(done.to(row_bad.dtype))
 
     def compact(rows,group):
         union_compact[union_grid](mask,ids,count,union_bad,n,m,row_tile,
@@ -157,9 +181,13 @@ def execute_rowwise_sampling(path,if_body,state):
                    &(count[0]>0)&(count[0]<=cap)&~path.force)
         certify_support(path,keys,raw,union_bad,cap,head_good=head_good,
                         expected_count=state['counts'])
-        _scatter_certified[(tr.cdiv(cap,128),m)](keys,raw,path.spec_good,
-                                                path.y,n,cap,128,num_warps=4)
-        done.logical_or_(path.spec_good)
+        if spec_compact:
+            from .spec_compact_path import claim_compact
+            claim_compact(path,keys,raw,cap,done)
+        else:
+            _scatter_certified[(tr.cdiv(cap,128),m)](keys,raw,path.spec_good,
+                                                    path.y,n,cap,128,num_warps=4)
+            done.logical_or_(path.spec_good)
 
     compact(row_bad,0)
     path.packed_ids,path.packed_count=ids,count

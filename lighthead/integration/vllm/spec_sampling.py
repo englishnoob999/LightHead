@@ -1,7 +1,44 @@
 """Finite-support stochastic target verification, with native vLLM rejection."""
 import math
 import os
+from typing import NamedTuple
 from lighthead.sampling.policy import effective_parameters
+
+
+class CompactTargetOutput(NamedTuple):
+    path: object
+    rows: int
+
+
+def compact_enabled(runner):
+    if os.getenv('LIGHTHEAD_SPEC_COMPACT','1')=='0':return False
+    rs=runner.rejection_sampler
+    # Standard one-hot acceptance only. These optional upstream features
+    # change the rejection algorithm and must continue to use native.
+    if (getattr(rs,'use_block_verification',False) or getattr(rs,'fly_window_size',0)
+            or getattr(rs,'synthetic_conditional_rates',None) is not None):
+        return False
+    try:
+        import inspect
+        from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
+        from .compact_verifier import compact_verify
+        inspect.signature(rejection_sample).bind(*([None]*11),use_fp64=False)
+    except (ImportError,AttributeError,TypeError,ValueError):
+        return False
+    return True
+
+
+def get_compact_metadata(runner,batch):
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
+    sampler=runner.sampler
+    draft,pos=gather_draft_sampled(batch.input_ids,batch.positions,batch.logits_indices,
+        batch.expanded_idx_mapping,batch.expanded_local_pos,sampler.req_states.prefill_len.gpu)
+    return draft,pos,batch.expanded_local_pos,sampler.sampling_states.seeds.gpu
+
+
+def compact_result(runner,batch,output):
+    from .spec_compact_assembly import assemble
+    return assemble(output.path,batch,runner.sampler,runner.rejection_sampler.num_speculative_steps)
 
 
 def target_sampling_enabled(env=None):
@@ -20,15 +57,15 @@ def target_sampling_k(seed_count,env=None):
     return k
 
 
-def stochastic_request_issue(runner,sampler,batch,max_k):
+def stochastic_request_issue(runner,sampler,batch,max_k,*,allow_no_draft=False):
     """Only reviewed, rank-preserving operations may follow candidate screening.
 
     Temperature and finite top-k/p are intentional mask processors. Do not
     confuse these with arbitrary masking or bias, which can promote a pruned ID.
     """
-    if not batch.num_draft_tokens:
+    if not batch.num_draft_tokens and not allow_no_draft:
         return 'no draft tokens (ordinary native sampler)'
-    if getattr(runner.speculator,'draft_logits',None) is not None:
+    if batch.num_draft_tokens and getattr(runner.speculator,'draft_logits',None) is not None:
         return 'probabilistic draft logits'
     if getattr(runner,'masked_token_ids',None) is not None:
         return 'model token mask'
@@ -62,10 +99,15 @@ def stochastic_verification_issue(runner,sampler,batch,grammar_output,rows,paths
 
 
 def native_verify(runner,logits,batch,hidden=None,counts=None):
-    # Do not replace the acceptance RNG, residual draw, or bookkeeping.
+    # Compact one-hot verifier reuses native RNG; legacy paths call native directly.
     reject=runner.rejection_sampler
-    result=reject(logits,batch,runner.speculator.draft_logits)
+    compact=isinstance(logits,CompactTargetOutput)
+    result=compact_result(runner,batch,logits) if compact else reject(logits,batch,runner.speculator.draft_logits)
     if os.getenv('LIGHTHEAD_SPEC_TARGET_SHADOW')=='1':
+        compact_output=logits if compact else None
+        if compact:
+            from lighthead.native.lt_backend.spec_compact_path import materialize,materialize_filtered
+            logits=materialize(logits.path)[:logits.rows]
         import torch
         from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
         stock=runner.model_state.compute_sample_logits(hidden)
@@ -79,12 +121,15 @@ def native_verify(runner,logits,batch,hidden=None,counts=None):
               draft,batch.expanded_local_pos,batch.seq_lens_cpu_upper_bound.numpy())
         f1=s.apply_sampling_params(logits,*args)
         f2=s.apply_sampling_params(stock,*args)
+        if compact:f1=materialize_filtered(compact_output.path,f1.float())
         same_distribution=torch.equal(f1,f2)
-        reference=reject(stock,batch,runner.speculator.draft_logits)
+        reference=reject(stock,batch,runner.speculator.draft_logits if batch.num_draft_tokens else None)
         same_counts=all(torch.equal(getattr(result,k),getattr(reference,k)) for k in
             ('num_sampled','num_rejected'))
-        live=torch.arange(reference.sampled_token_ids.shape[1],device=stock.device)[None,:]<reference.num_sampled[:,None]
-        same_tokens=same_counts and torch.equal(result.sampled_token_ids[live],reference.sampled_token_ids[live])
+        width=min(result.sampled_token_ids.shape[1],reference.sampled_token_ids.shape[1])
+        live=torch.arange(width,device=stock.device)[None,:]<reference.num_sampled[:,None]
+        same_tokens=(same_counts and bool((reference.num_sampled<=width).all().item())
+                     and torch.equal(result.sampled_token_ids[:,:width][live],reference.sampled_token_ids[:,:width][live]))
         if counts is not None:
             key='spec_sampling_shadow_checked';counts[key]=counts.get(key,0)+1
             bad_key='spec_sampling_shadow_mismatch'

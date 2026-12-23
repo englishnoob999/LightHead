@@ -1,0 +1,189 @@
+"""Compact stochastic verification packets with native one-hot dense rescue.
+
+Good queries avoid materializing the vocabulary. Both acceptance and correction
+draw are computed independently per logits row. Final accepted-prefix assembly
+uses the original vLLM batch metadata after replay.
+"""
+import torch
+import triton as tr
+import triton.language as tl
+from lighthead.integration.vllm.compact_verifier import compact_verify
+from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
+
+
+def init_compact(path,x):
+    m=x.shape[0];dev=x.device
+    path.spec_packet_cap=max(64,path.spec_max_k)
+    c=path.spec_packet_cap
+    path.spec_packet_keys=torch.full((m,c),path.n,device=dev,dtype=torch.int32)
+    path.spec_packet_raw=torch.full((m,c),-torch.inf,device=dev,dtype=x.dtype)
+    path.spec_packet_scaled=torch.full((m,c),-torch.inf,device=dev,dtype=torch.float32)
+    path.spec_k_threshold=torch.empty(m,device=dev,dtype=torch.float32)
+    path.spec_packet_good=torch.zeros(m,device=dev,dtype=torch.bool)
+    path.spec_next_draft=torch.full((m,),-1,device=dev,dtype=torch.int64)
+    path.spec_seeds=torch.arange(m,device=dev,dtype=torch.int64)*12701+13
+    path.spec_positions=torch.arange(m,device=dev,dtype=torch.int64)+19
+    path.spec_accept=torch.zeros(m,device=dev,dtype=torch.bool)
+    path.spec_token=torch.full((m,),-1,device=dev,dtype=torch.int64)
+    path.spec_certain=torch.zeros(m,device=dev,dtype=torch.bool)
+    path.spec_direct_count=torch.zeros(1,device=dev,dtype=torch.int64)
+    if path.spec_direct:
+        c=min(512,max(path.active_caps))
+        path.spec_direct_cap=c
+        path.spec_direct_keys=torch.empty((m,c),device=dev,dtype=torch.int32)
+        path.spec_direct_raw=torch.empty((m,c),device=dev,dtype=x.dtype)
+        if c not in path.spec_scaled:
+            path.spec_scaled[c]=torch.empty((m,c),device=dev,dtype=torch.float32)
+
+
+@tr.jit(do_not_specialize=['real'])
+def _stage_extra(Mapping,Draft,Positions,Local,Seeds,OD,OP,OS,
+                 real,M:tl.constexpr,B:tl.constexpr):
+    r=tl.arange(0,B)
+    active=r<real
+    source=tl.where(active,r,0)
+    req=tl.load(Mapping+source,r<M,0)
+    pos=tl.load(Positions+source,r<M,0)
+    has_next=active&(r+1<real)&(tl.load(Local+r+1,active&(r+1<real),0)!=0)
+    next_id=tl.load(Draft+r+1,has_next,-1)
+    tl.store(OD+r,next_id,r<M)
+    tl.store(OP+r,pos,r<M)
+    tl.store(OS+r,tl.load(Seeds+req,r<M,0),r<M)
+
+
+def stage_extra(path,rows,mapping,draft,pos,local,seeds):
+    _stage_extra[(1,)](mapping,draft,pos,local,seeds,path.spec_next_draft,
+        path.spec_positions,path.spec_seeds,rows,path.m,tr.next_power_of_2(path.m),num_warps=4)
+
+
+@tr.jit
+def _pack(Keys,Raw,Scaled,KThreshold,PThreshold,Good,PK,PR,PS,Ready,
+          N:tl.constexpr,C:tl.constexpr,B:tl.constexpr,Q:tl.constexpr,QB:tl.constexpr):
+    r=tl.program_id(0)
+    good=tl.load(Good+r)
+    tl.store(Ready+r,False)
+    if good:
+        i=tl.arange(0,B)
+        token=tl.load(Keys+r*C+i,i<C,N)
+        raw=tl.load(Raw+r*C+i,i<C,-float('inf'))
+        z=tl.load(Scaled+r*C+i,i<C,-float('inf'))
+        kth=tl.load(KThreshold+r)
+        pth=tl.load(PThreshold+r)
+        keep=(i<C)&(token>=0)&(token<N)&(z>=kth)&(z>-float('inf'))
+        count=tl.sum(keep.to(tl.int32),0)
+        if (count>0)&(count<=Q):
+            out=tl.cumsum(keep.to(tl.int32),0)-1
+            j=tl.arange(0,QB)
+            tl.store(PK+r*Q+j,N,(j>=count)&(j<Q))
+            tl.store(PR+r*Q+j,-float('inf'),(j>=count)&(j<Q))
+            tl.store(PS+r*Q+j,-float('inf'),(j>=count)&(j<Q))
+            tl.store(PK+r*Q+out,token,keep)
+            tl.store(PR+r*Q+out,raw,keep)
+            tl.store(PS+r*Q+out,tl.where(z>=pth,z,-float('inf')),keep)
+            tl.store(Ready+r,True)
+
+
+def claim_compact(path,keys,raw,cap,done):
+    q=path.spec_packet_cap
+    _pack[(path.m,)](keys,raw,path.spec_scaled[cap],path.spec_k_threshold,
+        path.spec_threshold,path.spec_good,path.spec_packet_keys,path.spec_packet_raw,
+        path.spec_packet_scaled,path.spec_packet_good,path.n,cap,tr.next_power_of_2(cap),
+        q,tr.next_power_of_2(q),num_warps=4)
+    compact_verify(path.spec_packet_keys,path.spec_packet_scaled,path.spec_next_draft,
+        path.spec_seeds,path.spec_positions,path.spec_temperature,path.spec_packet_good,
+        path.n,path.fp64,out=(path.spec_accept,path.spec_token,path.spec_certain))
+    claimed=path.spec_packet_good&path.spec_certain
+    done.logical_or_(claimed)
+
+
+def filter_dense(raw,k,p,temp):
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+    z=raw.float()
+    mapping=torch.arange(raw.shape[0],device=raw.device,dtype=torch.int32)
+    apply_temperature(z,mapping,temp)
+    return apply_top_k_top_p(z,k,p)
+
+
+def native_row_results(raw,k,p,temp,draft,seeds,pos,fp64):
+    """Each row becomes a one-draft synthetic request to the upstream kernel.
+
+    The second row is a dummy bonus; if accepted, only the first (draft) token
+    is needed. For a real bonus or placeholder use draft=-1. On rejection the
+    native residual draw sees exactly the original seed, position and logits.
+    """
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
+    q=raw.shape[0];dev=raw.device
+    z=filter_dense(raw,k,p,temp)
+    # Avoid a second full-vocab copy where possible; the upstream API expects
+    # one row per position even though the dummy bonus result is discarded.
+    both=z.repeat_interleave(2,dim=0)
+    ds=torch.zeros(2*q,device=dev,dtype=torch.int64)
+    ds[1::2]=draft
+    req=torch.arange(q,device=dev,dtype=torch.int32)
+    cu=torch.arange(0,2*q+1,2,device=dev,dtype=torch.int32)
+    local=torch.arange(2,device=dev,dtype=torch.int32).repeat(q)
+    positions=torch.stack((pos,pos+1),dim=1).reshape(-1)
+    sampled,count=rejection_sample(both,None,ds,cu,positions,req,req.repeat_interleave(2),
+        local,temp,seeds,1,use_fp64=fp64)
+    return count==2,sampled[:,0].contiguous()
+
+
+@tr.jit
+def _scatter_results(Ids,Count,Small,Accept,Token,OA,OT,Q:tl.constexpr,B:tl.constexpr):
+    i=tl.arange(0,B)
+    active=(i<Q)&(i<tl.load(Count))&tl.load(Small)
+    row=tl.load(Ids+i,active,0)
+    tl.store(OA+row,tl.load(Accept+i,active,False),active)
+    tl.store(OT+row,tl.load(Token+i,active,-1),active)
+
+
+def dense_rescue(path,raw,ids,count,small):
+    accept,token=native_row_results(raw,path.spec_k[ids],path.spec_p[ids],
+        path.spec_temperature[ids],path.spec_next_draft[ids],path.spec_seeds[ids],
+        path.spec_positions[ids],path.fp64)
+    q=raw.shape[0]
+    _scatter_results[(1,)](ids,count,small,accept,token,path.spec_accept,path.spec_token,
+        q,tr.next_power_of_2(q),num_warps=1)
+
+
+def full_rescue(path,raw,done):
+    accept,token=native_row_results(raw,path.spec_k,path.spec_p,path.spec_temperature,
+        path.spec_next_draft,path.spec_seeds,path.spec_positions,path.fp64)
+    path.spec_accept.copy_(torch.where(done,path.spec_accept,accept))
+    path.spec_token.copy_(torch.where(done,path.spec_token,token))
+
+
+def materialize(path):
+    # Qualification/shadow only. The timed path never expands good rows.
+    from lighthead.sampling.kernels import scatter
+    dense=torch.full_like(path.y,-torch.inf)
+    q=path.spec_packet_cap
+    scatter[(tr.cdiv(q,128),path.m)](path.spec_packet_keys,path.spec_packet_raw,
+        dense,path.n,q,128,num_warps=4)
+    result=torch.where(path.spec_done[:,None],dense,path.y)
+    active=torch.arange(path.m,device=path.x.device)<path.spec_actual_m
+    return torch.where(active[:,None],result,result[:1])
+
+
+def materialize_filtered(path,fallback_filtered):
+    """Debug only: the ACTUAL compact top-p support, not a second filter."""
+    from lighthead.sampling.kernels import scatter
+    n=path.n
+    q=path.spec_packet_cap
+    out=torch.full((path.m,n),-torch.inf,device=path.x.device,dtype=torch.float32)
+    scatter[(tr.cdiv(q,128),path.m)](path.spec_packet_keys,path.spec_packet_scaled,
+        out,n,q,128,num_warps=4)
+    rows=fallback_filtered.shape[0]
+    return torch.where(path.spec_done[:rows,None],out[:rows],fallback_filtered)
+
+
+def check_results(path,raw):
+    accept,token=native_row_results(raw,path.spec_k,path.spec_p,path.spec_temperature,
+        path.spec_next_draft,path.spec_seeds,path.spec_positions,path.fp64)
+    rows=int(path.spec_actual_m.item())
+    a=path.spec_accept[:rows];t=path.spec_token[:rows]
+    stock=filter_dense(raw,path.spec_k,path.spec_p,path.spec_temperature)
+    projected=filter_dense(materialize(path),path.spec_k,path.spec_p,path.spec_temperature)
+    actual=materialize_filtered(path,projected)
+    return bool(torch.equal(stock[:rows],actual[:rows]) and torch.equal(a,accept[:rows])
+                and torch.equal(t[~a],token[:rows][~a]))

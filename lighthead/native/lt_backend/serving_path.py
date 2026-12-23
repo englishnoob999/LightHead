@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -58,6 +58,8 @@ class DynamicServingPath(DynamicCapacityPath):
             raise ValueError('stochastic verification requires candidate logits output')
         self.spec_rowwise=bool(self.spec_sampling and spec_rowwise and m>1)
         self.spec_rescue_q=int(spec_rescue_q) if self.spec_rowwise else 0
+        self.spec_compact=bool(spec_compact and self.spec_rowwise)
+        self.spec_direct=bool(spec_direct and self.spec_compact and x.dtype==torch.float16)
         if self.spec_rowwise:
             self.spec_force_rows=torch.zeros(m,device=dev,dtype=torch.bool)
             self.spec_actual_m=torch.full((),m,device=dev,dtype=torch.int32)
@@ -99,6 +101,9 @@ class DynamicServingPath(DynamicCapacityPath):
         if self.spec_sampling:
             from .spec_sampling import init_sampling
             init_sampling(self,x,head.sample_k)
+            if self.spec_compact:
+                from .spec_compact_path import init_compact
+                init_compact(self,x)
         self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 and not greedy_logits else None
         self.query_rescue=bool(query_rescue and self.compact_memory and not greedy_logits and m>=16 and getattr(head,'softcap',None) is None)
         if not greedy_logits:
@@ -106,6 +111,10 @@ class DynamicServingPath(DynamicCapacityPath):
             if self.query_rescue:self.sampler.enable_query_rescue(4,x.dtype)
         BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph,keep_logits=not greedy_target and draft_targets is None,logits_buffer=logits,release_warm=self.compact_memory)
         self.reset_stats()
+
+    def reset_stats(self):
+        super().reset_stats()
+        if getattr(self,"spec_compact",False):self.spec_direct_count.zero_()
 
     def execute(self,if_body,warm=False):
         x=self.x;h=self.head;m=self.m;n=self.n;dev=x.device;capmax=self.capmax

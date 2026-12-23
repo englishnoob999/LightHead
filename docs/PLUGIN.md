@@ -108,11 +108,28 @@ Candidate-union overflow can be retried in two independent groups. Startup
 checks include mixed sparse/dense output and the native sampling filter.
 Set `LIGHTHEAD_SPEC_TARGET_ROW_RESCUE=0` to compare the original batch-wide
 fallback route.
-The original vLLM rejection sampler receives full-width raw candidate logits
-at their original token IDs, with certified excluded logits masked out. It
-still performs temperature, top-k/top-p filtering, acceptance, residual draws,
-and sampled/rejected bookkeeping. Greedy EAGLE draft generation is independent.
-This does not yet fuse the native rejection sampler into LightHead.
+The TP1 performance path now retains the certified finite top-k support in
+compact packets. Temperature and top-p filtering are applied before a token-ID
+keyed native-Gumbel draw. For standard one-hot (greedy) draft proposals, one
+compact verifier kernel computes each target row's probability-ratio acceptance
+and residual/bonus draw, then a prefix kernel produces the accepted sequence.
+An acceptance near the FP32 reduction boundary uses native dense rescue;
+the uncertainty margin is conservative empirical rather than a proof of CUDA
+transcendental arithmetic. Dense rescue calls upstream rejection sampling on
+the relevant rows with the original seeds and positions. Unsupported adaptive,
+block, synthetic, probabilistic-draft, or watermarking modes stay native.
+No full-vocabulary logits are materialized for a certified row in the timed
+compact path. Optional shadow mode materializes the actual compact filtered
+support and compares both distributions and sampled output against native.
+
+For M>=16, the FP16 stochastic target also tries row-local directed rescore:
+a candidate is omitted only if its upper bound is strictly below the kth exact
+logit; all potentially surviving FP16 values and cutoff ties must be certified.
+Unresolved rows use the existing Native candidate union before dense rescue.
+`LIGHTHEAD_SPEC_STOCH_DIRECT=0` disables the direct attempt;
+`LIGHTHEAD_SPEC_COMPACT=0` retains the previous native-rejection route.
+Startup failures retry the previous qualified path and report the reason.
+Greedy EAGLE draft generation remains independent.
 
 For the previous optimized all-greedy target route, set
 `LIGHTHEAD_SPEC_TARGET_SAMPLING=greedy`. Unsupported processors, grammar masks,

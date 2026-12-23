@@ -5,7 +5,7 @@ from lighthead.core.compact.kernels import p_cut,p_cut_runtime
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
 
 @tr.jit
-def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl.constexpr,K:tl.constexpr,P:tl.constexpr,TARGET:tl.constexpr,B:tl.constexpr,KPtr=None,PPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None,ROW_HEAD:tl.constexpr=False,ExpectedCount=None):
+def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl.constexpr,K:tl.constexpr,P:tl.constexpr,TARGET:tl.constexpr,B:tl.constexpr,KPtr=None,PPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None,ROW_HEAD:tl.constexpr=False,ExpectedCount=None,TopKThreshold=None):
     row=tl.program_id(0)
     row_active=True
     if ActualM is not None:row_active=row<tl.load(ActualM)
@@ -16,7 +16,7 @@ def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl
             k=tl.load(KPtr+row);p=tl.load(PPtr+row);target=1.0-p
         else:k=K;p=P;target=TARGET
         head=tl.load(HeadGood+row) if ROW_HEAD else tl.load(HeadGood)
-        good=False;reason=3;threshold=0.0
+        good=False;reason=3;threshold=0.0;kth=float("inf")
         if head:
             x=tl.load(V+i,i<M,-float('inf')).to(tl.float32)
             keys=tl.load(Keys+i,i<M,N)
@@ -54,9 +54,11 @@ def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl
                 if tl.load(Force):
                     good=False;reason=1
         tl.store(Threshold,threshold);tl.store(Good,good);tl.store(Reason,reason)
+        if TopKThreshold is not None:tl.store(TopKThreshold+row,kth)
     else:
         # A dummy row is neutral to all batch-level route decisions.
         tl.store(Threshold+row,float('inf'));tl.store(Good+row,True);tl.store(Reason+row,0)
+        if TopKThreshold is not None:tl.store(TopKThreshold+row,float('inf'))
 
 @tr.jit
 def sample_rows(V,Keys,Threshold,Good,Mapping,Seeds,Pos,Out,M:tl.constexpr,N:tl.constexpr,B:tl.constexpr,FP64:tl.constexpr,TempPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None):

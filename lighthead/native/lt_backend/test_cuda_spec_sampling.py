@@ -39,6 +39,13 @@ class SpecSamplingGPU(unittest.TestCase):
         self.assertFalse(validate_sampling_projection(stock,sparse,2))
 
     def test_rowwise_rescue_graph(self):
+        self._rowwise_rescue_graph(False)
+
+    def test_compact_rescue_graph(self):
+        self._rowwise_rescue_graph(True)
+
+    def _rowwise_rescue_graph(self,compact):
+
         import torch.nn.functional as F
         from lighthead.integration.graph_runtime.conditional import capture_if
         from .spec_row_rescue import execute_rowwise_sampling,qualify_rescue_size
@@ -73,6 +80,12 @@ class SpecSamplingGPU(unittest.TestCase):
             _keys={c:torch.empty((m,c),device=dev,dtype=torch.int32)},
             _values={c:torch.empty((m,c),device=dev,dtype=x.dtype)})
         init_sampling(p,x,2)
+        if compact:
+            from .spec_compact_path import init_compact,materialize,check_results
+            p.spec_compact=True;p.spec_direct=False;p.fp64=False
+            init_compact(p,x)
+            p.spec_next_draft.copy_(keys[:,0])
+            p.spec_next_draft[::2]=-1
         state=dict(mask=mask,counts=counts,bad=row_bad)
         def execute(if_body):
             # Real screening produces fresh row flags each time.
@@ -95,12 +108,14 @@ class SpecSamplingGPU(unittest.TestCase):
             graph.replay()
             self.assertEqual(p.route.item(),expected_route)
             self.assertEqual(p.route_counts[3:].tolist(),expected_counts)
-            self.assertTrue(validate_sampling_projection(stock,p.y,2,support_only=True))
+            actual=materialize(p) if compact else p.y
+            self.assertTrue(validate_sampling_projection(stock,actual,2,support_only=True))
+            if compact:self.assertTrue(check_results(p,stock))
             for row in range(m):
                 expected=stock[row].clone()
                 if not (force or force_rows[row]):
                     expected.masked_fill_(~mask[row],-torch.inf)
-                self.assertTrue(torch.equal(p.y[row],expected))
+                self.assertTrue(torch.equal(actual[row],expected))
         check([False]*m,False,1,[4,0,0,0])
         check([False,True,False,False],False,2,[3,1,0,1])
         check([True,False,True,False],False,0,[2,0,2,4])
@@ -112,7 +127,9 @@ class SpecSamplingGPU(unittest.TestCase):
         graph.replay()
         self.assertEqual(p.route.item(),2)
         self.assertEqual(p.route_counts[3:].tolist(),[1,1,0,1])
-        self.assertTrue(validate_sampling_projection(stock[:2],p.y[:2],2,support_only=True))
+        actual=materialize(p) if compact else p.y
+        self.assertTrue(validate_sampling_projection(stock[:2],actual[:2],2,support_only=True))
+        if compact:self.assertTrue(check_results(p,stock))
         self.assertGreater(qualify_rescue_size(lambda z:F.linear(z,w),(x,),2),0)
         other=stock.clone()
         other[0,20]=-5.
