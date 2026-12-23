@@ -295,7 +295,7 @@ def install(runtime_config):
             state['disabled']=True;state['meta']['startup_rejection']=head_problem or 'peer head metadata rejected'
             print(f'[LightHead] TP{tp} Stock only: {state["meta"]["startup_rejection"]}',flush=True);save();return result
         h.sample_k=1 if spec_target else opt['k'];h.softcap=softcap;h.configure_initial_norms(not cfg.get('dev_full_audit',False))
-        print(f'[LightHead] TP{tp} INT8 norm screening metadata ready={h.norm_int8_metadata is not None}',flush=True)
+        print(f'[LightHead] TP{tp} INT8 norm screening metadata ready={h.norm_int8_metadata is not None} FP32 sparse restore={h.norm_int8_recheck}',flush=True)
         grid=None if spec_target else capacity_grid(s,h.sample_k,cfg['seed_count'],max(shape_ms),limit=2048)
         paths={};shapes={};samplers={}
         configs={}

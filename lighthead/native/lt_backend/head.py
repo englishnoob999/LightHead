@@ -36,6 +36,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         import os
         self.sparse_initial_store=bool(serving)
         self.norm_int8_metadata=None
+        self.norm_int8_recheck=os.getenv('LIGHTHEAD_NORM_RECHECK','1')!='0'
         if (sparse_initial_write_enabled(sparse_mask_enabled(),serving)
                 and os.getenv('LIGHTHEAD_NORM_INT8','1')!='0'
                 and getattr(self,'split_mode','split')=='split'
@@ -50,11 +51,20 @@ class NativeRescoreHead(ProgressiveResidualHead):
         return bool(sparse_store and m>=16 and getattr(self,'norm_int8_metadata',None) is not None)
 
     def emit_initial_norm_int8(self,y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,
-                                *,rowwise,direct_int8,actual_m,pad_lo=False):
-        from lighthead.bounds.screening.norm_int8 import emit_norm_int8
+                                seed,dst,*,rowwise,direct_int8,actual_m,pad_lo=False):
+        from lighthead.bounds.screening.norm_int8 import emit_norm_int8,restore_norm_bounds
         rq,rs=self.norm_int8_metadata
-        emit_norm_int8(y,self.qn,self.wn,hn,an,rq,rs,zl,zh,lo,hi,sm,t,src,ct,bad,mask,self.acc,
-                       rowwise=rowwise,store_center=not direct_int8,actual_m=actual_m,pad_lo=pad_lo)
+        recheck=self.norm_int8_recheck
+        # Reuse the already allocated refinement ping-pong list. Only an
+        # M-element temporary counter is needed, never a new M*N buffer.
+        coarse_ids=dst if recheck else src
+        coarse_count=torch.zeros_like(ct) if recheck else ct
+        emit_norm_int8(y,self.qn,self.wn,hn,an,rq,rs,zl,zh,lo,hi,sm,t,coarse_ids,coarse_count,bad,mask,self.acc,
+                       rowwise=rowwise,store_center=not direct_int8,actual_m=actual_m,pad_lo=pad_lo,write_bounds=not recheck)
+        if recheck:
+            restore_norm_bounds(y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,t,seed,
+                coarse_ids,coarse_count,src,ct,bad,self.acc,rowwise=rowwise,
+                store_center=not direct_int8,actual_m=actual_m)
 
     def bind_native(self,backend):
         if not hasattr(self,'_native_by_m'):self._native_by_m={}
@@ -201,7 +211,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         sparse_store=sparse_initial_write_enabled(sparse,getattr(self,'sparse_initial_store',False))
         mask=self.dense_mask('mask',m,n,dev) if prune_bounds or sparse else None
         if self.norm_int8_active(m,sparse_store):
-            self.emit_initial_norm_int8(y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,
+            self.emit_initial_norm_int8(y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,seed,dst,
                                        rowwise=False,direct_int8=direct_int8,actual_m=actual_m)
         else:
             initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,False,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,num_warps=4,enable_fp_fusion=False)
@@ -340,7 +350,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
             initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,rowwise,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,PAD_LO=runtime_k is not None,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,FullStore=large_k_needed if sparse_store else None,num_warps=4,enable_fp_fusion=False)
         if self.norm_int8_active(m,sparse_store):
             def integer_initial():
-                self.emit_initial_norm_int8(y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,
+                self.emit_initial_norm_int8(y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,seed,dst,
                     rowwise=rowwise,direct_int8=direct_int8,actual_m=actual_m,pad_lo=runtime_k is not None)
             if large_k_needed is None:
                 integer_initial()

@@ -61,7 +61,7 @@ def int8_initial_emit(C,QN,WN,HN,AQ,AS,RQ,RS,ZL,ZH,L,U,SM,T,Ids,Count,Bad,Mask,
                       M:tl.constexpr,N:tl.constexpr,K:tl.constexpr,ACC:tl.constexpr,
                       FACTOR:tl.constexpr,SLACK:tl.constexpr,BM:tl.constexpr,BN:tl.constexpr,
                       ROW_BAD:tl.constexpr,STORE_CENTER:tl.constexpr=True,
-                      ActualM=None,PAD_LO:tl.constexpr=False):
+                      ActualM=None,PAD_LO:tl.constexpr=False,WRITE_BOUNDS:tl.constexpr=True):
     rows=tl.program_id(0)*BM+tl.arange(0,BM)
     cols=tl.program_id(1)*BN+tl.arange(0,BN)
     g=tl.arange(0,K)
@@ -95,10 +95,11 @@ def int8_initial_emit(C,QN,WN,HN,AQ,AS,RQ,RS,ZL,ZH,L,U,SM,T,Ids,Count,Bad,Mask,
     keep=valid&~seed&ok&(hi>=threshold[:,None])
     # Same seed-only mask and sparse store semantics as initial_emit.
     tl.store(Mask+p,seed,valid)
-    live=valid&(keep|seed)
-    if STORE_CENTER:
-        tl.store(ZL+p,zl,live);tl.store(ZH+p,zh,live)
-    tl.store(L+p,lo,live);tl.store(U+p,hi,live)
+    if WRITE_BOUNDS:
+        live=valid&(keep|seed)
+        if STORE_CENTER:
+            tl.store(ZL+p,zl,live);tl.store(ZH+p,zh,live)
+        tl.store(L+p,lo,live);tl.store(U+p,hi,live)
     if PAD_LO:
         tl.store(L+p,0.,(rows[:,None]<M)&~active[:,None]&(cols[None,:]<N))
     v=keep.to(tl.int32)
@@ -116,11 +117,79 @@ def int8_initial_emit(C,QN,WN,HN,AQ,AS,RQ,RS,ZL,ZH,L,U,SM,T,Ids,Count,Bad,Mask,
 
 
 def emit_norm_int8(y,qn,wn,hn,an,rq,rs,zl,zh,lo,hi,sm,t,src,ct,bad,mask,acc,
-                   *,rowwise,store_center=True,actual_m=None,pad_lo=False):
+                   *,rowwise,store_center=True,actual_m=None,pad_lo=False,write_bounds=True):
     aq,sa=quantize_norms(an)
     m,n=y.shape;k=aq.shape[1]
     factor,slack=upward_dot_allowance(tr.next_power_of_2(an.shape[1]))
     int8_initial_emit[(tr.cdiv(m,16),tr.cdiv(n,64))](
         y,qn,wn,hn,aq,sa,rq,rs,zl,zh,lo,hi,sm,t,src,ct,bad,mask,
-        m,n,k,acc,factor,slack,16,64,rowwise,store_center,actual_m,pad_lo,
+        m,n,k,acc,factor,slack,16,64,rowwise,store_center,actual_m,pad_lo,write_bounds,
+        num_warps=4,enable_fp_fusion=False)
+
+
+@tr.jit
+def restore_initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,T,Seeds,InIds,InCount,
+                         Ids,Count,Bad,M:tl.constexpr,N:tl.constexpr,NG:tl.constexpr,
+                         G:tl.constexpr,S:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,
+                         CTAS:tl.constexpr,ROW_BAD:tl.constexpr,STORE_CENTER:tl.constexpr,
+                         ActualM=None):
+    """Apply the original directed equation only to the INT8 survivors.
+
+    Preserve the original [64,G] reduction shape, arithmetic and endpoint
+    conversions. Seeds are restored too, but never added to the candidate
+    list. All input/output list storage is existing workspace.
+    """
+    row=tl.program_id(1);block=tl.program_id(0)
+    active=True
+    if ActualM is not None:active=row<tl.load(ActualM)
+    if active:
+        raw=tl.load(InCount+row)
+        if (raw<0)|(raw>N-S):tl.atomic_or(Bad+(row if ROW_BAD else 0),1,sem='relaxed')
+        count=tl.maximum(0,tl.minimum(raw,N-S))
+        g=tl.arange(0,G)
+        a=tl.load(A+row*NG+g,g<NG,0.)
+        hn=tl.load(HN+row);threshold=tl.load(T+row)
+        for start in range(block*B,count+S,CTAS*B):
+            j=start+tl.arange(0,B)
+            is_seed=j<S
+            live=j<count+S
+            s=tl.load(Seeds+row*S+j,live&is_seed,0).to(tl.int32)
+            r=tl.load(InIds+row*N+j-S,live&~is_seed,0)
+            i=tl.where(is_seed,s,r)
+            valid=live&(i>=0)&(i<N)
+            p=row*N+i
+            c=tl.load(C+p,valid,0.).to(tl.float32)
+            qn=tl.load(QN+i,valid,0.);wn=tl.load(WN+i,valid,0.)
+            rr=tl.load(R+i[:,None]*NG+g[None,:],valid[:,None]&(g[None,:]<NG),0.)
+            e=au(mu(mu(hn,qn),ACC),inverse_cell(c,C.dtype.element_ty))
+            zl=ad(c,-e);zh=au(c,e)
+            rad=tl.reduce(mu(rr,a[None,:]),1,au)
+            total=au(rad,mu(mu(hn,wn),ACC))
+            DT:tl.constexpr=tl.bfloat16 if C.dtype.element_ty==tl.bfloat16 else tl.float16
+            lo=ad(zl,-total).to(DT,fp_downcast_rounding="rtne").to(tl.float32)
+            hi=au(zh,total).to(DT,fp_downcast_rounding="rtne").to(tl.float32)
+            ok=finite(zl)&finite(zh)&finite(lo)&finite(hi)&(lo<=hi)
+            if tl.sum((live&(~valid|~ok)).to(tl.int32),0)>0:
+                tl.atomic_or(Bad+(row if ROW_BAD else 0),1,sem='relaxed')
+            keep=valid&~is_seed&((hi>=threshold)|~ok)
+            store=valid&(keep|is_seed)
+            if STORE_CENTER:
+                tl.store(ZL+p,zl,store);tl.store(ZH+p,zh,store)
+            tl.store(L+p,lo,store);tl.store(U+p,hi,store)
+            v=keep.to(tl.int32);nk=tl.sum(v,0);pos=tl.cumsum(v,0)-1
+            if nk>0:
+                base=tl.atomic_add(Count+row,nk,sem='relaxed')
+                dst=base+pos
+                if (base<0)|(base+nk>N-S):
+                    tl.atomic_or(Bad+(row if ROW_BAD else 0),1,sem='relaxed')
+                tl.store(Ids+row*N+dst,i,keep&(dst>=0)&(dst<N))
+
+
+def restore_norm_bounds(y,qn,wn,r,an,hn,zl,zh,lo,hi,t,seed,in_ids,in_count,
+                        src,ct,bad,acc,*,rowwise,store_center=True,actual_m=None):
+    m,n=y.shape;g=an.shape[1];s=seed.shape[1]
+    ctas=min(32,tr.cdiv(n,64))
+    restore_initial_emit[(ctas,m)](
+        y,qn,wn,r,an,hn,zl,zh,lo,hi,t,seed,in_ids,in_count,src,ct,bad,
+        m,n,g,tr.next_power_of_2(g),s,acc,64,ctas,rowwise,store_center,actual_m,
         num_warps=4,enable_fp_fusion=False)

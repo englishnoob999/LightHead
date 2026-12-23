@@ -33,16 +33,22 @@ class NormINT8GPU(unittest.TestCase):
     def test_candidate_containment_cuda_graph(self):
         for dtype in (torch.float16,torch.bfloat16):
             for rowwise in (False,True):
-                with self.subTest(dtype=dtype,rowwise=rowwise):
-                    self._case(dtype,rowwise)
+                for recheck in (False,True):
+                    with self.subTest(dtype=dtype,rowwise=rowwise,recheck=recheck):
+                        self._case(dtype,rowwise,recheck,g=5)
 
-    def _case(self,dtype,rowwise):
+    def test_exact_restore_actual_group_width(self):
+        for g in (16,32):
+            with self.subTest(groups=g):
+                self._case(torch.float16,True,True,g=g)
+
+    def _case(self,dtype,rowwise,recheck,g):
         import triton as tr
-        from lighthead.bounds.screening.norm_int8 import quantize_norms,emit_norm_int8
+        from lighthead.bounds.screening.norm_int8 import quantize_norms,emit_norm_int8,restore_norm_bounds
         from lighthead.bounds.screening.kernels import initial_emit
         from lighthead.bounds.screening.sparse_mask import sparse_validate_mask
         from lighthead.integration.graph_runtime.conditional import capture_if
-        dev='cuda';m,n,g=17,145,5
+        dev='cuda';m,n=17,145
         gen=torch.Generator(device=dev).manual_seed(617)
         y=torch.randn((m,n),device=dev,generator=gen).to(dtype).contiguous()
         r=torch.rand((n,g),device=dev,generator=gen)*.15
@@ -50,6 +56,7 @@ class NormINT8GPU(unittest.TestCase):
         qn=torch.ones(n,device=dev);wn=qn.clone()
         hn=torch.ones(m,device=dev)
         sm=torch.zeros((m,n),device=dev,dtype=torch.bool);sm[:,0:2]=True
+        seed=torch.arange(2,device=dev,dtype=torch.int64)[None,:].expand(m,2).contiguous()
         t=torch.full((m,),.25,device=dev)
         actual=torch.full((),m,device=dev,dtype=torch.int32)
         large=torch.zeros((),device=dev,dtype=torch.bool)
@@ -62,6 +69,7 @@ class NormINT8GPU(unittest.TestCase):
                     torch.zeros(m if rowwise else 1,device=dev,dtype=torch.int32),
                     torch.zeros_like(sm))
         ref=buffers();got=buffers()
+        scratch=torch.empty_like(got[4]);coarse_count=torch.zeros_like(got[5])
         def original(b):
             zl,zh,lo,hi,ids,ct,bad,mask=b
             ct.zero_();bad.zero_()
@@ -72,8 +80,13 @@ class NormINT8GPU(unittest.TestCase):
         def integer():
             zl,zh,lo,hi,ids,ct,bad,mask=got
             ct.zero_();bad.zero_()
-            emit_norm_int8(y,qn,wn,hn,a,rq,rs,zl,zh,lo,hi,sm,t,ids,ct,bad,mask,
-                           1e-5,rowwise=rowwise,actual_m=actual,pad_lo=True)
+            coarse_count.zero_()
+            emit_norm_int8(y,qn,wn,hn,a,rq,rs,zl,zh,lo,hi,sm,t,
+                           scratch if recheck else ids,coarse_count if recheck else ct,bad,mask,
+                           1e-5,rowwise=rowwise,actual_m=actual,pad_lo=True,write_bounds=not recheck)
+            if recheck:
+                restore_norm_bounds(y,qn,wn,r,a,hn,zl,zh,lo,hi,t,seed,scratch,coarse_count,
+                                    ids,ct,bad,1e-5,rowwise=rowwise,actual_m=actual)
         def execute(if_body):
             original(ref)
             if_body(~large,integer)
@@ -102,8 +115,12 @@ class NormINT8GPU(unittest.TestCase):
             live=masks[1]
             self.assertTrue(bool((got[2][:real][live]<=ref[2][:real][live]).all()))
             self.assertTrue(bool((got[3][:real][live]>=ref[3][:real][live]).all()))
-            if dense:
+            if dense or recheck:
                 self.assertTrue(torch.equal(masks[0],masks[1]))
+                self.assertTrue(torch.equal(ref[5][:real],got[5][:real]))
+                for i in range(4):
+                    self.assertTrue(torch.equal(ref[i][:real][live],got[i][:real][live]))
+            if dense:
                 self.assertTrue(torch.equal(ref[2][:real],got[2][:real]))
                 self.assertTrue(torch.equal(ref[3][:real],got[3][:real]))
         # A bad activation norm must cause native fallback rather than

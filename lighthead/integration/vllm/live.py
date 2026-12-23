@@ -450,7 +450,7 @@ def install(runtime_config):
                 print(f'[LightHead] Stock only: BF16 metadata rejected: {e}',flush=True);return None
             raise
         h.sample_k=opt['k'];h.softcap=softcap;h.configure_initial_norms(not full_audit);del asset
-        print(f'[LightHead] INT8 norm screening metadata ready={h.norm_int8_metadata is not None}',flush=True)
+        print(f'[LightHead] INT8 norm screening metadata ready={h.norm_int8_metadata is not None} FP32 sparse restore={h.norm_int8_recheck}',flush=True)
         if metadata_guard is not None:
             metadata_guard.checkpoint('complete',force=True,report=True)
             plugin.LOADED['lighthead_runtime']['metadata_memory']=metadata_guard.summary()
