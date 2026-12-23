@@ -56,6 +56,47 @@ class SpecSamplingGPU(unittest.TestCase):
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(actual,expected))
 
+    def test_native_cutoff_ties_compact_filter(self):
+        from .spec_sampling import init_sampling,certify_support
+        from .spec_compact_path import init_compact,_pack,filter_dense
+        from lighthead.sampling.kernels import scatter
+        import triton as tr
+        dev='cuda';m,n,c=4,151936,128
+        gen=torch.Generator(device=dev).manual_seed(919)
+        z=torch.full((m,n),-20.,device=dev,dtype=torch.float16)
+        values=torch.cat((torch.linspace(3.,1.5,19,device=dev),
+                          torch.full((3,),1.4,device=dev))).half()
+        for row in range(m):
+            ids=torch.randperm(n,device=dev,generator=gen)[:22]
+            z[row,ids]=values
+        vals,keys=z.topk(c,dim=1);keys=keys.int()
+        p=SimpleNamespace(m=m,n=n,active_caps=[c],spec_direct=False,
+            force=torch.zeros((),device=dev,dtype=torch.bool))
+        init_sampling(p,z[:,:1],20)
+        init_compact(p,z[:,:1])
+        print('native top-k tie policy:',p.spec_native_ties)
+        for prob in (1.,.95):
+            p.spec_p.fill_(prob)
+            certify_support(p,keys,vals,torch.zeros(1,device=dev,dtype=torch.int32),c)
+            q=p.spec_packet_cap
+            _pack[(m,)](keys,vals,p.spec_scaled[c],p.spec_k_threshold,p.spec_threshold,
+                p.spec_k_tie_limit,p.spec_good,p.spec_packet_keys,p.spec_packet_raw,
+                p.spec_packet_scaled,p.spec_packet_good,n,c,tr.next_power_of_2(c),
+                q,tr.next_power_of_2(q),num_warps=4)
+            compact=torch.full((m,n),-torch.inf,device=dev)
+            scatter[(tr.cdiv(q,128),m)](p.spec_packet_keys,p.spec_packet_scaled,compact,n,q,128,num_warps=4)
+            stock=filter_dense(z,p.spec_k,p.spec_p,p.spec_temperature)
+            good=p.spec_packet_good
+            if p.spec_native_ties==2:
+                self.assertFalse(bool(good.any()))
+                continue
+            if prob==1.:
+                self.assertTrue(bool(good.all()))
+                expected_count=20 if p.spec_native_ties==1 else 22
+                self.assertEqual(torch.isfinite(compact).sum(1).tolist(),[expected_count]*m)
+            # A split top-p cutoff tie may correctly take native fallback.
+            self.assertTrue(torch.equal(compact[good],stock[good]))
+
     def test_candidate_certificate_and_native_filter(self):
         from .spec_sampling import init_sampling,certify_support,validate_sampling_projection,stage_sampling
         m,n,c=2,128,8

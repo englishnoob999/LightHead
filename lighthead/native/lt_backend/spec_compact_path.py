@@ -5,10 +5,44 @@ draw are computed independently per logits row. Final accepted-prefix assembly
 uses the original vLLM batch metadata after replay.
 """
 import torch
+from functools import lru_cache
 import triton as tr
 import triton.language as tl
 from lighthead.integration.vllm.compact_verifier import compact_verify
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
+
+
+@lru_cache(maxsize=16)
+def native_topk_tie_policy(n,device):
+    """Discover actual installed native top-k cutoff contract, once per vocab.
+
+    0: PyTorch includes every cutoff tie.
+    1: native Triton keeps exactly k, lowest original IDs on a split tie.
+    2: unrecognized, retain native fallback for split ties.
+    """
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+    if n<8:return 2
+    d=torch.device(device)
+    z=torch.full((2,n),-20.,device=d,dtype=torch.float32)
+    # Different tie counts, dispersed IDs and exact FP32 scores.
+    z[0,0]=5.;z[0,2]=4.
+    z[0,torch.tensor([1,n//2,n-1],device=d)]=3.
+    z[1,n-1]=5.
+    z[1,torch.tensor([0,2,n//2,n-2],device=d)]=4.
+    k=torch.full((2,),3,device=d,dtype=torch.int32)
+    p=torch.ones(2,device=d,dtype=torch.float32)
+    all_ties=z>=z.topk(3,dim=1).values[:,-1:]
+    expected=torch.zeros_like(all_ties)
+    expected[0,0]=True;expected[0,2]=True;expected[0,1]=True
+    expected[1,n-1]=True;expected[1,0]=True;expected[1,2]=True
+    try:
+        actual=torch.isfinite(apply_top_k_top_p(z.clone(),k,p))
+        combined=torch.isfinite(apply_top_k_top_p(z.clone(),k,p*.95))
+        if torch.equal(actual,expected) and torch.equal(combined,expected):return 1
+        if torch.equal(actual,all_ties) and torch.equal(combined,all_ties):return 0
+    except (RuntimeError,TypeError,AttributeError):
+        return 2
+    return 2
 
 
 def init_compact(path,x):
@@ -19,6 +53,8 @@ def init_compact(path,x):
     path.spec_packet_raw=torch.full((m,c),-torch.inf,device=dev,dtype=x.dtype)
     path.spec_packet_scaled=torch.full((m,c),-torch.inf,device=dev,dtype=torch.float32)
     path.spec_k_threshold=torch.empty(m,device=dev,dtype=torch.float32)
+    path.spec_k_tie_limit=torch.full((m,),path.n,device=dev,dtype=torch.int32)
+    path.spec_native_ties=native_topk_tie_policy(path.n,str(dev))
     path.spec_packet_good=torch.zeros(m,device=dev,dtype=torch.bool)
     path.spec_next_draft=torch.full((m,),-1,device=dev,dtype=torch.int64)
     path.spec_seeds=torch.arange(m,device=dev,dtype=torch.int64)*12701+13
@@ -62,7 +98,7 @@ def stage_extra(path,rows,mapping,draft,pos,local,seeds):
 
 
 @tr.jit
-def _pack(Keys,Raw,Scaled,KThreshold,PThreshold,Good,PK,PR,PS,Ready,
+def _pack(Keys,Raw,Scaled,KThreshold,PThreshold,TieLimit,Good,PK,PR,PS,Ready,
           N:tl.constexpr,C:tl.constexpr,B:tl.constexpr,Q:tl.constexpr,QB:tl.constexpr):
     r=tl.program_id(0)
     good=tl.load(Good+r)
@@ -74,6 +110,7 @@ def _pack(Keys,Raw,Scaled,KThreshold,PThreshold,Good,PK,PR,PS,Ready,
         z=tl.load(Scaled+r*C+i,i<C,-float('inf'))
         kth=tl.load(KThreshold+r)
         pth=tl.load(PThreshold+r)
+        tie_limit=tl.load(TieLimit+r)
         keep=(i<C)&(token>=0)&(token<N)&(z>=kth)&(z>-float('inf'))
         count=tl.sum(keep.to(tl.int32),0)
         if (count>0)&(count<=Q):
@@ -84,14 +121,18 @@ def _pack(Keys,Raw,Scaled,KThreshold,PThreshold,Good,PK,PR,PS,Ready,
             tl.store(PS+r*Q+j,-float('inf'),(j>=count)&(j<Q))
             tl.store(PK+r*Q+out,token,keep)
             tl.store(PR+r*Q+out,raw,keep)
-            tl.store(PS+r*Q+out,tl.where(z>=pth,z,-float('inf')),keep)
+            # Preserve every raw Kth tie for native debug/materialization,
+            # but compute the real stochastic distribution on exactly the
+            # selected original IDs for a native exact-K backend.
+            chosen=(z>kth)|((z==kth)&(token<=tie_limit))
+            tl.store(PS+r*Q+out,tl.where((z>=pth)&chosen,z,-float('inf')),keep)
             tl.store(Ready+r,True)
 
 
 def claim_compact(path,keys,raw,cap,done):
     q=path.spec_packet_cap
     _pack[(path.m,)](keys,raw,path.spec_scaled[cap],path.spec_k_threshold,
-        path.spec_threshold,path.spec_good,path.spec_packet_keys,path.spec_packet_raw,
+        path.spec_threshold,path.spec_k_tie_limit,path.spec_good,path.spec_packet_keys,path.spec_packet_raw,
         path.spec_packet_scaled,path.spec_packet_good,path.n,cap,tr.next_power_of_2(cap),
         q,tr.next_power_of_2(q),num_warps=4)
     compact_verify(path.spec_packet_keys,path.spec_packet_scaled,path.spec_next_draft,

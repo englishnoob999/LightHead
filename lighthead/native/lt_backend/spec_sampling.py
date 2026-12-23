@@ -50,7 +50,9 @@ def certify_support(path,keys,values,bad,cap,*,head_good=None,expected_count=Non
         path.spec_threshold,path.spec_good,path.spec_reason,
         cap,path.n,path.spec_max_k,1.,0.,tr.next_power_of_2(cap),
         path.spec_k,path.spec_p,True,ROW_HEAD=rowwise,ExpectedCount=expected_count,
-        TopKThreshold=getattr(path,"spec_k_threshold",None),num_warps=4,enable_fp_fusion=False)
+        TopKThreshold=getattr(path,"spec_k_threshold",None),
+        TOPK_TIE_POLICY=getattr(path,"spec_native_ties",0),TopKTieLimit=getattr(path,"spec_k_tie_limit",None),
+        num_warps=4,enable_fp_fusion=False)
     if not rowwise:bad.bitwise_or_((~path.spec_good).any().to(bad.dtype))
 
 

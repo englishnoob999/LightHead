@@ -5,7 +5,7 @@ from lighthead.core.compact.kernels import p_cut,p_cut_runtime
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
 
 @tr.jit
-def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl.constexpr,K:tl.constexpr,P:tl.constexpr,TARGET:tl.constexpr,B:tl.constexpr,KPtr=None,PPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None,ROW_HEAD:tl.constexpr=False,ExpectedCount=None,TopKThreshold=None):
+def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl.constexpr,K:tl.constexpr,P:tl.constexpr,TARGET:tl.constexpr,B:tl.constexpr,KPtr=None,PPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None,ROW_HEAD:tl.constexpr=False,ExpectedCount=None,TopKThreshold=None,TOPK_TIE_POLICY:tl.constexpr=0,TopKTieLimit=None):
     row=tl.program_id(0)
     row_active=True
     if ActualM is not None:row_active=row<tl.load(ActualM)
@@ -16,7 +16,7 @@ def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl
             k=tl.load(KPtr+row);p=tl.load(PPtr+row);target=1.0-p
         else:k=K;p=P;target=TARGET
         head=tl.load(HeadGood+row) if ROW_HEAD else tl.load(HeadGood)
-        good=False;reason=3;threshold=0.0;kth=float("inf")
+        good=False;reason=3;threshold=0.0;kth=float("inf");tie_limit=N
         if head:
             x=tl.load(V+i,i<M,-float('inf')).to(tl.float32)
             keys=tl.load(Keys+i,i<M,N)
@@ -34,6 +34,24 @@ def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl
                 s=tl.sort(tl.where(valid,x,-float('inf')),descending=False)
                 top=tl.max(s,0); kth=tl.max(tl.where(i==B-k,s,-float('inf')),0)
                 active=(s>=kth)&(tl.abs(s)<float('inf'))
+                tie_ok=True
+                if TOPK_TIE_POLICY==1:
+                    # Qrita/native Triton retains exactly K, selecting
+                    # cutoff duplicates in ascending original token order.
+                    if tl.sum(active.to(tl.int32),0)>k:
+                        above=valid&(x>kth)
+                        tied=valid&(x==kth)
+                        need=k-tl.sum(above.to(tl.int32),0)
+                        tied_ids=tl.sort(tl.where(tied,keys,N),descending=False)
+                        tie_limit=tl.min(tl.where(i==need-1,tied_ids,N),0)
+                        keep=above|(tied&(keys<=tie_limit))
+                        tie_ok=(need>=1)&(tie_limit<N)&(tl.sum(keep.to(tl.int32),0)==k)
+                        s=tl.sort(tl.where(keep,x,-float('inf')),descending=False)
+                        active=(s>=kth)&(tl.abs(s)<float('inf'))
+                elif TOPK_TIE_POLICY==2:
+                    # Unknown backend's tie semantics: use upstream only on
+                    # rows whose Kth tie would actually have to be split.
+                    tie_ok=tl.sum(active.to(tl.int32),0)==k
                 m=tl.sum(active.to(tl.int32),0).to(tl.float64)
                 threshold=kth;good=True;reason=0
                 if p<1.0:
@@ -51,14 +69,18 @@ def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl
                         if DYNAMIC:threshold,good=p_cut_runtime(s,kth,top,target,B)
                         else:threshold,good=p_cut(s,kth,top,TARGET,B)
                     reason=tl.where(good,0,1)
+                if not tie_ok:
+                    good=False;reason=1
                 if tl.load(Force):
                     good=False;reason=1
         tl.store(Threshold,threshold);tl.store(Good,good);tl.store(Reason,reason)
         if TopKThreshold is not None:tl.store(TopKThreshold+row,kth)
+        if TopKTieLimit is not None:tl.store(TopKTieLimit+row,tie_limit)
     else:
         # A dummy row is neutral to all batch-level route decisions.
         tl.store(Threshold+row,float('inf'));tl.store(Good+row,True);tl.store(Reason+row,0)
         if TopKThreshold is not None:tl.store(TopKThreshold+row,float('inf'))
+        if TopKTieLimit is not None:tl.store(TopKTieLimit+row,N)
 
 @tr.jit
 def sample_rows(V,Keys,Threshold,Good,Mapping,Seeds,Pos,Out,M:tl.constexpr,N:tl.constexpr,B:tl.constexpr,FP64:tl.constexpr,TempPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None):

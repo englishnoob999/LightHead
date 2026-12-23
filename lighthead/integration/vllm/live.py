@@ -718,7 +718,10 @@ def install(runtime_config):
                 meta_runtime['speculative_target_sampling_compact_shapes']=compact_ms
                 meta_runtime['speculative_target_sampling_direct_shapes']=stoch_direct_ms
                 print(f'[LightHead] TP1 speculative target_sampling compact qualified M={compact_ms}; stochastic direct M={stoch_direct_ms}; direct mode={("exact" if os.getenv("LIGHTHEAD_SPEC_STOCH_DIRECT")=="exact" else "qualified")}',flush=True)
-                if compact_ms:mode_label+=' (compact rejection enabled)'
+                if compact_ms:
+                    tie_policies={m:paths[m].spec_native_ties for m in compact_ms}
+                    print(f'[LightHead] TP1 speculative target_sampling native tie policy M={tie_policies} (0=all ties, 1=exact K, 2=native tie rescue)',flush=True)
+                    mode_label+=' (compact rejection enabled)'
             if any(path.rowwise_target for path in paths.values()):
                 mode_label += ' (row fallback enabled)'
             meta=plugin.LOADED['lighthead_runtime']

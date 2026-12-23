@@ -110,7 +110,12 @@ Set `LIGHTHEAD_SPEC_TARGET_ROW_RESCUE=0` to compare the original batch-wide
 fallback route.
 The TP1 performance path now retains the certified finite top-k support in
 compact packets. Temperature and top-p filtering are applied before a token-ID
-keyed native-Gumbel draw. For standard one-hot (greedy) draft proposals, one
+keyed draw. The installed native top-k cutoff tie policy is probed: PyTorch
+retains all cutoff ties; a qualified exact-K Triton backend keeps the lowest
+original token IDs at a split cutoff, before computing top-p. Unknown tie
+semantics or ambiguous top-p decisions use native fallback. The raw candidate
+packet still retains every cutoff tie for qualification and shadow checks.
+For standard one-hot (greedy) draft proposals, one
 compact verifier kernel computes each target row's probability-ratio acceptance
 and residual/bonus draw, then a prefix kernel produces the accepted sequence.
 An acceptance near the FP32 reduction boundary uses native dense rescue;
