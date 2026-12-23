@@ -7,6 +7,10 @@ controlled development measurements and correctness checks.
 
 Docker Compose 2.30 or newer and NVIDIA Container Toolkit are required.
 The single container exposes all GPUs and installs LightHead on startup.
+Compose also prepares the installed vLLM release's benchmark dependencies
+and downloads the pinned Spec-Bench dataset to `/workspace/spec_bench.jsonl`
+if absent. The CUDA/PyTorch/vLLM/Humming stack is preserved. Existing data
+and dependencies are reused; package downloads are cached in `./cache/pip`.
 
 ```bash
 export HF_CACHE_DIR="${HF_CACHE_DIR:-${HF_HOME:-$HOME/.cache/huggingface}}"
@@ -22,6 +26,13 @@ the Compose mount to use that cache rather than assuming the default layout.
 For cache-only evaluation, export `HF_HUB_OFFLINE=1` and
 `LIGHTHEAD_HF_LOCAL_ONLY=1` before starting Compose or inside the container.
 Use `LIGHTHEAD_PULL_POLICY=never` before starting Compose to prohibit image pulls.
+To avoid benchmark package and dataset downloads as well, set
+`LIGHTHEAD_PREPARE_BENCH=0` (skip setup) or `LIGHTHEAD_BENCH_OFFLINE=1`
+(require already installed dependencies and a local dataset).
+After pulling these changes, recreate an existing container once with
+`docker compose up -d --force-recreate --wait`. The benchmark is then
+available through `vllm bench serve` with `--dataset-name spec_bench
+--dataset-path spec_bench.jsonl`.
 
 ## Benchmark
 

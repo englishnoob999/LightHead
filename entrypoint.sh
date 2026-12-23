@@ -22,8 +22,8 @@ if not torch.cuda.is_available():
 print('GPU:', torch.cuda.get_device_name(0), flush=True)
 PY
 
-# Native extensions require compiler tools. git and datasets are only optional
-# for external comparisons; never contact the network by default.
+# Native extensions require compiler tools. Do not modify the GPU stack.
+# Compose optionally prepares benchmark dependencies and data below.
 missing=()
 command -v ninja >/dev/null || missing+=(ninja-build)
 command -v "${CXX:-g++}" >/dev/null || missing+=(g++)
@@ -45,6 +45,11 @@ p = next(e for e in entry_points(group='vllm.general_plugins') if e.name == 'lig
 print('LightHead', metadata.version('lighthead'), 'plugin:', p.load(), flush=True)
 print('Hugging Face Hub', huggingface_hub.__version__, flush=True)
 PY
+# Compose enables benchmark setup by default; standalone/offline callers
+# may leave it disabled. Existing datasets and dependencies are reused.
+if [[ ${LIGHTHEAD_PREPARE_BENCH:-0} == 1 ]]; then
+    python3 /workspace/scripts/prepare_bench.py
+fi
 # Readiness is set only after initialization succeeds; docker exec does not
 # inherit runtime exports, so persistent environment belongs in compose.yaml.
 touch /tmp/lighthead-ready

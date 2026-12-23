@@ -24,3 +24,7 @@ htmlcov/
 *.tar.gz
 *.whl
 .DS_Store
+
+# Downloaded Spec-Bench dataset
+/spec_bench.jsonl
+/spec_bench.jsonl.*.tmp
