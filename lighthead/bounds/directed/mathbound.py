@@ -18,23 +18,6 @@ def gamma_up(n, precision=24):
     if n<0 or n*u>=1: raise ValueError('invalid operation count')
     return f32_up(n*u/(1-n*u))
 
-def upward_dot_allowance(g):
-    """Bound an FP32 upward-rounded nonnegative dot of at most g lanes.
-
-    Each finite RP operation is bounded by (1+2^-23)*x + 2^-149,
-    including subnormal absolute rounding. There are at most g
-    operations on any path (one product plus g-1 additions) and at
-    most 2g-1 operations total. This deliberately covers any tree.
-    Overflow is handled by the caller's nonfinite guard.
-    """
-    if not 1<=g<=65536:raise ValueError('invalid group count')
-    # (1+u)^g <= (1-u)^(-g) <= 1/(1-g*u) by Bernoulli.
-    factor=f32_up(1/(1-g*Fraction(1,2**23)))
-    # Use a normal FP32 absolute allowance, which is larger than the
-    # subnormal rounding term and avoids embedding a denormal constant.
-    slack=f32_up(Fraction(2*g-1,2**126)*Fraction(factor))
-    return factor,slack
-
 def acc_bound(d):
     # Model: at most 2d+2 rounded FP32 operations on a product-to-output path.
     # Includes separately rounded multiplication and addition; excludes extra

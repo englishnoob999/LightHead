@@ -2,7 +2,6 @@
 import triton as tr
 import triton.language as tl
 from lighthead.bounds.directed.kernels import au, ad, mu, md, finite, inverse_cell
-from .two_stage import initial_endpoints
 
 @tr.jit
 def refine_split_int8(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,NextIds,NextCount,Bad,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,CTA:tl.constexpr,ROW_BAD:tl.constexpr=False,ActualM=None):
@@ -49,7 +48,7 @@ def refine_split_int8(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,NextIds,NextCount,Ba
             else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
 
 @tr.jit
-def _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,TILE:tl.constexpr,ROW_BAD:tl.constexpr,PRUNE:tl.constexpr,SNAP:tl.constexpr,SEED_MASK_ONLY:tl.constexpr=False,SPARSE_STORE:tl.constexpr=False,RNorm=None,ANorm=None,FACTOR:tl.constexpr=1.,SLACK:tl.constexpr=0.):
+def _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,TILE:tl.constexpr,ROW_BAD:tl.constexpr,PRUNE:tl.constexpr,SNAP:tl.constexpr,SEED_MASK_ONLY:tl.constexpr=False,SPARSE_STORE:tl.constexpr=False):
     i=tile*TILE+tl.arange(0,TILE)
     g=tl.arange(0,G);j=tl.arange(0,B);idx=t*N+i
     c=tl.load(C+idx,i<N,0).to(tl.float32)
@@ -58,17 +57,17 @@ def _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,
     stock=mu(mu(hn,wn),ACC)
     e=au(mu(mu(hn,qn),ACC),inverse_cell(c,C.dtype.element_ty))
     zl=ad(c,-e);zh=au(c,e)
-    seed=tl.load(SM+idx,i<N,1).to(tl.int1)
-    threshold=tl.load(T+t)
-    if SPARSE_STORE and SEED_MASK_ONLY and not SNAP:
-        l,u,ok=initial_endpoints(R0,a,t,i,g,zl,zh,stock,seed,threshold,N,NG,tl.float16,
-                                  RNorm,ANorm,FACTOR,SLACK)
-    else:
-        l,u,ok=initial_endpoints(R0,a,t,i,g,zl,zh,stock,seed,threshold,N,NG,tl.float16)
+    rr=tl.load(R0+i[:,None]*NG+g[None,:],(i[:,None]<N)&(g[None,:]<NG),0)
+    total=au(tl.reduce(mu(rr,a[None,:]),1,au),stock)
+    l=ad(zl,-total).to(tl.float16,fp_downcast_rounding="rtne").to(tl.float32)
+    u=au(zh,total).to(tl.float16,fp_downcast_rounding="rtne").to(tl.float32)
     if SNAP:
         tl.store(MidL+idx,l,i<N);tl.store(MidU+idx,u,i<N)
+    ok=finite(zl)&finite(zh)&finite(l)&finite(u)&(l<=u)
     if tl.sum(((i<N)&~ok).to(tl.int32),0)>0:
         tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
+    seed=tl.load(SM+idx,i<N,1).to(tl.int1)
+    threshold=tl.load(T+t)
     keep=(i<N)&~seed&((u>=threshold)|~ok)
     nk=tl.sum(keep.to(tl.int32),0)
     if nk>0:
@@ -123,7 +122,7 @@ def _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,
 
 
 @tr.jit
-def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,TILE:tl.constexpr,ROW_BAD:tl.constexpr,PRUNE:tl.constexpr,SNAP:tl.constexpr,Work,PERSISTENT:tl.constexpr,ActualM=None,SEED_MASK_ONLY:tl.constexpr=False,SPARSE_STORE:tl.constexpr=False,RNorm=None,ANorm=None,FACTOR:tl.constexpr=1.,SLACK:tl.constexpr=0.):
+def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,TILE:tl.constexpr,ROW_BAD:tl.constexpr,PRUNE:tl.constexpr,SNAP:tl.constexpr,Work,PERSISTENT:tl.constexpr,ActualM=None,SEED_MASK_ONLY:tl.constexpr=False,SPARSE_STORE:tl.constexpr=False):
     # Each tile belongs to exactly one CTA. Persistent mode uses a per-row
     # ticket counter; no block waits for any other block or uses a grid barrier.
     t=tl.program_id(1)
@@ -133,7 +132,7 @@ def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Ba
         if PERSISTENT:
             tile=tl.atomic_add(Work+t,1,sem='relaxed')
             while tile<tl.cdiv(N,TILE):
-                _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N,D,QG,NG,BITS,ACC,B,G,TILE,ROW_BAD,PRUNE,SNAP,SEED_MASK_ONLY,SPARSE_STORE,RNorm,ANorm,FACTOR,SLACK)
+                _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N,D,QG,NG,BITS,ACC,B,G,TILE,ROW_BAD,PRUNE,SNAP,SEED_MASK_ONLY,SPARSE_STORE)
                 tile=tl.atomic_add(Work+t,1,sem='relaxed')
         else:
-            _fused_tile(tl.program_id(0),t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N,D,QG,NG,BITS,ACC,B,G,TILE,ROW_BAD,PRUNE,SNAP,SEED_MASK_ONLY,SPARSE_STORE,RNorm,ANorm,FACTOR,SLACK)
+            _fused_tile(tl.program_id(0),t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N,D,QG,NG,BITS,ACC,B,G,TILE,ROW_BAD,PRUNE,SNAP,SEED_MASK_ONLY,SPARSE_STORE)

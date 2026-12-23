@@ -15,7 +15,7 @@ except ImportError:
 
 @unittest.skipUnless(CUDA,'CUDA required')
 class EndpointStorageGPU(unittest.TestCase):
-    def case(self,dtype,mode,rowwise,fp32,prune=False,sparse=False,sparse_store=False,two_stage=False,skew=False):
+    def case(self,dtype,mode,rowwise,fp32,prune=False,sparse=False,sparse_store=False):
         from lighthead.bounds.storage import candidate_buffers
         from lighthead.bounds.screening.kernels import initial_emit,refine_emit,validate_mask
         from lighthead.bounds.screening.split_int8 import refine_split_int8,fused_split_int8
@@ -31,16 +31,6 @@ class EndpointStorageGPU(unittest.TestCase):
         hn=h.float().norm(dim=1);a=torch.ones((m,g),device=dev)
         qn=torch.ones(n,device=dev);wn=torch.ones_like(qn)
         r0=torch.full((n,g),.5,device=dev)
-        if skew:
-            r0[:,0].fill_(.75);r0[:,1].fill_(.125)
-            a[:,0].fill_(.2);a[:,1].fill_(2.)
-        stage={}
-        cheap=torch.zeros(m,device=dev,dtype=torch.int32)
-        if two_stage:
-            from lighthead.bounds.directed.head import norm
-            from lighthead.bounds.directed.mathbound import upward_dot_allowance
-            factor,slack=upward_dot_allowance(g)
-            stage=dict(RNorm=norm(r0),ANorm=norm(a),FACTOR=factor,SLACK=slack)
         sm=torch.zeros((m,n),device=dev,dtype=torch.bool);sm[:,0]=True
         t=torch.tensor([-.25,.0,.25],device=dev,dtype=torch.float32)
         mask=torch.zeros_like(sm)
@@ -62,12 +52,11 @@ class EndpointStorageGPU(unittest.TestCase):
             fused_split_int8[(2,m)](
                 c,qn,wn,r0,a,hn,h,p,scale,rs[0],zl,zh,lo,hi,sm,t,ct,dst,nc,bad,
                 mask,bad,bad,n,d,qg,g,bits,acc,d,g,64,rowwise,prune,False,
-                ct,False,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,num_warps=4,enable_fp_fusion=False,**stage)
+                ct,False,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,num_warps=4,enable_fp_fusion=False)
             src,ct=dst,nc
         else:
             initial_emit[(2,m)](c,qn,wn,r0,a,hn,zl,zh,lo,hi,sm,t,src,ct,
-                bad,n,g,g,acc,64,False,rowwise,mask,prune,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,CheapCount=cheap if two_stage else None,num_warps=4,enable_fp_fusion=False,**stage)
-            if two_stage:self.assertGreater(int(cheap.sum()),0)
+                bad,n,g,g,acc,64,False,rowwise,mask,prune,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,num_warps=4,enable_fp_fusion=False)
             if mode=='progressive_fused':
                 refine_three[(8,m)](h,a,hn,src,ct,p,scale,rs[0],p,scale,rs[1],
                     p,scale,rs[2],wn,zl,zh,lo,hi,t,dst,nc,
@@ -155,28 +144,6 @@ class EndpointStorageGPU(unittest.TestCase):
                         for a,b in zip(ref[9:],got[9:]):
                             self.assertTrue(torch.equal(a,b))
 
-    def test_two_stage_same_surviving_intervals(self):
-        # Compare against sparse stores with the old exact group dot.
-        # Skewed R and A make the global norm bound genuinely loose.
-        for dtype in (torch.float16,torch.bfloat16):
-            for mode in ('progressive_fused','progressive_split','int8_split','int8_fused'):
-                if dtype==torch.bfloat16 and mode.startswith('int8'):continue
-                for rowwise in (False,True):
-                    with self.subTest(dtype=dtype,mode=mode,rowwise=rowwise):
-                        ref=self.case(dtype,mode,rowwise,False,sparse=True,sparse_store=True,skew=True)
-                        got=self.case(dtype,mode,rowwise,False,sparse=True,sparse_store=True,
-                                      two_stage=True,skew=True)
-                        self.assertFalse(bool(ref[6].any()))
-                        mask=ref[4]
-                        self.assertTrue(torch.equal(mask,got[4]))
-                        for a,b in zip(ref[:4],got[:4]):
-                            self.assertTrue(torch.equal(a[mask].contiguous().view(torch.int32),
-                                                        b[mask].contiguous().view(torch.int32)))
-                        for a,b in zip(ref[5:8],got[5:8]):
-                            self.assertTrue(torch.equal(a,b))
-                        for a,b in zip(ref[9:],got[9:]):
-                            self.assertTrue(torch.equal(a,b))
-
     def test_sparse_initial_store_replay_and_large_k(self):
         from lighthead.bounds.screening.kernels import initial_emit
         from lighthead.sampling.policy import lower_cutoff
@@ -185,11 +152,6 @@ class EndpointStorageGPU(unittest.TestCase):
         qn=torch.ones(n,device=dev);wn=qn.clone()
         r=torch.zeros((n,1),device=dev)
         a=torch.ones((m,1),device=dev);hn=torch.zeros(m,device=dev)
-        from lighthead.bounds.directed.head import norm
-        from lighthead.bounds.directed.mathbound import upward_dot_allowance
-        factor,slack=upward_dot_allowance(1)
-        cheap=torch.zeros(m,device=dev,dtype=torch.int32)
-        stage=dict(RNorm=norm(r),ANorm=norm(a),FACTOR=factor,SLACK=slack,CheapCount=cheap)
         sm=torch.zeros((m,n),device=dev,dtype=torch.bool);sm[:,0]=True
         thresholds=torch.zeros(m,device=dev)
         k=torch.ones(m,device=dev,dtype=torch.int32)
@@ -204,7 +166,6 @@ class EndpointStorageGPU(unittest.TestCase):
                     torch.empty_like(sm))
         ref= buffers();got= buffers()
         def execute():
-            cheap.zero_()
             large=(k>1).any()
             for sparse,buff in ((False,ref),(True,got)):
                 zl,zh,lo,hi,ids,count,bad,mask=buff
@@ -212,7 +173,7 @@ class EndpointStorageGPU(unittest.TestCase):
                 initial_emit[(2,m)](c,qn,wn,r,a,hn,zl,zh,lo,hi,sm,thresholds,ids,count,bad,
                     n,1,1,0.,64,False,Live=mask,SEED_MASK_ONLY=True,
                     ActualM=actual,PAD_LO=True,SPARSE_STORE=sparse,FullStore=large if sparse else None,
-                    num_warps=4,enable_fp_fusion=False,**(stage if sparse else {}))
+                    num_warps=4,enable_fp_fusion=False)
         side=torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):execute()
@@ -226,8 +187,6 @@ class EndpointStorageGPU(unittest.TestCase):
                 k[0:1].fill_(8);thresholds[0:1].fill_(float('inf'))
             before=[v.clone() for v in got[:4]]
             graph.replay()
-            if large:self.assertEqual(cheap.sum().item(),0)
-            else:self.assertGreater(cheap.sum().item(),0)
             live=(ref[3][:rows].float()>=thresholds[:rows,None])|sm[:rows]
             if large:live.fill_(True)
             for old,a,b in zip(before,ref[:4],got[:4]):
@@ -243,18 +202,5 @@ class EndpointStorageGPU(unittest.TestCase):
             if large:
                 # The actual dynamic K order statistic reads every slot.
                 self.assertTrue(torch.equal(lower_cutoff(ref[2],k,8),lower_cutoff(got[2],k,8)))
-        # Nonfinite coarse norm is not a reason to reject a query or a
-        # token: run the precise calculation, including cutoff ties.
-        stage['RNorm'].fill_(float('inf'))
-        k.fill_(1);actual.fill_(m);thresholds.copy_(c[:,64].float())
-        graph.replay()
-        self.assertEqual(cheap.sum().item(),0)
-        self.assertTrue(torch.equal(ref[5],got[5]))
-        self.assertTrue(torch.equal(ref[6],got[6]))
-        self.assertFalse(bool(got[6].any()))
-        for row in range(m):
-            count=int(ref[5][row])
-            self.assertTrue(torch.equal(ref[4][row,:count].sort().values,
-                                        got[4][row,:count].sort().values))
 
 if __name__=='__main__':unittest.main()

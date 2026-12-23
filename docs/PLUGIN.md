@@ -84,17 +84,6 @@ Large-K re-emission and dense diagnostic/audit paths retain complete
 interval stores. Set `LIGHTHEAD_INITIAL_BOUNDS_DENSE=1` to compare only
 this optimization against the previous dense-store path.
 
-The same sparse serving paths also use a two-stage initial residual bound.
-Precomputed outward Euclidean norms of residual group norms and a per-query
-outward norm of activation group norms give a cheap Cauchy-Schwarz bound.
-An exact rational rounding factor and absolute subnormal allowance also
-enclose the original FP32 upward-rounded group dot. Only finite nonseeds
-strictly below the cutoff skip the precise group dot; all remaining
-candidates retain the original directed interval calculation. Large-K
-full-store replays, dense audits and inconclusive/nonfinite bounds use
-the precise calculation. Set `LIGHTHEAD_TWO_STAGE_BOUNDS=0` to compare
-against sparse stores with the original group dot.
-
 
 ## Performance and strict modes
 
