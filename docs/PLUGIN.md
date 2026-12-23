@@ -115,7 +115,7 @@ The accuracy benchmark sets this option to `0`.
 Set `LIGHTHEAD_SPEC_DRAFT=1` to qualify the greedy draft LM head from its own
 weights on TP1. The draft path counts one row per proposal request. It supports
 standalone `draft_model` checkpoints with the reviewed model/head layouts and
-the vLLM 0.34 native `Eagle3LlamaForCausalLM` implementation. The EAGLE-3
+the native `Eagle3LlamaForCausalLM` implementation with a compatible vLLM sampling API. The EAGLE-3
 path selects the best certified candidate directly in the target vocabulary,
 including ties in target-token order. A failed certificate calls the original
 EAGLE-3 projection and greedy sampler. Probabilistic drafts, local argmax
@@ -163,8 +163,7 @@ For GPU validation, compare generated token IDs and vLLM draft acceptance
 metrics for the same prompts with LightHead off, with its target path enabled,
 and with both paths enabled. Keep the vLLM graph mode fixed for that comparison.
 Use `temperature: 0` and `chat_template_kwargs: {"enable_thinking": false}`
-with this checkpoint. The `[LightHead] TP1 speculative draft replay` log confirms
-that a live proposal reached LightHead. A replay may still use the full
+with this checkpoint. Check the `[LightHead] TP1 speculative target replay` and `draft replay` logs to confirm live execution. Per-shape sparse/partial/dense graph counts and bypass reasons distinguish accelerated work from stock execution. A replay may still use the full
 projection when the certificate fails. End-to-end GPU agreement and throughput
 for the EAGLE-3 draft adapter have yet to be measured.
 
@@ -197,14 +196,13 @@ statistics, creates quantized payload and residual bounds, qualifies Native
 projection shapes and captures graphs. The Native cache is versioned and
 rechecked against the real projection. Cache hits import opaque cuBLASLt
 descriptors only with matching library versions, AlgoCheck and a fresh native
-bit comparison. Ordinary TP1 native-rescore performance mode first attempts
+bit comparison. Native-rescore performance paths (including TP2 and greedy speculative paths) first attempt
 the unchanged strict kernel-signature qualification for each capture shape.
 If that shape cannot be qualified, it retries descriptor discovery without
 requiring identical kernel signatures, but still requires zero logit bit
 mismatches in full, gathered, eager, graph and conditional replay checks,
 followed by fresh live checks. This fallback is empirical, not a proof of
-all-input equality, and is not used in strict, audit, TP2 or speculative
-modes. Strict successes retain their original descriptor selection.
+all-input equality, and is not used in strict or audit modes. Strict successes retain their original descriptor selection. Experimental TP1 direct-fused rescore retains its existing qualification.
 A recoverable qualification failure can disable a shape or trigger requalification. Unexpected CUDA or compilation
 errors stop initialization.
 

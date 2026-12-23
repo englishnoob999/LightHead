@@ -77,7 +77,7 @@ def install(runtime_config):
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.distributed import get_tensor_model_parallel_world_size,get_pp_group
     from lighthead.integration.bootstrap import plugin
-    from .speculative import GreedyProjection, draft_enabled, row_fallback_enabled, valid_draft_targets, verification_allowed
+    from .speculative import GreedyProjection, draft_enabled, row_fallback_enabled, valid_draft_targets, verification_issue
     from .greedy_target import sample_target
     from lighthead.data.checkpoint_tools.capture import digest
     from lighthead.native.lt_backend.native import open_library
@@ -109,15 +109,17 @@ def install(runtime_config):
     prune_bounds=bool(mode=='speed' and execution_mode=='performance' and cfg.get('tp1_prune_bounds',True) and not full_audit and not dynamic)
     if full_audit and (dynamic or mode!='speed'):
         raise RuntimeError('full head audit is TP1 diagnostic speed path only')
-    from lighthead.integration.runtime_compat import relaxed_runtime,version_issue,configure_reference_sampler,runner_api_issue
+    from lighthead.integration.runtime_compat import relaxed_runtime,performance_compatibility,version_issue,configure_reference_sampler,runner_api_issue
     relaxed=relaxed_runtime(cfg)
-    issue=version_issue(vllm.__version__,relaxed=relaxed)
+    compatible=performance_compatibility(cfg)
+    issue=version_issue(vllm.__version__,relaxed=compatible)
     if issue:raise RuntimeError(issue)
     if os.getenv('LIGHTHEAD_BASE_MODE')!='stock' or mode not in ('stock','speed'):raise RuntimeError('LightHead runtime requires V2 stock base')
     if not cfg.get('assume_native_rn') or not cfg.get('assume_humming_rn'):raise RuntimeError('read PROOF.md: explicit RN assumptions required')
     if cfg.get('dynamic_capacity') is not True or cfg.get('lt_native') is not True:raise RuntimeError('native rescore config required')
     if cfg.get('multimodel_support') is not True or cfg.get('humming_native_path') is not True or cfg.get('conditional_dispatch') is not True:raise RuntimeError('conditional dispatch config required')
-    check_native(strict=not relaxed);native=fmod.apply_top_k_top_p_pytorch
+    if not cfg.get('speculative_runtime'):check_native(strict=not relaxed)
+    native=fmod.apply_top_k_top_p_pytorch
     old_runner=GPUModelRunner.sample;old_sample=mod.Sampler.sample;old_load=GPUModelRunner.load_model;old_execute=GPUModelRunner.execute_model
     issue=runner_api_issue(GPUModelRunner,mod.Sampler)
     if issue:raise RuntimeError(f'LightHead incompatible vLLM {vllm.__version__}: {issue}')
@@ -182,22 +184,33 @@ def install(runtime_config):
 
     def prepare_speculative(runner, spec):
         from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+        from .speculative import target_configuration_issue,draft_configuration_issue,speculative_api_issue
+
+        def spec_reject(role,reason):
+            plugin.LOADED['lighthead_runtime'][f'speculative_{role}_rejection']=reason
+            print(f'[LightHead] TP1 speculative {role} Stock only: {reason}',flush=True)
+            flush()
 
         if getattr(runner, 'lora_config', None) is not None:
-            print('[LightHead] Stock only: unsupported speculative configuration', flush=True)
+            spec_reject('target','LoRA active')
+            if draft_enabled(spec):spec_reject('draft','LoRA active')
             return
-        if (spec.rejection_sample_method == 'standard'
-                and not spec.enable_adaptive_verification
-                and type(runner.model_state) is DefaultModelState
-                and type(runner.sampler) is mod.Sampler
-                and type(runner.rejection_sampler) is RejectionSampler
-                and runner.batch_sharder is None):
+        target_reason=target_configuration_issue(runner,spec,RejectionSampler)
+        if target_reason is None and not model_state_ok(runner.model_state,runner.model_config.hf_config,speculative=True):
+            target_reason='unsupported model state '+class_name(runner.model_state)
+        if target_reason is None and type(runner.sampler) is not mod.Sampler:
+            target_reason='unsupported sampler '+class_name(runner.sampler)
+        if target_reason is None:target_reason=speculative_api_issue()
+        if target_reason is None:
             state['verification'] = prepare(
                 runner, dict(cfg), runner.model, runner.model_config,
                 runner.model_state.compute_sample_logits, runner.sampler.use_fp64_gumbel,
                 role='target',
             )
+            if state['verification'] is None:spec_reject('target',plugin.LOADED['lighthead_runtime'].get('startup_rejection','Native qualification did not produce a target path'))
+        else:spec_reject('target',target_reason)
         if not draft_enabled(spec):
+            if os.getenv('LIGHTHEAD_SPEC_DRAFT')=='1':spec_reject('draft','unsupported draft method, non-greedy sampling or local argmax')
             return
         from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
         from lighthead.integration.public_runtime import eligible_runner
@@ -210,39 +223,35 @@ def install(runtime_config):
         else:
             from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import StandaloneARSpeculator
             expected_drafter = StandaloneARSpeculator
-        if (type(drafter) is not expected_drafter or drafter.draft_logits is not None
-                or drafter.draft_watermarker is not None or drafter.use_local_argmax_reduction
-                or drafter.acceptance_estimator is not None):
-            return
+        reason=draft_configuration_issue(drafter,expected_drafter)
+        if reason:
+            spec_reject('draft',reason);return
         reason, max_reqs = eligible_runner(
             runner, verification=False, model_config=drafter.draft_model_config,
-            validate_model=not eagle,
+            validate_model=not eagle,layout_performance=compatible,
         )
         draft_shapes = [m for m in cfg['batch_sizes'] if max_reqs is not None and m <= max_reqs]
         if reason or not draft_shapes:
-            print('[LightHead] Speculative draft uses stock projection:', reason or 'no configured draft shape', flush=True)
-            return
+            spec_reject('draft',reason or 'no configured draft shape');return
 
         model = drafter.model
         if eagle:
             from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
 
             if type(model) is not Eagle3LlamaForCausalLM:
-                print('[LightHead] Stock only: unsupported EAGLE-3 draft class', flush=True)
-                return
+                spec_reject('draft','unsupported EAGLE-3 draft class '+class_name(model));return
             draft_vocab = model.config.draft_vocab_size
             offsets = model.draft_id_to_target_id
             target_vocab = model.config.vocab_size
             if offsets is None and draft_vocab != target_vocab:
-                return
+                spec_reject('draft','missing draft-to-target vocabulary mapping');return
             if offsets is not None and (offsets.shape != (draft_vocab,) or offsets.dtype != torch.int64):
-                return
+                spec_reject('draft','invalid draft vocabulary mapping layout');return
             targets = torch.arange(draft_vocab, device=model.lm_head.weight.device)
             if offsets is not None:
                 targets = targets + offsets
             if not valid_draft_targets(targets.tolist(), draft_vocab, target_vocab):
-                print('[LightHead] Stock only: invalid EAGLE-3 draft vocabulary mapping', flush=True)
-                return
+                spec_reject('draft','invalid EAGLE-3 draft vocabulary mapping');return
             targets = targets.to(torch.int32)
 
             def stock_projection(hidden_states):
@@ -257,11 +266,14 @@ def install(runtime_config):
             def stock_projection(hidden_states):
                 return drafter.compute_draft_logits(hidden_states, 0)
 
+        plugin.LOADED['lighthead_runtime'].pop('startup_rejection',None)
         projection = prepare(
             runner, dict(cfg, batch_sizes=draft_shapes), model,
             drafter.draft_model_config, stock_projection, False, role='draft',
             draft_targets=targets, stock_draft_tokens=stock_draft_tokens,
         )
+        if projection is None:
+            spec_reject('draft',plugin.LOADED['lighthead_runtime'].get('startup_rejection','Native qualification did not produce a draft path'));return
         if projection is not None:
             propose = drafter.propose
             sample_draft = drafter.sample_draft
@@ -311,14 +323,16 @@ def install(runtime_config):
             if not (vocab >= 4096 and vocab % 128 == 0 and hidden >= 256 and hidden % 256 == 0):
                 issues.append(f'unsupported draft geometry vocab={vocab} hidden={hidden}')
         else:
-            problem=model_class_issue(model,hf,performance=relaxed and not greedy_logits)
+            problem=model_class_issue(model,hf,performance=compatible)
             if problem is not None:
                 issues.append(problem);vocab=hidden=None
             else:
-                vocab,hidden=validate_config(hf.to_dict(),performance=relaxed and not greedy_logits);model=head_model(model,hf,performance=relaxed and not greedy_logits)
+                vocab,hidden=validate_config(hf.to_dict(),performance=compatible);model=head_model(model,hf,performance=compatible)
         if get_tensor_model_parallel_world_size()!=1 or get_pp_group().world_size!=1:
             issues.append('expected TP1/PP1')
         if getattr(runner,'lora_config',None) is not None:issues.append('LoRA active')
+        if hidden is not None and greedy_logits and hidden%256:
+            issues.append('speculative head requires 256-aligned hidden size')
         if hf.model_type in QWEN4_TYPES and greedy_logits:
             issues.append('Qwen3.8/Qwen4 speculative acceleration is not qualified')
         lm=getattr(model,'lm_head',None);lp=getattr(model,'logits_processor',None);w=getattr(lm,'weight',None)
@@ -329,7 +343,7 @@ def install(runtime_config):
         if vocab is not None:
             issues.extend(projection_issues(model,hf,lm,lp,shape=(vocab,hidden),vocab=vocab,tp=1,
                 model_dtype=mc.dtype,allowed_dtypes=(torch.float16,torch.bfloat16),
-                quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),require_tied=not mapped_draft,allow_softcap=gemma_softcap,performance=relaxed and not greedy_logits))
+                quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),require_tied=not mapped_draft,allow_softcap=gemma_softcap,performance=compatible))
         if issues:
             reason=f'unsupported {role or "target"} model/head layout: '+'; '.join(issues)
             reject_startup(reason);return None
@@ -357,7 +371,7 @@ def install(runtime_config):
             print(f'[LightHead] {label}: '+', '.join(f'{k}={v/1024**3:.2f} GiB' for k,v in snapshot.items()),flush=True)
             return snapshot
         from lighthead.integration.public_runtime import asset_for,final_norm,capacities,native_startup,prime_native
-        file,asset=asset_for(w,final_norm(model,hf,performance=relaxed and not greedy_logits),wh,cfg['asset_cache']);cfg['asset']=str(file)
+        file,asset=asset_for(w,final_norm(model,hf,performance=compatible),wh,cfg['asset_cache']);cfg['asset']=str(file)
         if not asset.get('data_free') or any(asset['meta'].get(k)!=v for k,v in dict(n=w.shape[0],k=w.shape[1],vocab=w.shape[0],sha256_fp16=wh).items()):raise RuntimeError('asset mismatch')
         projection=F.linear
         softcap=None
@@ -387,9 +401,9 @@ def install(runtime_config):
         key['precision_env']={k:os.getenv(k) for k in ('CUBLAS_WORKSPACE_CONFIG','VLLM_MARLIN_USE_ATOMIC_ADD','VLLM_BATCH_INVARIANT','VLLM_USE_FLASHINFER_SAMPLER','LIGHTHEAD_FORCE_PYTORCH_SAMPLER','NVIDIA_TF32_OVERRIDE')}
         startup_shapes={m:capacities(m,cfg['seed_count'],opt['k'],1,speculative=greedy_logits) for m in cfg['batch_sizes']}
         report_memory(f'Native qualification start M={sorted(startup_shapes)}')
-        # Ordinary TP1 performance only. Strict/audit/speculative paths retain
-        # their original same-kernel requirement. Strict successes still win.
-        signature_fallback=bool(mode=='speed' and execution_mode=='performance' and not full_audit and not greedy_logits and not direct_fused and not cfg.get('speculative_runtime'))
+        # The strict-first transfer protocol is shared by Native TP1 paths.
+        # Keep numerical checks and fresh greedy startup checks unchanged.
+        signature_fallback=bool(compatible and mode=='speed' and not direct_fused)
         key['allow_signature_fallback']=signature_fallback
         prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],budget,algos,allow_signature_fallback=signature_fallback)
         report_memory('Native qualification complete')
@@ -575,7 +589,13 @@ def install(runtime_config):
             mode_label = ' (greedy token output)' if role == 'target' else ''
             if any(path.rowwise_target for path in paths.values()):
                 mode_label += ' (row fallback enabled)'
-            print(f'[LightHead] TP1 speculative {role} ready M={sorted(paths)}{mode_label}', flush=True)
+            meta=plugin.LOADED['lighthead_runtime']
+            meta[f'speculative_{role}_shapes']=sorted(paths)
+            meta[f'speculative_{role}_missing_shapes']=sorted(set(cfg['batch_sizes'])-set(paths))
+            meta[f'speculative_{role}_signature_fallback_ms']=[m for m in sorted(paths) if qualification[str(m)].get('signature_policy')=='bitwise_fallback']
+            meta['ready']=True
+            print(f'[LightHead] TP1 speculative {role} ready M={sorted(paths)}{mode_label}; missing={meta[f"speculative_{role}_missing_shapes"]}', flush=True)
+            flush()
             return GreedyProjection(paths, scratch, counts, role)
         state['softcap']=softcap;state['raw_projection']=raw_projection
         plugin.LOADED['lighthead_runtime']['softcap']=softcap.cap if softcap is not None else None
@@ -615,12 +635,16 @@ def install(runtime_config):
         s=self.sampler;bucket=state['dispatch'].get(m);p=state['paths'].get(bucket)
         verification = state['verification']
         if verification is not None:
-            if verification_allowed(self, s, ib, grammar_output, m, verification.paths):
+            reason=verification_issue(self,s,ib,grammar_output,m,verification.paths)
+            if reason is None:
                 tokens = verification.project(hidden_states[ib.logits_indices])
                 if tokens is not None:
                     result = sample_target(tokens, ib, s, self.rejection_sampler.num_speculative_steps)
                     return result, result.num_sampled, result.num_rejected
+            else:verification.bypass(m,reason)
             return old_runner(self, hidden_states, ib, grammar_output)
+        if cfg.get('speculative_runtime'):
+            return old_runner(self,hidden_states,ib,grammar_output)
         counts[f'lighthead_runtime_seen_m{m}']+=1
         if p is None or not allowed(s,ib,grammar_output,self,opt,mod.Sampler,m,p.capmax if dynamic else None):
             counts[f'lighthead_runtime_bypass_m{m}']+=1

@@ -34,6 +34,98 @@ class Flags(list):
 
 
 class SpeculativeTests(unittest.TestCase):
+    def test_performance_compatibility_includes_speculative_not_ordinary_features(self):
+        from lighthead.integration.runtime_compat import performance_compatibility,relaxed_runtime,version_issue
+        cfg=dict(public_startup=True,execution_mode='performance',mode='speed',speculative_runtime=True)
+        self.assertTrue(performance_compatibility(cfg))
+        self.assertFalse(relaxed_runtime(cfg))
+        self.assertIsNone(version_issue('0.35.0',relaxed=performance_compatibility(cfg)))
+        for override in (dict(execution_mode='strict'),dict(dev_full_audit=True),dict(public_startup=False)):
+            self.assertFalse(performance_compatibility(dict(cfg,**override)))
+
+    def test_speculative_registration_reaches_worker_on_035(self):
+        import sys
+        from types import ModuleType
+        from unittest.mock import Mock
+        from lighthead.integration import public_runtime as pr
+        class Runner:
+            speculative_config=NS(num_speculative_tokens=3)
+            model_config=NS(dtype='float16')
+            vllm_config=NS(get_decode_cudagraph_query_lens=lambda width:{width:16})
+            def load_model(self):return 'loaded'
+        vllm=ModuleType('vllm');vllm.__version__='0.35.0'
+        dist=ModuleType('vllm.distributed');dist.get_tensor_model_parallel_world_size=lambda:1;dist.get_pp_group=lambda:NS(world_size=1)
+        mr=ModuleType('vllm.v1.worker.gpu.model_runner');mr.GPUModelRunner=Runner
+        sampler=ModuleType('vllm.v1.worker.gpu.sample.sampler');sampler.Sampler=type('Sampler',(),{})
+        hook=Mock()
+        modules={'vllm':vllm,'vllm.distributed':dist,'vllm.v1.worker.gpu.model_runner':mr,'vllm.v1.worker.gpu.sample.sampler':sampler,'lighthead.integration.bootstrap.plugin':NS(install=Mock()),'lighthead.integration.vllm.live':NS(install=hook)}
+        with patch.dict(sys.modules,modules),patch.dict(os.environ,{'USE_LIGHTHEAD':'1'},clear=True),patch.object(pr,'_registered',False),patch('lighthead.integration.runtime_compat.runner_api_issue',return_value=None),patch.object(pr,'eligible_runner',return_value=(None,16)) as eligible,patch.object(pr,'options',return_value={'public_startup':True,'batch_sizes':[1,4,16,64],'variant':'progressive_int5'}) as options:
+            pr.register()
+            self.assertEqual(Runner().load_model(),'loaded')
+            options.assert_called_once_with(1,decode_widths={1:16,4:16})
+            self.assertTrue(eligible.call_args.kwargs['layout_performance'])
+            self.assertFalse(eligible.call_args.kwargs['performance'])
+            self.assertTrue(hook.call_args.args[0]['speculative_runtime'])
+
+    def test_speculative_model_state_accepts_inherited_hybrid_projection_only(self):
+        import sys
+        from lighthead.integration.vllm.contract import model_state_ok
+        class Default:
+            num_new_sampled_tokens_per_step=1
+            def compute_sample_logits(self,x):return x
+        class Hybrid(Default):pass
+        class Override(Default):
+            def compute_sample_logits(self,x):return -x
+        class MultiBonus(Default):
+            num_new_sampled_tokens_per_step=2
+        with patch.dict(sys.modules,{'vllm.v1.worker.gpu.model_states.default':NS(DefaultModelState=Default)}):
+            hf=NS(model_type='qwen3_5')
+            self.assertTrue(model_state_ok(Default(),hf,speculative=True))
+            self.assertTrue(model_state_ok(Hybrid(),hf,speculative=True))
+            self.assertFalse(model_state_ok(Override(),hf,speculative=True))
+            self.assertFalse(model_state_ok(MultiBonus(),hf,speculative=True))
+            self.assertFalse(model_state_ok(NS(compute_sample_logits=lambda x:x),hf,speculative=True))
+
+    def test_draft_api_and_specific_rejection_reasons(self):
+        from lighthead.integration.vllm.speculative import draft_configuration_issue
+        class Eagle:
+            draft_logits=None;draft_watermarker=None;use_local_argmax_reduction=False;acceptance_estimator=None
+            def propose(self,*args,dummy_run=False,is_profile=False,**kwargs):pass
+            def sample_draft(self,hidden_states,sample_src_positions,idx_mapping,temperature,seeds,draft_step,draft_logits,spec_step_idx=0,num_steps=1):pass
+        d=Eagle()
+        self.assertIsNone(draft_configuration_issue(d,Eagle))
+        d.draft_logits=object()
+        self.assertIn('probabilistic',draft_configuration_issue(d,Eagle))
+        d.draft_logits=None
+        with patch.object(Eagle,'sample_draft',lambda self,wrong:None):
+            self.assertIn('API changed',draft_configuration_issue(d,Eagle))
+
+    def test_target_api_checks_installed_call_contract(self):
+        import sys
+        from lighthead.integration.vllm.speculative import speculative_api_issue
+        def gather(a,b,c,d,e,f):return None
+        class RejectionSampler:
+            def __call__(self,logits,input_batch,draft_logits=None):pass
+        def sampled(a,b,c,d,e):return None
+        class SamplerOutput:
+            def __init__(self,sampled_token_ids,logprobs_tensors,num_nans,num_sampled,num_rejected,sampling_mask_tensors=None):pass
+        reject=NS(gather_draft_sampled=gather,RejectionSampler=RejectionSampler)
+        modules={'vllm.v1.worker.gpu.spec_decode.rejection_sampler':reject,'vllm.v1.worker.gpu.input_batch':NS(get_num_sampled_and_rejected=sampled),'vllm.v1.worker.gpu.sample.output':NS(SamplerOutput=SamplerOutput)}
+        with patch.dict(sys.modules,modules):
+            self.assertIsNone(speculative_api_issue())
+            reject.gather_draft_sampled=lambda a,b:None
+            self.assertIn('incompatible',speculative_api_issue())
+
+    def test_bypass_reason_logged_once_and_counted_in_rows(self):
+        from lighthead.integration.vllm.speculative import log_spec_bypass
+        counts={}
+        with patch('builtins.print') as emit:
+            log_spec_bypass(counts,'target',24,'unqualified M')
+            log_spec_bypass(counts,'target',24,'unqualified M')
+            emit.assert_called_once()
+        self.assertEqual(counts['lighthead_speculative_target_bypass_rows'],48)
+        self.assertEqual(counts['lighthead_speculative_target_m24_bypass:unqualified M'],2)
+
     def test_target_graph_shapes_follow_speculative_decode_widths(self):
         from lighthead.integration.shape_policy import shapes
         from lighthead.integration.public_runtime import capacities, options
@@ -120,6 +212,8 @@ class SpeculativeTests(unittest.TestCase):
         self.assertTrue(verification_allowed(runner, sampler, batch, None, serving_rows(batch), {4}))
         self.assertFalse(verification_allowed(runner, sampler, batch, object(), 4, {4}))
         self.assertFalse(verification_allowed(runner, sampler, batch, None, 4, {3}))
+        from lighthead.integration.vllm.speculative import verification_issue
+        self.assertEqual(verification_issue(runner,sampler,batch,None,4,{3}),'unqualified M')
         for obj, field, value in (
             (batch, "num_draft_tokens", 0),
             (sampler, "return_sampling_mask", True),

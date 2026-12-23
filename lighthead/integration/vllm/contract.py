@@ -139,8 +139,15 @@ def projection_issues(model,hf,lm,lp,*,shape,vocab,tp,model_dtype,allowed_dtypes
     return issues
 
 
-def model_state_ok(state,hf, *, performance=False):
+def model_state_ok(state,hf, *, performance=False, speculative=False):
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+    if speculative:
+        # The adapter replaces sampling only; keep hybrid KV/cache handling
+        # in vLLM. Require the exact inherited projection and one bonus token,
+        # not the concrete DefaultModelState class.
+        return (isinstance(state,DefaultModelState)
+                and type(state).compute_sample_logits is DefaultModelState.compute_sample_logits
+                and getattr(state,'num_new_sampled_tokens_per_step',None)==1)
     if type(state) is DefaultModelState:return True
     if performance:
         return (callable(getattr(state,'compute_sample_logits',None))

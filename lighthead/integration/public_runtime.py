@@ -285,7 +285,7 @@ def final_norm(model,hf=None, *, performance=False):
     return w
 
 
-def eligible_runner(runner, verification=True, *, model_config=None, validate_model=True, require_vocab_alignment=True, performance=False):
+def eligible_runner(runner, verification=True, *, model_config=None, validate_model=True, require_vocab_alignment=True, performance=False, layout_performance=None):
     """Keep serving settings; the decode guard handles actual eligible steps."""
     from lighthead.integration.vllm.contract import validate_config
     import torch
@@ -303,7 +303,7 @@ def eligible_runner(runner, verification=True, *, model_config=None, validate_mo
                     and (not performance or os.getenv('LIGHTHEAD_PRESERVE_MATMUL_PRECISION')=='1')):return 'BF16 reduced-precision reduction incompatible with RN assumptions',None
         if not verification and getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',False):return 'FP16 accumulation incompatible with RN assumptions',None
         if validate_model:
-            validate_config(model_config.hf_config.to_dict(),require_vocab_alignment=require_vocab_alignment,performance=performance)
+            validate_config(model_config.hf_config.to_dict(),require_vocab_alignment=require_vocab_alignment,performance=performance if layout_performance is None else layout_performance)
         m=int(sc.max_num_seqs)
         if m<1:raise ValueError('invalid max_num_seqs')
         return None,m
@@ -369,8 +369,9 @@ def register():
         spec = getattr(self, 'speculative_config', None)
         policy=execution_mode(os.getenv('LIGHTHEAD_MODE'))
         os.environ['LIGHTHEAD_MODE']=policy
-        relaxed=policy=='performance' and spec is None and os.getenv('LIGHTHEAD_DEV_FULL_AUDIT')!='1'
-        reason=version_issue(vllm.__version__,relaxed=relaxed)
+        compatible=policy=='performance' and os.getenv('LIGHTHEAD_DEV_FULL_AUDIT')!='1'
+        relaxed=compatible and spec is None
+        reason=version_issue(vllm.__version__,relaxed=compatible)
         if reason:
             reject(reason);return original(self,*a,**kw)
         if policy=='strict' and (tp>1 or spec is not None) and not developer:
@@ -380,7 +381,7 @@ def register():
             reject('unsupported TP/PP');return original(self,*a,**kw)
         reason,c=eligible_runner(self,verification=developer,
                                  require_vocab_alignment=not (tp>1 and spec is not None and not developer),
-                                 performance=relaxed)
+                                 performance=relaxed,layout_performance=compatible)
         if tp>1:
             import torch,torch.distributed as dist
             query,_=serving_query_defaults(tp,performance=relaxed,speculative=spec is not None,diagnostic=developer)
@@ -398,7 +399,7 @@ def register():
                 if draft_enabled(spec):
                     draft_reason, draft_limit = eligible_runner(
                         self, verification=False, model_config=spec.draft_model_config,
-                        validate_model=spec.method == 'draft_model',
+                        validate_model=spec.method == 'draft_model',layout_performance=compatible,
                     )
                     if draft_reason is None:
                         reason, c = None, draft_limit

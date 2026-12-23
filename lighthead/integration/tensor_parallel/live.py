@@ -54,7 +54,7 @@ def install(runtime_config):
     from lighthead.integration.vllm.shard import build_shard_head
     from lighthead.integration.vllm.live import fingerprint
     from lighthead.integration.vllm.contract import validate_config,head_model,model_state_ok,model_class_issue,projection_issues,class_name,GEMMA4_TYPES,QWEN4_TYPES
-    from lighthead.integration.vllm.speculative import verification_allowed
+    from lighthead.integration.vllm.speculative import verification_issue,speculative_api_issue,log_spec_bypass
     from lighthead.integration.vllm.greedy_target import sample_target
     from .path import LocalPath
     from .sampler import DeferredSampler
@@ -66,12 +66,14 @@ def install(runtime_config):
     dynamic=bool(cfg.get('serving_dynamic'))
     mixed_prefill=fixed_mixed_prefill_enabled(cfg)
     pad_m=bool(mode=='speed' and cfg.get('pad_m') and cfg.get('execution_mode')=='performance')
-    from lighthead.integration.runtime_compat import relaxed_runtime,version_issue,configure_reference_sampler,runner_api_issue,bf16_enabled
+    from lighthead.integration.runtime_compat import relaxed_runtime,performance_compatibility,version_issue,configure_reference_sampler,runner_api_issue,bf16_enabled
     relaxed=relaxed_runtime(cfg)
-    issue=version_issue(vllm.__version__,relaxed=relaxed)
+    compatible=performance_compatibility(cfg)
+    issue=version_issue(vllm.__version__,relaxed=compatible)
     if issue:raise RuntimeError(issue)
     if mode not in ('stock','speed') or not cfg['assume_native_rn'] or not cfg['assume_humming_rn']:raise RuntimeError('LightHead TP2 requires explicit RN assumptions')
-    check_native(strict=not relaxed);native=fmod.apply_top_k_top_p_pytorch
+    if not cfg.get('speculative_runtime'):check_native(strict=not relaxed)
+    native=fmod.apply_top_k_top_p_pytorch
     old_runner=GPUModelRunner.sample;old_sample=mod.Sampler.sample;old_load=GPUModelRunner.load_model;old_execute=GPUModelRunner.execute_model;old_apply=LogitsProcessor._apply_head
     issue=runner_api_issue(GPUModelRunner,mod.Sampler)
     if issue:raise RuntimeError(f'LightHead incompatible vLLM {vllm.__version__}: {issue}')
@@ -152,16 +154,20 @@ def install(runtime_config):
             if (has_spec or tp>2) and self.model_config.hf_config.model_type in GEMMA4_TYPES+QWEN4_TYPES:
                 raise RuntimeError('Gemma4/Qwen3.8/Qwen4 sharded acceleration requires ordinary TP2 sampling')
             if (has_spec or tp>2) and not spec_target:
-                raise RuntimeError('sharded speculative target requires standard rejection, fixed draft allocation and unsharded sampling')
+                from lighthead.integration.vllm.speculative import target_configuration_issue
+                raise RuntimeError('sharded speculative target: '+(target_configuration_issue(self,spec,RejectionSampler) or 'requires dynamic serving'))
             model=self.model;hf=self.model_config.hf_config
-            issue=model_class_issue(model,hf,require_vocab_alignment=not spec_target,performance=relaxed and not spec_target)
+            issue=model_class_issue(model,hf,require_vocab_alignment=not spec_target,performance=compatible)
             if issue is not None:raise RuntimeError('unsupported sharded model family: '+issue)
-            model=head_model(model,hf,performance=relaxed and not spec_target);lm=model.lm_head;lp=model.logits_processor;w=getattr(lm,'weight',None)
+            model=head_model(model,hf,performance=compatible);lm=model.lm_head;lp=model.logits_processor;w=getattr(lm,'weight',None)
             if w is None:raise RuntimeError('missing floating LM head weight')
             if not callable(getattr(getattr(lm,'quant_method',None),'apply',None)):
                 raise RuntimeError('TP2 requires a callable local LM head quant_method.apply')
             if spec_target:
-                n,d=validate_config(hf.to_dict(),require_vocab_alignment=False)
+                reason=speculative_api_issue()
+                if reason:raise RuntimeError(reason)
+                n,d=validate_config(hf.to_dict(),require_vocab_alignment=False,performance=compatible)
+                if d%256:raise RuntimeError('speculative head requires 256-aligned hidden size')
                 stride=int(lm.num_embeddings_per_partition)
                 start,end=shard_range(n,stride,tp,rank)
             else:
@@ -174,7 +180,7 @@ def install(runtime_config):
                            and (isinstance(lp,LogitsProcessor) if relaxed else type(lp) is LogitsProcessor) and query_fallback)
             issues=projection_issues(model,hf,lm,lp,shape=(stride,d),vocab=n,tp=tp,
                 model_dtype=self.model_config.dtype,allowed_dtypes=(torch.float16,torch.bfloat16) if native16 else (torch.float16,),
-                quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),allow_softcap=gemma_softcap,performance=relaxed and not spec_target)
+                quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),allow_softcap=gemma_softcap,performance=compatible)
             if d%256 and not progressive:issues.append('non-256 hidden size requires ordinary progressive screening')
             if new_model and not native16 and not relaxed:issues.append('new model TP2 requires ordinary public three-stage progressive full_gather_graph')
             if not relaxed and hf.model_type in GEMMA4_TYPES and getattr(lp,'soft_cap',None) is not None and not gemma_softcap:
@@ -184,7 +190,7 @@ def install(runtime_config):
                 if (not native16 or not query_fallback or seed_mode!='native' or not bf16_enabled(performance=relaxed)
                     or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w)):
                     issues.append('BF16 TP2 requires experimental BF16, native seed, query fallback, bounded temperature and supported weight domain')
-            if not (type(self.model_state) is DefaultModelState if spec_target else model_state_ok(self.model_state,hf,performance=relaxed)):
+            if not (model_state_ok(self.model_state,hf,speculative=True) if spec_target else model_state_ok(self.model_state,hf,performance=relaxed)):
                 issues.append(f'unsupported model_state={class_name(self.model_state)}')
             if type(self.sampler) is not mod.Sampler:issues.append(f'unsupported sampler={class_name(self.sampler)}')
             if getattr(self,'lora_config',None) is not None:issues.append('LoRA active')
@@ -238,7 +244,7 @@ def install(runtime_config):
         shape_ms=list(startup_shapes)
         real_w=w[:s] if s!=stride else w
         if not cfg.get('tp2_assets_override'):
-            wh=digest(w);file,asset=asset_for(real_w,final_norm(model,hf,performance=relaxed),digest(real_w) if s!=stride else wh,cfg['asset_cache']);r=dict(weight=wh,sha256=sha(file))
+            wh=digest(w);file,asset=asset_for(real_w,final_norm(model,hf,performance=compatible),digest(real_w) if s!=stride else wh,cfg['asset_cache']);r=dict(weight=wh,sha256=sha(file))
         else:
             assets=Path(cfg['tp2_assets_override']);man=json.loads((assets/'manifest.json').read_text());r=man['assets'][str(rank)];file=assets/r['file'];wh=digest(w)
             if not man.get('complete') or man['n']!=n or man['d']!=d or r['weight']!=wh or r['sha256']!=sha(file):raise RuntimeError('rank-specific asset mismatch')
@@ -256,6 +262,8 @@ def install(runtime_config):
         if spec_target:key['vocab_shard']=[start,end,stride]
         # Canonical JSON normalizes any tuples before evidence comparison.
         if not spec_target:key['collective_graph_contract']=dict(nccl=str(torch.cuda.nccl.version()),backend='dedicated_nccl_group',environment={k:v for k,v in os.environ.items() if k.startswith(('NCCL_','TORCH_NCCL_'))})
+        signature_fallback=bool(compatible and mode=='speed')
+        key['allow_signature_fallback']=signature_fallback
         key=json.loads(json.dumps(key,sort_keys=True));state['key']=key
         seed_rows_by_shape={}
         if spec_target:
@@ -266,7 +274,7 @@ def install(runtime_config):
             }
         seed_requirements={m:rows*cfg['seed_count'] for m,rows in seed_rows_by_shape.items()}
         snapshot('qualification_start')
-        prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],cfg['workspace_mib']*1024**2,cfg['full_algos'],seed_requirements=seed_requirements)
+        prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],cfg['workspace_mib']*1024**2,cfg['full_algos'],seed_requirements=seed_requirements,allow_signature_fallback=signature_fallback)
         snapshot('qualification_end',fresh_ms=sorted(prepared))
         # Screen real rows only. Native descriptors above still qualify against
         # vLLM's original local GEMM width, including physical padding.
@@ -311,7 +319,7 @@ def install(runtime_config):
                 valid_capacity=all(c in grid for c in requested)
             if not valid_capacity:raise RuntimeError('public capacity outside actual shard geometry')
             required=seed_requirements.get(m)
-            b,q,caps,hit,_=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],stock,cfg['workspace_mib']*1024**2,cfg['full_algos'],cap_request,prepared=prepared,scratch=scratch,seed_required=required)
+            b,q,caps,hit,_=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],stock,cfg['workspace_mib']*1024**2,cfg['full_algos'],cap_request,prepared=prepared,scratch=scratch,seed_required=required,allow_signature_fallback=signature_fallback)
             # Agree before any rank constructs a graph for this shape.
             if agree(cap_request in caps and any(c>=(m*cfg['seed_count'] if required is None else required) for c in caps),w.device)!=tp:
                 if b is not None:b.close()
@@ -442,12 +450,15 @@ def install(runtime_config):
         if mixed:state['counts'][f'mixed_prefill_seen_m{m}']+=1
         verification=state['verification']
         if verification is not None:
-            if verification_allowed(self,self.sampler,ib,grammar_output,m,verification.paths,
-                                    target_vocab=verification.vocab):
+            reason=verification_issue(self,self.sampler,ib,grammar_output,m,verification.paths,target_vocab=verification.vocab)
+            if reason is None:
                 tokens = verification.project(hidden_states[ib.logits_indices])
                 if tokens is not None:
                     result = sample_target(tokens,ib,self.sampler,self.rejection_sampler.num_speculative_steps)
                     return result,result.num_sampled,result.num_rejected
+            elif state['rank']==0:log_spec_bypass(state['counts'],'target',m,reason,prefix=f"TP{state['meta']['tp']}")
+            return old_runner(self,hidden_states,ib,grammar_output)
+        if cfg.get('speculative_runtime'):
             return old_runner(self,hidden_states,ib,grammar_output)
         bucket=state['dispatch'].get(m);p=state['paths'].get(bucket);h=hidden_states;s=self.sampler
         # Sampling rows before vLLM's batch sharder are replicated across TP ranks.

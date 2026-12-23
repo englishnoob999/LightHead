@@ -32,6 +32,12 @@ def candidate_argmax(Keys, Values, Targets, Tokens, Bad, N:tl.constexpr,
         tl.store(Tokens + row * 3 + 2, winner)
 
 
+@tr.jit
+def count_greedy_route(Route,Counts):
+    route=tl.load(Route)
+    tl.atomic_add(Counts+route,1,sem='relaxed')
+
+
 class DynamicServingPath(DynamicCapacityPath):
     def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False):
         if not dynamic:raise ValueError("dynamic serving only")
@@ -88,7 +94,9 @@ class DynamicServingPath(DynamicCapacityPath):
         x=self.x;h=self.head;m=self.m;n=self.n;dev=x.device;capmax=self.capmax
         if self.rowwise_target:
             self.state = h.candidates_dynamic(x, self.seed_cap, self.seed_count, rowwise=True)
-            return execute_rowwise_target(self, if_body, self.state)
+            tokens=execute_rowwise_target(self, if_body, self.state)
+            count_greedy_route[(1,)](self.route,self.route_counts,num_warps=1)
+            return tokens
         samp = None if self.greedy_logits else self.sampler
         # Greedy paths use the fixed K=1 on the head and need no large-K branch.
         runtime_k = None if self.greedy_logits else samp.K
@@ -155,11 +163,10 @@ class DynamicServingPath(DynamicCapacityPath):
                 self.y.copy_(full_linear(x,h.w))
             self.route.zero_();self.used_capacity.zero_()
         flag=torch.empty((),device=dev,dtype=torch.bool);fallback_flag[(1,)](self.route,bad,flag,num_warps=1);if_body(flag,fallback)
-        if self.draft_targets is not None:
-            return self.draft_tokens
-        if self.greedy_target:
-            return self.target_tokens
         if self.greedy_logits:
+            count_greedy_route[(1,)](self.route,self.route_counts,num_warps=1)
+            if self.draft_targets is not None:return self.draft_tokens
+            if self.greedy_target:return self.target_tokens
             return self.y
         head_good=self.route==1
         if len(self.active_caps)==1:

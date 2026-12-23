@@ -9,10 +9,19 @@ _rejection=None
 REFERENCE_EXTENSION='lighthead.integration.runtime_compat.StockReferenceWorkerExtension'
 
 
-def relaxed_runtime(cfg):
+def performance_compatibility(cfg):
+    # API/projection compatibility is independent of the sampling algorithm.
+    # Keep strict/audit release contracts; performance (including greedy spec)
+    # qualifies the installed APIs instead of rejecting a release number.
     return bool(cfg.get('public_startup') and cfg.get('execution_mode')=='performance'
                 and cfg.get('mode') in ('stock','speed')
-                and not cfg.get('dev_full_audit') and not cfg.get('speculative_runtime'))
+                and not cfg.get('dev_full_audit'))
+
+
+def relaxed_runtime(cfg):
+    # Ordinary-only numerical/layout features (BF16, padding, softcap, etc.)
+    # still need their own speculative implementations.
+    return performance_compatibility(cfg) and not cfg.get('speculative_runtime')
 
 
 def bf16_enabled(*,performance=False):

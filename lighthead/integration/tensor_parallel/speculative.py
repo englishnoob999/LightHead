@@ -3,10 +3,8 @@ from lighthead.integration.shape_policy import MAX_SPEC_M, MAX_SPEC_SEED_UNION
 
 
 def target_supported(runner, spec, rejection_sampler_type):
-    return (spec is not None and spec.rejection_sample_method == 'standard'
-            and not spec.enable_adaptive_verification
-            and type(runner.rejection_sampler) is rejection_sampler_type
-            and runner.batch_sharder is None)
+    from lighthead.integration.vllm.speculative import target_configuration_issue
+    return target_configuration_issue(runner,spec,rejection_sampler_type) is None
 
 
 def shard_range(vocab, padded_shard, tp, rank):
@@ -89,6 +87,8 @@ class DistributedGreedyProjection:
         token = merge_winners(self.gather(packet, dim=-1), self.vocab, self.padded_shard, self.tp)
         if token is None:
             self.counts['spec_target_fallback'] += 1
+            if self.counts['spec_target_fallback']==1 and path.rank==0:
+                print(f'[LightHead] TP{self.tp} speculative target collective fallback M={path.m}',flush=True)
             return None
         self.counts['spec_target_accelerated'] += 1
         if self.counts['spec_target_accelerated'] == 1 and path.rank == 0:

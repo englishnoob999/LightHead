@@ -27,8 +27,7 @@ reviewed model classes and startup checks.
 ## Requirements for other models
 
 Ordinary performance mode checks the actual loaded head and vLLM runner API,
-so an unlisted model family may qualify. Strict, legacy audit and speculative
-paths use the reviewed-family and vLLM 0.34.0 contracts. The ordinary path
+so an unlisted model family may qualify. Strict and legacy audit paths use the reviewed-family and vLLM 0.34.0 contracts. Greedy speculative performance mode checks the installed sampling API and compatible model-state projection, including hybrid states that inherit the default projection. The ordinary path
 requires:
 
 - An effective floating FP16/BF16 head with contiguous original weights and
