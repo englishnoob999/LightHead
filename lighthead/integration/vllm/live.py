@@ -449,7 +449,8 @@ def install(runtime_config):
             if w.dtype==torch.bfloat16:
                 print(f'[LightHead] Stock only: BF16 metadata rejected: {e}',flush=True);return None
             raise
-        h.sample_k=opt['k'];h.softcap=softcap;h.sparse_initial_store=not full_audit;del asset
+        h.sample_k=opt['k'];h.softcap=softcap;h.configure_initial_screening(not full_audit);del asset
+        print(f'[LightHead] two-stage initial bounds enabled={h.initial_rnorm is not None}',flush=True)
         if metadata_guard is not None:
             metadata_guard.checkpoint('complete',force=True,report=True)
             plugin.LOADED['lighthead_runtime']['metadata_memory']=metadata_guard.summary()

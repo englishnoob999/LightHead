@@ -1,6 +1,6 @@
 import unittest,struct,random,math
 from fractions import Fraction as F
-from .mathbound import f32_up,gamma_up,acc_bound,half_rn_exact
+from .mathbound import f32_up,gamma_up,acc_bound,half_rn_exact,upward_dot_allowance
 
 def rn32(x):return struct.unpack('<f',struct.pack('<f',float(x)))[0]
 def rn16(x):return struct.unpack('<e',struct.pack('<e',float(x)))[0]
@@ -20,6 +20,29 @@ class Test(unittest.TestCase):
     def test_gamma(self):
         for d in [1,128,4096,8192,65536]:
             t=2*d+2;q=F(t,2**24-t);self.assertGreaterEqual(F(acc_bound(d)),q)
+    def test_upward_dot_allowance(self):
+        rng=random.Random(2319)
+        for g in (1,2,4,16,64,128):
+            factor,slack=map(F,upward_dot_allowance(g))
+            self.assertGreaterEqual(factor,(1+F(1,2**23))**g)
+            self.assertGreaterEqual(slack,F(2*g-1,2**149)*factor)
+            vectors=[([2.**-80]*g,[2.**-80]*g),
+                     ([1.]*g,[1.]*g)]
+            for _ in range(15):
+                x=[rn32(rng.random()*2.**rng.randrange(-80,20)) for _ in range(g)]
+                y=[rn32(rng.random()*2.**rng.randrange(-80,20)) for _ in range(g)]
+                vectors.append((x,y))
+            for x,y in vectors:
+                total=F(0)
+                for a,b in zip(x,y):
+                    total=F(f32_up(total+F(f32_up(F(a)*F(b)))))
+                # Compare squared rational quantities instead of introducing
+                # an approximate sqrt in the proof test.
+                remaining=max(F(0),total-slack)
+                norm_x=sum(F(v)**2 for v in x)
+                norm_y=sum(F(v)**2 for v in y)
+                self.assertLessEqual(remaining**2,factor**2*norm_x*norm_y)
+
     def test_gamma64(self):self.assertGreaterEqual(F(gamma_up(8194,53)),F(8194,2**53-8194))
     def test_directed_signed(self):
         for q in [F(1)+F(1,2**26),-F(1)-F(1,2**26),F(1,2**48),F(0),F(1,3)]:self.assertLessEqual(F(down(q)),q);self.assertGreaterEqual(F(up(q)),q)

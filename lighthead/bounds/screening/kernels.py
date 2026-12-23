@@ -2,30 +2,34 @@
 import triton as tr
 import triton.language as tl
 from lighthead.bounds.directed.kernels import inverse_cell,au, ad, mu, md, finite
+from .two_stage import initial_endpoints
 
 @tr.jit
-def initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,SM,T,Ids,Count,Bad,N:tl.constexpr,NG:tl.constexpr,G:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,DIRECT:tl.constexpr,ROW_BAD:tl.constexpr=False,Live=None,PRUNE:tl.constexpr=False,STORE_CENTER:tl.constexpr=True,ActualM=None,PAD_LO:tl.constexpr=False,SEED_MASK_ONLY:tl.constexpr=False,SPARSE_STORE:tl.constexpr=False,FullStore=None):
+def initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,SM,T,Ids,Count,Bad,N:tl.constexpr,NG:tl.constexpr,G:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,DIRECT:tl.constexpr,ROW_BAD:tl.constexpr=False,Live=None,PRUNE:tl.constexpr=False,STORE_CENTER:tl.constexpr=True,ActualM=None,PAD_LO:tl.constexpr=False,SEED_MASK_ONLY:tl.constexpr=False,SPARSE_STORE:tl.constexpr=False,FullStore=None,RNorm=None,ANorm=None,FACTOR:tl.constexpr=1.,SLACK:tl.constexpr=0.,CheapCount=None):
     t=tl.program_id(1); i=tl.program_id(0)*B+tl.arange(0,B); g=tl.arange(0,G); p=t*N+i
     row_active=True
     if ActualM is not None:row_active=t<tl.load(ActualM)
     if row_active:
         c=tl.load(C+p,i<N,0).to(tl.float32);qn=tl.load(QN+i,i<N,0);wn=tl.load(WN+i,i<N,0)
         hn=tl.load(HN+t);a=tl.load(A+t*NG+g,g<NG,0)
-        r=tl.load(R+i[:,None]*NG+g[None,:],(i[:,None]<N)&(g[None,:]<NG),0)
         # FP16 RN output inverse-cell radius <= |c|*2^-10 + 2^-25.
         e=au(mu(mu(hn,qn),ACC),inverse_cell(c,C.dtype.element_ty))
         if DIRECT:
             zl=tl.load(ZL+p,i<N,0);zh=tl.load(ZH+p,i<N,0)
         else:
             zl=ad(c,-e);zh=au(c,e)
-        rad=tl.reduce(mu(r,a[None,:]),1,au);stock=mu(mu(hn,wn),ACC);total=au(rad,stock)
+        stock=mu(mu(hn,wn),ACC)
         DT:tl.constexpr=tl.bfloat16 if C.dtype.element_ty==tl.bfloat16 else tl.float16
-        lo=ad(zl,-total).to(DT,fp_downcast_rounding="rtne").to(tl.float32);hi=au(zh,total).to(DT,fp_downcast_rounding="rtne").to(tl.float32)
-        ok=finite(zl)&finite(zh)&finite(lo)&finite(hi)&(lo<=hi)
-        if tl.sum(((i<N)&~ok).to(tl.int32),0)>0:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
-        # Strict initial interval is identical to directed bounds. Emit each nonseed row once.
         seed=tl.load(SM+p,i<N,1).to(tl.int1)
-        keep=(i<N)&~seed&((hi>=tl.load(T+t))|~ok)
+        threshold=tl.load(T+t)
+        if SPARSE_STORE and SEED_MASK_ONLY:
+            lo,hi,ok=initial_endpoints(R,a,t,i,g,zl,zh,stock,seed,threshold,N,NG,DT,
+                                       RNorm,ANorm,FACTOR,SLACK,FullStore,CheapCount)
+        else:
+            lo,hi,ok=initial_endpoints(R,a,t,i,g,zl,zh,stock,seed,threshold,N,NG,DT)
+        if tl.sum(((i<N)&~ok).to(tl.int32),0)>0:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
+        # Strict cutoff: ties always enter the complete candidate list.
+        keep=(i<N)&~seed&((hi>=threshold)|~ok)
         if PRUNE:
             # A finite upper endpoint strictly below the threshold cannot survive
             # later interval intersections. Seeds and inconclusive lanes stay live.
