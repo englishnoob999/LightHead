@@ -74,5 +74,7 @@ def validate_sampling_projection(stock,sparse,k):
     def filt(z):
         z=z.float()
         apply_temperature(z,mapping,temps)
-        return apply_top_k_top_p(z,ks,ps,has_topp_only_rows=False)
+        # Older vLLM builds do not expose the optional top-p-only hint.
+        # Its default is valid for finite top-k too, so use the shared ABI.
+        return apply_top_k_top_p(z,ks,ps)
     return torch.equal(filt(stock),filt(sparse))
