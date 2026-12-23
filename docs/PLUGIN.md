@@ -84,6 +84,21 @@ Large-K re-emission and dense diagnostic/audit paths retain complete
 interval stores. Set `LIGHTHEAD_INITIAL_BOUNDS_DENSE=1` to compare only
 this optimization against the previous dense-store path.
 
+For the live sparse screening path at captured M>=16, residual group norm
+metadata and per-query activation group norms can be quantized upward to
+nonnegative INT8 with binary power-of-two row scales. A tiled INT8 Tensor
+Core dot uses exact INT32 accumulation; padded K<=1024 keeps its conversion
+to FP32 exact. Directed rescaling and a rational rounding allowance bound
+the original upward FP32 group dot. The wider initial interval can admit
+extra candidates, but cannot exclude any previously eligible candidate.
+The tiled kernel fuses interval evaluation, sparse bound stores and
+candidate-list emission. The original full-precision initial scan is
+retained for small M, dense audits, dynamic large-K re-emission, and the
+separate fused split-INT8 experimental variant. Model weights, logits and
+final sampling are unchanged. Set `LIGHTHEAD_NORM_INT8=0` before startup
+for an A/B comparison against the original FP32 group-dot kernel.
+Speculative timing additionally reports initial and terminal candidates per row.
+
 
 ## Performance and strict modes
 

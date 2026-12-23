@@ -55,6 +55,14 @@ class SpecTimingProbe:
                           stock_reject_us=e['stock_head'].elapsed_time(e['stock_end'])*1000)
             timer=getattr(self.path,'spec_timing',None)
             if timer is not None:values.update(timer.spans())
+            # Candidate inflation matters for the initial norm quantization
+            # experiment. These diagnostic reductions occur only after the
+            # paired timing events have completed; never on normal replay.
+            state=getattr(self.path,'state',None)
+            if state is not None:
+                for key in ('initial','terminal'):
+                    if key in state:
+                        values[key+'_candidates_per_row']=float(state[key][:self.m].float().mean().item())
         self.profiler.add(self.role,self.m,self.path.m,values,matched)
 
     def target(self,runner,batch,hidden,result):

@@ -18,6 +18,17 @@ def gamma_up(n, precision=24):
     if n<0 or n*u>=1: raise ValueError('invalid operation count')
     return f32_up(n*u/(1-n*u))
 
+def upward_dot_allowance(g):
+    """Enclose any FP32 RP nonnegative dot with g lanes, including subnormals."""
+    if not 1<=g<=65536:raise ValueError('invalid group count')
+    # Each finite RP operation is <= (1+2^-23)*x+2^-149.
+    # One multiplication and at most g-1 additions lie on any path.
+    # (1+u)^g <= 1/(1-g*u); sum at most 2g-1 absolute errors.
+    factor=f32_up(1/(1-g*Fraction(1,2**23)))
+    # A normal absolute constant conservatively covers subnormal errors.
+    slack=f32_up(Fraction(2*g-1,2**126)*Fraction(factor))
+    return factor,slack
+
 def acc_bound(d):
     # Model: at most 2d+2 rounded FP32 operations on a product-to-output path.
     # Includes separately rounded multiplication and addition; excludes extra

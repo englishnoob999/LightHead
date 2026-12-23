@@ -1,6 +1,6 @@
 import unittest,struct,random,math
 from fractions import Fraction as F
-from .mathbound import f32_up,gamma_up,acc_bound,half_rn_exact
+from .mathbound import f32_up,gamma_up,acc_bound,half_rn_exact,upward_dot_allowance
 
 def rn32(x):return struct.unpack('<f',struct.pack('<f',float(x)))[0]
 def rn16(x):return struct.unpack('<e',struct.pack('<e',float(x)))[0]
@@ -20,6 +20,30 @@ class Test(unittest.TestCase):
     def test_gamma(self):
         for d in [1,128,4096,8192,65536]:
             t=2*d+2;q=F(t,2**24-t);self.assertGreaterEqual(F(acc_bound(d)),q)
+    def test_int8_norm_upper_dot(self):
+        rng=random.Random(542)
+        def quantize(x):
+            peak=max(x)
+            if not peak:return [0]*len(x),F(1)
+            exp=math.frexp(float(peak))[1]-1
+            scale=max(F(2)**(exp-6),F(1,2**126))
+            if peak>127*scale:scale*=2
+            codes=[math.ceil(v/scale) for v in x]
+            self.assertTrue(all(0<=c<=127 and c*scale>=v for c,v in zip(codes,x)))
+            return codes,scale
+        for g in (1,3,16,32,64,128,1024):
+            factor,slack=map(F,upward_dot_allowance(1<<(g-1).bit_length()))
+            for _ in range(4):
+                x=[F(rn32(rng.random()*2.**rng.randrange(-80,20))) for _ in range(g)]
+                y=[F(rn32(rng.random()*2.**rng.randrange(-80,20))) for _ in range(g)]
+                qx,sx=quantize(x);qy,sy=quantize(y)
+                dot=sum(a*b for a,b in zip(qx,qy))
+                self.assertLess(dot,2**24)
+                old=F(0)
+                for a,b in zip(x,y):
+                    old=F(f32_up(old+F(f32_up(a*b))))
+                self.assertGreaterEqual(sx*sy*dot*factor+slack,old)
+
     def test_gamma64(self):self.assertGreaterEqual(F(gamma_up(8194,53)),F(8194,2**53-8194))
     def test_directed_signed(self):
         for q in [F(1)+F(1,2**26),-F(1)-F(1,2**26),F(1,2**48),F(0),F(1,3)]:self.assertLessEqual(F(down(q)),q);self.assertGreaterEqual(F(up(q)),q)

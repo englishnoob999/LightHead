@@ -31,6 +31,31 @@ class NativeRescoreHead(ProgressiveResidualHead):
         else:
             super().__init__(w,asset,variant,group,grid,iters,ctas,base_mode,pipeline,warps,seed_tile,initial_capacity,seed_backend,memory_guard=memory_guard)
 
+    def configure_initial_norms(self,serving):
+        """Precompute immutable quantized norm metadata only for live serving."""
+        import os
+        self.sparse_initial_store=bool(serving)
+        self.norm_int8_metadata=None
+        if (sparse_initial_write_enabled(sparse_mask_enabled(),serving)
+                and os.getenv('LIGHTHEAD_NORM_INT8','1')!='0'
+                and getattr(self,'split_mode','split')=='split'
+                and self.ng<=1024 and torch.cuda.get_device_capability(self.w.device)>=(7,5)):
+            from lighthead.bounds.screening.norm_int8 import quantize_norms
+            q,s=quantize_norms(self.r0)
+            # Real metadata is nonnegative and finite. Fail closed to the
+            # original path if the quantization geometry is not usable.
+            if bool((s>0).all().item()):self.norm_int8_metadata=(q,s)
+
+    def norm_int8_active(self,m,sparse_store):
+        return bool(sparse_store and m>=16 and getattr(self,'norm_int8_metadata',None) is not None)
+
+    def emit_initial_norm_int8(self,y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,
+                                *,rowwise,direct_int8,actual_m,pad_lo=False):
+        from lighthead.bounds.screening.norm_int8 import emit_norm_int8
+        rq,rs=self.norm_int8_metadata
+        emit_norm_int8(y,self.qn,self.wn,hn,an,rq,rs,zl,zh,lo,hi,sm,t,src,ct,bad,mask,self.acc,
+                       rowwise=rowwise,store_center=not direct_int8,actual_m=actual_m,pad_lo=pad_lo)
+
     def bind_native(self,backend):
         if not hasattr(self,'_native_by_m'):self._native_by_m={}
         if backend.m in self._native_by_m:raise RuntimeError('duplicate native plan')
@@ -175,7 +200,11 @@ class NativeRescoreHead(ProgressiveResidualHead):
         sparse=sparse_mask_enabled(snapshots)
         sparse_store=sparse_initial_write_enabled(sparse,getattr(self,'sparse_initial_store',False))
         mask=self.dense_mask('mask',m,n,dev) if prune_bounds or sparse else None
-        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,False,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,num_warps=4,enable_fp_fusion=False)
+        if self.norm_int8_active(m,sparse_store):
+            self.emit_initial_norm_int8(y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,
+                                       rowwise=False,direct_int8=direct_int8,actual_m=actual_m)
+        else:
+            initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,False,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,num_warps=4,enable_fp_fusion=False)
         initial=ct if direct_int8 else ct.clone();stages=[]
         if profile:profile.mark('initial_end')
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
@@ -307,7 +336,24 @@ class NativeRescoreHead(ProgressiveResidualHead):
         # through the full-vocabulary order statistic. Reuse its existing
         # GPU predicate to retain the dense initial stores on those replays.
         large_k_needed=(runtime_k>seed_count).any() if runtime_k is not None and not rowwise else None
-        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,rowwise,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,PAD_LO=runtime_k is not None,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,FullStore=large_k_needed if sparse_store else None,num_warps=4,enable_fp_fusion=False)
+        def original_initial():
+            initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,rowwise,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,PAD_LO=runtime_k is not None,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,FullStore=large_k_needed if sparse_store else None,num_warps=4,enable_fp_fusion=False)
+        if self.norm_int8_active(m,sparse_store):
+            def integer_initial():
+                self.emit_initial_norm_int8(y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,
+                    rowwise=rowwise,direct_int8=direct_int8,actual_m=actual_m,pad_lo=runtime_k is not None)
+            if large_k_needed is None:
+                integer_initial()
+            else:
+                # Large-K re-emission consumes complete, original bounds.
+                # Both conditional bodies can execute during eager warmup.
+                if_body(~large_k_needed,integer_initial)
+                def dense_initial():
+                    ct.zero_()
+                    original_initial()
+                if_body(large_k_needed,dense_initial)
+        else:
+            original_initial()
         if runtime_k is not None and not rowwise:
             if if_body is None or not seed_count<=max_k<=n:raise ValueError('dynamic candidate geometry')
             from lighthead.bounds.screening.kernels import reemit_large
