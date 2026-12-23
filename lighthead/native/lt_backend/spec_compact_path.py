@@ -27,6 +27,9 @@ def init_compact(path,x):
     path.spec_token=torch.full((m,),-1,device=dev,dtype=torch.int64)
     path.spec_certain=torch.zeros(m,device=dev,dtype=torch.bool)
     path.spec_direct_count=torch.zeros(1,device=dev,dtype=torch.int64)
+    # Upstream Triton top-k/top-p grows process-global scratch across M.
+    # Every captured graph must own the exact tensors it borrowed.
+    path.spec_filter_buffers={}
     if path.spec_direct:
         c=min(512,max(path.active_caps))
         path.spec_direct_cap=c
@@ -96,15 +99,52 @@ def claim_compact(path,keys,raw,cap,done):
     done.logical_or_(claimed)
 
 
-def filter_dense(raw,k,p,temp):
+def native_filter_caches(native_filter):
+    """Discover Python-side scratch caches used by the installed filter."""
+    scope=getattr(native_filter,'__globals__',{})
+    impl=scope.get('apply_top_k_top_p_triton')
+    scopes=[scope,getattr(impl,'__globals__',{})]
+    seen=set()
+    for namespace in scopes:
+        for name,obj in namespace.items():
+            if (name.startswith('_') and ('CACHE' in name.upper() or 'WORKSPACE' in name.upper())
+                    and isinstance(obj,(dict,list,tuple,torch.Tensor)) and id(obj) not in seen):
+                seen.add(id(obj))
+                yield obj
+
+
+def retain_filter_workspace(owner,native_filter):
+    # vLLM's _TRITON_BUFFER_CACHE / _TRITON_SPLIT_CACHE may replace
+    # tensors when a larger shape runs. CUDA Graph records raw addresses,
+    # not Python ownership. Retain the *leaf tensors*, not only a mutable
+    # cache dictionary, so later resize/clear cannot free their storage.
+    if owner is None:return
+    refs=owner.spec_filter_buffers
+    seen=set()
+    def visit(value):
+        if id(value) in seen:return
+        seen.add(id(value))
+        if isinstance(value,torch.Tensor):
+            refs[id(value)]=value
+        elif isinstance(value,dict):
+            for child in value.values():visit(child)
+        elif isinstance(value,(list,tuple)):
+            for child in value:visit(child)
+    for cache in native_filter_caches(native_filter):visit(cache)
+
+
+def filter_dense(raw,k,p,temp,*,owner=None):
     from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
     z=raw.float()
     mapping=torch.arange(raw.shape[0],device=raw.device,dtype=torch.int32)
     apply_temperature(z,mapping,temp)
-    return apply_top_k_top_p(z,k,p)
+    retain_filter_workspace(owner,apply_top_k_top_p)
+    result=apply_top_k_top_p(z,k,p)
+    retain_filter_workspace(owner,apply_top_k_top_p)
+    return result
 
 
-def native_row_results(raw,k,p,temp,draft,seeds,pos,fp64):
+def native_row_results(raw,k,p,temp,draft,seeds,pos,fp64,*,owner=None):
     """Each row becomes a one-draft synthetic request to the upstream kernel.
 
     The second row is a dummy bonus; if accepted, only the first (draft) token
@@ -113,7 +153,7 @@ def native_row_results(raw,k,p,temp,draft,seeds,pos,fp64):
     """
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
     q=raw.shape[0];dev=raw.device
-    z=filter_dense(raw,k,p,temp)
+    z=filter_dense(raw,k,p,temp,owner=owner)
     # Avoid a second full-vocab copy where possible; the upstream API expects
     # one row per position even though the dummy bonus result is discarded.
     both=z.repeat_interleave(2,dim=0)
@@ -140,7 +180,7 @@ def _scatter_results(Ids,Count,Small,Accept,Token,OA,OT,Q:tl.constexpr,B:tl.cons
 def dense_rescue(path,raw,ids,count,small):
     accept,token=native_row_results(raw,path.spec_k[ids],path.spec_p[ids],
         path.spec_temperature[ids],path.spec_next_draft[ids],path.spec_seeds[ids],
-        path.spec_positions[ids],path.fp64)
+        path.spec_positions[ids],path.fp64,owner=path)
     q=raw.shape[0]
     _scatter_results[(1,)](ids,count,small,accept,token,path.spec_accept,path.spec_token,
         q,tr.next_power_of_2(q),num_warps=1)
@@ -148,7 +188,7 @@ def dense_rescue(path,raw,ids,count,small):
 
 def full_rescue(path,raw,done):
     accept,token=native_row_results(raw,path.spec_k,path.spec_p,path.spec_temperature,
-        path.spec_next_draft,path.spec_seeds,path.spec_positions,path.fp64)
+        path.spec_next_draft,path.spec_seeds,path.spec_positions,path.fp64,owner=path)
     path.spec_accept.copy_(torch.where(done,path.spec_accept,accept))
     path.spec_token.copy_(torch.where(done,path.spec_token,token))
 

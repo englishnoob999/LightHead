@@ -22,6 +22,40 @@ class SpecSamplingGPU(unittest.TestCase):
         self.assertEqual(p.spec_packet_keys.shape,(2,64))
         self.assertTrue(bool((p.spec_packet_keys==128).all()))
 
+    def test_native_filter_capture_workspace_lifetime(self):
+        from .spec_compact_path import filter_dense,native_filter_caches
+        from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+        m,n=4,151936
+        dev='cuda'
+        gen=torch.Generator(device=dev).manual_seed(71)
+        raw=torch.randn((m,n),device=dev,dtype=torch.float16,generator=gen)
+        k=torch.full((m,),20,device=dev,dtype=torch.int32)
+        p=torch.full((m,),.95,device=dev)
+        temp=torch.full((m,),.6,device=dev)
+        owner=SimpleNamespace(spec_filter_buffers={})
+        side=torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            expected=filter_dense(raw,k,p,temp,owner=owner)
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        if not owner.spec_filter_buffers:self.skipTest('no Python native filter scratch cache')
+        graph=torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual=filter_dense(raw,k,p,temp,owner=owner)
+        # Mimic upstream caches being grown or reset after other M captures.
+        # Retained old addresses must remain live even when cache entries go.
+        addresses={t.data_ptr() for t in owner.spec_filter_buffers.values()}
+        for cache in native_filter_caches(apply_top_k_top_p):
+            if isinstance(cache,dict):cache.clear()
+        more=raw.repeat(8,1)
+        filter_dense(more,k.repeat(8),p.repeat(8),temp.repeat(8))
+        torch.cuda.synchronize()
+        self.assertTrue(addresses.issubset({t.data_ptr() for t in owner.spec_filter_buffers.values()}))
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(actual,expected))
+
     def test_candidate_certificate_and_native_filter(self):
         from .spec_sampling import init_sampling,certify_support,validate_sampling_projection,stage_sampling
         m,n,c=2,128,8
