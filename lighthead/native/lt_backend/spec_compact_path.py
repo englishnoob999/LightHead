@@ -101,16 +101,30 @@ def claim_compact(path,keys,raw,cap,done):
 
 def native_filter_caches(native_filter):
     """Discover Python-side scratch caches used by the installed filter."""
-    scope=getattr(native_filter,'__globals__',{})
-    impl=scope.get('apply_top_k_top_p_triton')
-    scopes=[scope,getattr(impl,'__globals__',{})]
+    import types
+    root=getattr(native_filter,'__globals__',{})
+    scopes=[root]
+    scanned=set()
     seen=set()
-    for namespace in scopes:
+    # vLLM versions differ: some import the Triton function directly,
+    # others import the entire topk_topp_triton module.
+    while scopes:
+        namespace=scopes.pop()
+        if id(namespace) in scanned:continue
+        scanned.add(id(namespace))
         for name,obj in namespace.items():
-            if (name.startswith('_') and ('CACHE' in name.upper() or 'WORKSPACE' in name.upper())
+            upper=name.upper()
+            if (name.startswith('_') and any(word in upper for word in
+                    ('CACHE','WORKSPACE','BUFFER','SCRATCH','TABLE'))
                     and isinstance(obj,(dict,list,tuple,torch.Tensor)) and id(obj) not in seen):
                 seen.add(id(obj))
                 yield obj
+            module=getattr(obj,'__module__','') or ''
+            if isinstance(obj,types.ModuleType):
+                if obj.__name__.startswith('vllm.v1.sample.ops.topk_topp'):
+                    scopes.append(vars(obj))
+            elif isinstance(obj,types.FunctionType) and module.startswith('vllm.v1.sample.ops.topk_topp'):
+                scopes.append(obj.__globals__)
 
 
 def retain_filter_workspace(owner,native_filter):
