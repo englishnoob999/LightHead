@@ -160,10 +160,15 @@ def execute_rowwise_sampling(path,if_body,state):
         certify_support(path,path.spec_direct_keys,path.spec_direct_raw,union_bad,dc,
                         head_good=valid,expected_count=emitted)
         claim_compact(path,path.spec_direct_keys,path.spec_direct_raw,dc,done)
-        direct_rows=(done&~inactive).sum(dtype=torch.int64)
+        # done includes initially inactive padded rows. Count real direct
+        # claims without testing against the aliased, now-mutated inactive mask.
+        direct_rows=done.sum(dtype=torch.int64)-(m-path.spec_actual_m)
         path.spec_direct_count.add_(direct_rows)
         # Completed direct rows do not enter the Native union.
         row_bad.bitwise_or_(done.to(row_bad.dtype))
+
+    timing=getattr(path,"spec_timing",None)
+    if timing:timing.mark("direct")
 
     def compact(rows,group):
         union_compact[union_grid](mask,ids,count,union_bad,n,m,row_tile,
@@ -214,6 +219,8 @@ def execute_rowwise_sampling(path,if_body,state):
             path.used_capacity[0].fill_(capmax)
         if_body(recover[group],retry)
 
+    if timing:timing.mark("native")
     finish_dense(path,if_body,done,lambda h:F.linear(h,head.w))
+    if timing:timing.mark("dense")
     path.spec_done=done
     return path.y

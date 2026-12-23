@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified"):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -62,6 +62,10 @@ class DynamicServingPath(DynamicCapacityPath):
         self.spec_direct=bool(spec_direct and self.spec_compact and x.dtype==torch.float16)
         self.spec_direct_mode=spec_direct_mode
         if self.spec_direct_mode not in ("qualified","exact"):raise ValueError("unknown speculative direct mode")
+        self.spec_timing=None
+        if self.spec_rowwise and spec_timing:
+            from lighthead.integration.vllm.spec_timing import SpecGraphTiming
+            self.spec_timing=SpecGraphTiming(head_detail=getattr(head,"split_bits",None) is None)
         if self.spec_rowwise:
             self.spec_force_rows=torch.zeros(m,device=dev,dtype=torch.bool)
             self.spec_actual_m=torch.full((),m,device=dev,dtype=torch.int32)
@@ -138,7 +142,10 @@ class DynamicServingPath(DynamicCapacityPath):
             return tokens
         if self.spec_rowwise:
             from .spec_row_rescue import execute_rowwise_sampling
-            self.state=h.candidates_dynamic(x,self.seed_cap,self.seed_count,rowwise=True,actual_m=self.spec_actual_m)
+            if self.spec_timing:self.spec_timing.mark('start')
+            self.state=h.candidates_dynamic(x,self.seed_cap,self.seed_count,rowwise=True,actual_m=self.spec_actual_m,
+                head_events=self.spec_timing.head_events if self.spec_timing else None)
+            if self.spec_timing:self.spec_timing.mark('screen')
             logits=execute_rowwise_sampling(self,if_body,self.state)
             count_greedy_route[(1,)](self.route,self.route_counts,num_warps=1)
             return logits

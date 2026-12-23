@@ -125,6 +125,13 @@ def install(runtime_config):
     if issue:raise RuntimeError(f'LightHead incompatible vLLM {vllm.__version__}: {issue}')
     if not dynamic:configure_reference_sampler()
     state=dict(runner=None,paths={},dispatch={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic,allow_mixed=mixed_prefill),snapshots=None)
+    spec_profiler=None
+    if cfg.get('speculative_runtime') and mode=='speed' and os.getenv('LIGHTHEAD_SPEC_TIMING')=='1':
+        if os.getenv('LIGHTHEAD_SPEC_TARGET_SHADOW')=='1':
+            raise ValueError('run spec timing and target shadow independently')
+        from .spec_timing import SpecTiming
+        spec_profiler=SpecTiming(os.getenv('LIGHTHEAD_SPEC_TIMING_EVERY','32'))
+
     explicit=os.getenv("LIGHTHEAD_EXPLICIT_DIAGNOSTICS")=="1"
     if profile:
         from .profiling import ProfileSamples,install_stock_hooks,profile_stock
@@ -302,9 +309,20 @@ def install(runtime_config):
             ):
                 if (projection.in_sample.get() and draft_logits is None
                         and drafter.acceptance_estimator is None):
+                    probe=None
+                    if spec_profiler is not None:
+                        rows=hidden_states.shape[0]
+                        capture=projection.paths.get(projection.dispatch.get(rows))
+                        probe=spec_profiler.maybe('draft',rows,capture)
                     output = projection.project(hidden_states)
                     if output is not None:
-                        return output if eagle else greedy_argmax(output)
+                        if probe is not None:probe.projected()
+                        output=output if eagle else greedy_argmax(output)
+                        if probe is not None:
+                            return probe.draft(output,lambda:sample_draft(
+                                hidden_states,sample_src_positions,idx_mapping,temperature,seeds,
+                                draft_step,draft_logits,spec_step_idx,num_steps))
+                        return output
                 return sample_draft(
                     hidden_states, sample_src_positions, idx_mapping, temperature, seeds,
                     draft_step, draft_logits, spec_step_idx, num_steps,
@@ -489,7 +507,7 @@ def install(runtime_config):
                 from lighthead.native.lt_backend.spec_row_rescue import qualify_rescue_size
                 q_rescue=qualify_rescue_size(lambda t:projection(t,w),
                     (x,torch.randn_like(x)*.125),opt["k"]) if compatible else 0
-                path_options.update(spec_rowwise=True,spec_rescue_q=q_rescue)
+                path_options.update(spec_rowwise=True,spec_rescue_q=q_rescue,spec_timing=spec_profiler is not None)
                 from .spec_sampling import compact_enabled
                 use_compact=bool(compatible and compact_enabled(runner))
                 stoch_direct=os.getenv('LIGHTHEAD_SPEC_STOCH_DIRECT','1')
@@ -791,10 +809,15 @@ def install(runtime_config):
                     sample_hidden=hidden_states[ib.logits_indices]
                     sampling=(ib.expanded_idx_mapping,st.top_k.gpu,st.top_p.gpu,st.temperature.gpu)
                     capture=verification.paths[verification.dispatch[m]]
+                    probe=(spec_profiler.maybe('target',m,capture) if spec_profiler is not None
+                           and ib.num_draft_tokens else None)
                     if getattr(capture,'spec_compact',False):
                         sampling+=get_compact_metadata(self,ib)
                     logits=verification.project(sample_hidden,sampling=sampling)
-                    if logits is not None:return native_verify(self,logits,ib,sample_hidden,counts)
+                    if logits is not None:
+                        if probe is not None:probe.projected()
+                        result=native_verify(self,logits,ib,sample_hidden,counts)
+                        return probe.target(self,ib,sample_hidden,result) if probe is not None else result
                 else:
                     tokens = verification.project(hidden_states[ib.logits_indices])
                     if tokens is not None:

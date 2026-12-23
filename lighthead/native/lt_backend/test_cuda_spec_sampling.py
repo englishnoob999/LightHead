@@ -97,6 +97,30 @@ class SpecSamplingGPU(unittest.TestCase):
             # A split top-p cutoff tie may correctly take native fallback.
             self.assertTrue(torch.equal(compact[good],stock[good]))
 
+    def test_spec_graph_timing_events(self):
+        from lighthead.integration.vllm.spec_timing import SpecGraphTiming
+        timer=SpecGraphTiming()
+        x=torch.ones((1024,),device='cuda')
+        def execute():
+            timer.mark('start')
+            x.add_(1);timer.mark('screen')
+            x.mul_(2);timer.mark('direct')
+            x.add_(1);timer.mark('native')
+            x.mul_(.5);timer.mark('dense')
+        stream=torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):execute()
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        graph=torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):execute()
+        graph.replay()
+        torch.cuda.synchronize()
+        spans=timer.spans()
+        self.assertEqual(set(spans),{'screen_us','direct_us','native_union_us','dense_rescue_us','graph_us'})
+        self.assertTrue(all(v>=0 for v in spans.values()))
+        self.assertAlmostEqual(spans['graph_us'],sum(v for k,v in spans.items() if k!='graph_us'),delta=2.)
+
     def test_candidate_certificate_and_native_filter(self):
         from .spec_sampling import init_sampling,certify_support,validate_sampling_projection,stage_sampling
         m,n,c=2,128,8

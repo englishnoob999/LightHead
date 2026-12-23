@@ -141,6 +141,16 @@ interval equality on all potentially surviving top-k values (more conservative);
 Startup failures retry the previous qualified path and report the reason.
 Greedy EAGLE draft generation remains independent.
 
+To diagnose GPU time rather than report throughput, set
+`LIGHTHEAD_SPEC_TIMING=1` (optionally `LIGHTHEAD_SPEC_TIMING_EVERY=32`).
+The sampled same-hidden-state A/B probe logs cumulative paired mean microseconds
+for the accelerated target and the native LM head + rejection sampler,
+with captured graph spans for screening, direct candidate rescore, Native union
+and dense rescue. Eligible greedy draft steps are also compared to native.
+The diagnostic performs extra native work and synchronizes sampled events;
+do not use throughput from this run as a benchmark. Run shadow separately.
+
+
 For the previous optimized all-greedy target route, set
 `LIGHTHEAD_SPEC_TARGET_SAMPLING=greedy`. Unsupported processors, grammar masks,
 logprob requests, probabilistic draft caches, or unbounded top-k use stock.
