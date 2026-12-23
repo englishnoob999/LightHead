@@ -99,7 +99,15 @@ Use vLLM's regular `--speculative-config` with standard rejection sampling.
 On TP1 FP16, LightHead's default speculative target route supports stochastic
 verification with positive temperature and finite top-k (up to 20 by default),
 including top-p. The sparse head retains every possible top-k logit and uses a
-compact cutoff certificate; ambiguous rows trigger the original dense head.
+compact cutoff certificate. Target rows are certified independently, with
+a bounded small-M dense rescue for failed rows. If the rescue shape is not
+qualified against the installed stock top-k support (including cutoff ties)
+or the failures exceed its
+capacity, the original M-row dense head supplies only the remaining rows.
+Candidate-union overflow can be retried in two independent groups. Startup
+checks include mixed sparse/dense output and the native sampling filter.
+Set `LIGHTHEAD_SPEC_TARGET_ROW_RESCUE=0` to compare the original batch-wide
+fallback route.
 The original vLLM rejection sampler receives full-width raw candidate logits
 at their original token IDs, with certified excluded logits masked out. It
 still performs temperature, top-k/top-p filtering, acceptance, residual draws,

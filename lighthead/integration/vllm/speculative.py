@@ -132,6 +132,7 @@ def qualify_tp1_padding(paths, stock_projection, *, role, stock_draft_tokens=Non
                 expected = stock_projection(real).argmax(dim=1)
                 output = lambda: path.y[:rows].argmax(dim=1)
             try:
+                if getattr(path,'spec_rowwise',False):path.spec_actual_m.fill_(rows)
                 path.force.fill_(True)
                 path.graph.replay()
                 if int(path.route.item()) != 0 or not torch.equal(output(), expected):
@@ -142,10 +143,11 @@ def qualify_tp1_padding(paths, stock_projection, *, role, stock_draft_tokens=Non
                     return False
                 if role=='target_sampling':
                     from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection
-                    if not validate_sampling_projection(stock_projection(real),path.y[:rows],path.spec_max_k):
+                    if not validate_sampling_projection(stock_projection(real),path.y[:rows],path.spec_max_k,support_only=getattr(path,"spec_rowwise",False)):
                         return False
             finally:
                 path.force.zero_()
+                if getattr(path,'spec_rowwise',False):path.spec_actual_m.fill_(path.m)
         return True
     plan = qualify_speculative_dispatch(paths, padding=padding, probe=probe)
     if padding:
@@ -216,8 +218,12 @@ class GreedyProjection:
                 dense,sparse,partial=values[:3]
                 resolved=''
                 if len(values)==7:
-                    early,direct,native,dense_rows=values[3:]
-                    resolved=f'; graph rows interval={early} direct={direct} native_rescue={native} dense={dense_rows}' 
+                    if self.role=='target_sampling':
+                        certified,rescued,full_rows,computed=values[3:]
+                        resolved=f'; graph rows certified={certified} dense_rescue={rescued} full_fallback={full_rows} dense_computed={computed}'
+                    else:
+                        early,direct,native,dense_rows=values[3:]
+                        resolved=f'; graph rows interval={early} direct={direct} native_rescue={native} dense={dense_rows}' 
                 attempted=self.counts.get(f'lighthead_speculative_{self.role}_attempted_rows',0)
                 bypass=self.counts.get(f'lighthead_speculative_{self.role}_bypass_rows',0)
                 print(f'[LightHead] TP1 speculative {self.role} M={m}: graph steps sparse={sparse} partial={partial} dense={dense}; host rows replay={attempted} bypass={bypass}{resolved}',flush=True)
@@ -232,7 +238,7 @@ class GreedyProjection:
         replay_count=self.counts[f'lighthead_speculative_{self.role}_m{m}_attempted']
         if replay_count!=1 and replay_count%128:return
         if m not in self.route_snapshots:
-            self.route_snapshots[m]=(torch.empty(7 if getattr(path,'greedy_direct',False) else 3,dtype=torch.int64,pin_memory=True),torch.cuda.Event(),False)
+            self.route_snapshots[m]=(torch.empty(7 if (getattr(path,'greedy_direct',False) or getattr(path,'spec_rowwise',False)) else 3,dtype=torch.int64,pin_memory=True),torch.cuda.Event(),False)
         buffer,event,pending=self.route_snapshots[m]
         if not pending:
             buffer.copy_(path.route_counts[:buffer.numel()],non_blocking=True)

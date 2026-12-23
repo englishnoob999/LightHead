@@ -110,17 +110,18 @@ def refine_three(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,P2,S2,R2,WN,ZL,ZH,L,U,T,Next
             if second>0:tl.atomic_add(MidCount2+t,second,sem='relaxed')
 
 @tr.jit
-def pack_union(Ids,Count,V,Mask,Keys,Values,Bad,N:tl.constexpr,R:tl.constexpr,CAP:tl.constexpr,B:tl.constexpr,ActualM=None):
+def pack_union(Ids,Count,V,Mask,Keys,Values,Bad,N:tl.constexpr,R:tl.constexpr,CAP:tl.constexpr,B:tl.constexpr,ActualM=None,ROW_BAD:tl.constexpr=False,Rows=None,GROUP:tl.constexpr=-1):
     t=tl.program_id(1);j=tl.program_id(0)*B+tl.arange(0,B);count=tl.load(Count)
     row_active=True
     if ActualM is not None:row_active=t<tl.load(ActualM)
+    if GROUP>=0:row_active=row_active&(tl.load(Rows+t)==GROUP)
     if row_active:
         active=(j<R)&(j<count)&(count>=0)&(count<=R)
         r=tl.load(Ids+j,active,0).to(tl.int64);valid=active&(r>=0)&(r<N)
         keep=valid&tl.load(Mask+t*N+r,valid,0).to(tl.int1)
         v=tl.load(V+t*R+j,keep,0).to(tl.float32)
         fail=(active&~valid)|(keep&~finite(v))
-        if tl.sum(fail.to(tl.int32),0)>0:tl.atomic_or(Bad,1,sem='relaxed')
+        if tl.sum(fail.to(tl.int32),0)>0:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
         tl.store(Keys+t*CAP+j,tl.where(keep&~fail,r,N),j<CAP)
         tl.store(Values+t*CAP+j,tl.where(keep&~fail,v,-float('inf')),j<CAP)
     else:

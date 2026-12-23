@@ -5,7 +5,7 @@ from lighthead.core.compact.kernels import p_cut,p_cut_runtime
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
 
 @tr.jit
-def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl.constexpr,K:tl.constexpr,P:tl.constexpr,TARGET:tl.constexpr,B:tl.constexpr,KPtr=None,PPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None):
+def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl.constexpr,K:tl.constexpr,P:tl.constexpr,TARGET:tl.constexpr,B:tl.constexpr,KPtr=None,PPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None,ROW_HEAD:tl.constexpr=False,ExpectedCount=None):
     row=tl.program_id(0)
     row_active=True
     if ActualM is not None:row_active=row<tl.load(ActualM)
@@ -15,7 +15,7 @@ def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl
         if DYNAMIC:
             k=tl.load(KPtr+row);p=tl.load(PPtr+row);target=1.0-p
         else:k=K;p=P;target=TARGET
-        head=tl.load(HeadGood)
+        head=tl.load(HeadGood+row) if ROW_HEAD else tl.load(HeadGood)
         good=False;reason=3;threshold=0.0
         if head:
             x=tl.load(V+i,i<M,-float('inf')).to(tl.float32)
@@ -28,6 +28,7 @@ def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl
             duplicate=tl.sum(((i>0)&(sorted_keys<N)&(sorted_keys==prev)).to(tl.int32),0)>0
             n=tl.sum(valid.to(tl.int32),0)
             wellformed=(k>=1)&(n>=k)&(p>0.)&(p<=1.)&(~duplicate)&(tl.sum((valid&~finite).to(tl.int32),0)==0)&(tl.sum(((i<M)&~valid&((keys!=N)|(x!=-float("inf")))).to(tl.int32),0)==0)
+            if ExpectedCount is not None:wellformed=wellformed&(n==tl.load(ExpectedCount+row))
             reason=4 # malformed -> full stock
             if wellformed:
                 s=tl.sort(tl.where(valid,x,-float('inf')),descending=False)

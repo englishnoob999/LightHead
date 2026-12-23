@@ -38,4 +38,86 @@ class SpecSamplingGPU(unittest.TestCase):
         sparse[0,7]=-torch.inf
         self.assertFalse(validate_sampling_projection(stock,sparse,2))
 
+    def test_rowwise_rescue_graph(self):
+        import torch.nn.functional as F
+        from lighthead.integration.graph_runtime.conditional import capture_if
+        from .spec_row_rescue import execute_rowwise_sampling,qualify_rescue_size
+        from .spec_sampling import init_sampling,validate_sampling_projection,topk_equivalent
+        m,n,d,c=4,32,256,4
+        dev='cuda'
+        x=torch.zeros((m,d),device=dev,dtype=torch.float16)
+        x[:,:m]=torch.eye(m,device=dev,dtype=x.dtype)
+        w=torch.full((n,d),-4.,device=dev,dtype=x.dtype)
+        keys=torch.arange(2*m,device=dev).reshape(m,2)
+        for row in range(m):
+            w[keys[row],row]=torch.tensor([8.,1.],device=dev,dtype=x.dtype)
+        stock=F.linear(x,w)
+        # Candidate union overflows C=4, but two groups of two rows fit.
+        mask=torch.zeros((m,n),device=dev,dtype=torch.bool)
+        mask.scatter_(1,keys,True)
+        counts=torch.full((m,),2,device=dev,dtype=torch.int32)
+        row_bad=torch.zeros_like(counts)
+        def gather(ids,count,cap,bad):
+            # Clamp padding regardless of warmup branch selection.
+            safe=ids.long().clamp(0,n-1)
+            return w.index_select(0,safe)
+        p=SimpleNamespace(x=x,m=m,n=n,d=d,capmax=c,active_caps=[c],
+            force=torch.zeros((),device=dev,dtype=torch.bool),
+            spec_force_rows=torch.zeros(m,device=dev,dtype=torch.bool),
+            spec_rescue_q=1,spec_actual_m=torch.full((),m,device=dev,dtype=torch.int32),policy='qualified',head=SimpleNamespace(w=w,native_linear=F.linear),
+            gather=gather,enabled=torch.ones(1,device=dev,dtype=torch.bool),
+            y=torch.empty((m,n),device=dev,dtype=x.dtype),
+            route=torch.zeros((),device=dev,dtype=torch.int32),
+            route_counts=torch.zeros(7,device=dev,dtype=torch.int64),
+            used_capacity=torch.zeros(m,device=dev,dtype=torch.int32),
+            _keys={c:torch.empty((m,c),device=dev,dtype=torch.int32)},
+            _values={c:torch.empty((m,c),device=dev,dtype=x.dtype)})
+        init_sampling(p,x,2)
+        state=dict(mask=mask,counts=counts,bad=row_bad)
+        def execute(if_body):
+            # Real screening produces fresh row flags each time.
+            row_bad.zero_()
+            execute_rowwise_sampling(p,if_body,state)
+        graph=torch.cuda.CUDAGraph()
+        side=torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            execute(lambda pred,body:body())
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph):
+            execute(lambda pred,body:capture_if(graph,pred,body))
+
+        def check(force_rows,force,expected_route,expected_counts):
+            p.spec_force_rows.copy_(torch.tensor(force_rows,device=dev))
+            p.force.fill_(force)
+            p.route_counts.zero_()
+            graph.replay()
+            self.assertEqual(p.route.item(),expected_route)
+            self.assertEqual(p.route_counts[3:].tolist(),expected_counts)
+            self.assertTrue(validate_sampling_projection(stock,p.y,2,support_only=True))
+            for row in range(m):
+                expected=stock[row].clone()
+                if not (force or force_rows[row]):
+                    expected.masked_fill_(~mask[row],-torch.inf)
+                self.assertTrue(torch.equal(p.y[row],expected))
+        check([False]*m,False,1,[4,0,0,0])
+        check([False,True,False,False],False,2,[3,1,0,1])
+        check([True,False,True,False],False,0,[2,0,2,4])
+        check([False]*m,True,0,[0,0,4,4])
+        check([False]*m,False,1,[4,0,0,0])
+        p.spec_actual_m.fill_(2)
+        p.spec_force_rows.copy_(torch.tensor([False,True,True,True],device=dev))
+        p.route_counts.zero_()
+        graph.replay()
+        self.assertEqual(p.route.item(),2)
+        self.assertEqual(p.route_counts[3:].tolist(),[1,1,0,1])
+        self.assertTrue(validate_sampling_projection(stock[:2],p.y[:2],2,support_only=True))
+        self.assertGreater(qualify_rescue_size(lambda z:F.linear(z,w),(x,),2),0)
+        other=stock.clone()
+        other[0,20]=-5.
+        self.assertTrue(topk_equivalent(stock,other,2))
+        other[0,20]=9.
+        self.assertFalse(topk_equivalent(stock,other,2))
+
 if __name__=='__main__':unittest.main()

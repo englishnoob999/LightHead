@@ -485,6 +485,11 @@ def install(runtime_config):
                 path_options['padding']=True
                 if skip_padding_rows and m>1 and m-1 not in paths:path_options['skip_padding_rows']=True
             if direct_fused and not greedy_logits:path_options['direct_fused']=True
+            if spec_sampling and m>1 and os.getenv('LIGHTHEAD_SPEC_TARGET_ROW_RESCUE','1')!='0':
+                from lighthead.native.lt_backend.spec_row_rescue import qualify_rescue_size
+                q_rescue=qualify_rescue_size(lambda t:projection(t,w),
+                    (x,torch.randn_like(x)*.125),opt["k"]) if compatible else 0
+                path_options.update(spec_rowwise=True,spec_rescue_q=q_rescue)
             if greedy_logits:
                 from .greedy_policy import speculative_greedy_mode,speculative_seed_mode
                 greedy_direct=speculative_greedy_mode(role,compatible=compatible and mode=='speed',
@@ -533,14 +538,46 @@ def install(runtime_config):
                         raise RuntimeError(f'LightHead {role} greedy projection mismatch M={m}')
                     if spec_sampling:
                         from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection
-                        if not validate_sampling_projection(stock_projection(probe),p.y,p.spec_max_k):
+                        stock=stock_projection(probe)
+                        if not validate_sampling_projection(stock,p.y,p.spec_max_k,support_only=p.spec_rowwise):
                             raise SpecSamplingQualificationError(f'LightHead {role} candidate/native-filter mismatch M={m}')
+                        if p.spec_rowwise:
+                            # Exercise a single intentionally rejected row and
+                            # require both its full logits and the other rows'
+                            # native filtered distributions to be correct.
+                            p.spec_force_rows[0]=True
+                            try:
+                                p.graph.replay()
+                                if (not torch.isfinite(p.y[0]).all().item()
+                                        or not validate_sampling_projection(stock,p.y,p.spec_max_k,support_only=True)):
+                                    raise SpecSamplingQualificationError(f'LightHead {role} row rescue mismatch M={m}')
+                            finally:p.spec_force_rows.zero_()
 
             if greedy_logits:
                 p=None
                 try:
-                    p=capture_path(path_options)
-                    check_greedy_path(p)
+                    try:
+                        p=capture_path(path_options)
+                        check_greedy_path(p)
+                    except Exception as exc:
+                        if not path_options.get('spec_rowwise'):raise
+                        print(f'[LightHead] TP1 speculative {role} M={m} row rescue unavailable: {exc}',flush=True)
+                        p=None
+                        torch.cuda.synchronize(w.device)
+                        if path_options.get('spec_rescue_q'):
+                            path_options['spec_rescue_q']=0
+                            try:
+                                p=capture_path(path_options)
+                                check_greedy_path(p)
+                            except Exception as retry_exc:
+                                print(f'[LightHead] TP1 speculative {role} M={m} full-M row rescue unavailable: {retry_exc}',flush=True)
+                                p=None
+                                torch.cuda.synchronize(w.device)
+                        if p is None:
+                            print(f'[LightHead] TP1 speculative {role} M={m} trying original Native',flush=True)
+                            path_options.update(spec_rowwise=False,spec_rescue_q=0)
+                            p=capture_path(path_options)
+                            check_greedy_path(p)
                 except SpecSamplingQualificationError as exc:
                     print(f'[LightHead] M={m} Stock only: {exc}',flush=True)
                     p=None
@@ -652,6 +689,11 @@ def install(runtime_config):
         if greedy_logits:
             mode_label = ' (greedy token output)' if role == 'target' else ''
             if spec_sampling:mode_label=f' (stochastic target, top-k<={opt["k"]}, native rejection)'
+            if spec_sampling:
+                rescue_ms={m:p.spec_rescue_q for m,p in paths.items() if p.spec_rowwise}
+                plugin.LOADED['lighthead_runtime']['speculative_target_sampling_rescue_shapes']=rescue_ms
+                print(f'[LightHead] TP1 speculative target_sampling row rescue qualified M:Q={rescue_ms}',flush=True)
+                if rescue_ms:mode_label+=' (row fallback enabled)'
             if any(path.rowwise_target for path in paths.values()):
                 mode_label += ' (row fallback enabled)'
             meta=plugin.LOADED['lighthead_runtime']

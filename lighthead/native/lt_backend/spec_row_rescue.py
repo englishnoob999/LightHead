@@ -1,0 +1,188 @@
+"""Row-local stochastic target projection with qualified small-M dense rescue.
+
+Native candidate values, original token IDs and vLLM rejection sampling are
+unchanged. Invalid rows never poison the rest of the batch. A bounded rescue
+GEMM evaluates only packed failed rows; if its shape cannot reproduce the
+stock top-k support, or the number of failed rows exceeds Q, retain the original
+M-row dense projection. No host decisions or nested conditional graph nodes.
+"""
+import torch
+import torch.nn.functional as F
+import triton as tr
+import triton.language as tl
+
+from lighthead.bounds.directed.kernels import native_rows
+from lighthead.bounds.screening.kernels import union_compact
+from lighthead.core.metadata.kernels import pack_union
+from .row_fallback import _plan_rows
+from .spec_sampling import certify_support,topk_equivalent
+
+
+def rescue_sizes(m):
+    # Prefer the ordinary serving Q=4 rescue. Larger shapes are tried only
+    # when the smaller GEMM does not reproduce the installed stock kernel.
+    return [q for q in (4,8,16,32,2,1) if q <= m//2]
+
+
+def qualify_rescue_size(projection, probes,k):
+    """Empirically compare complete top-k support with full-M stock."""
+    m=probes[0].shape[0]
+    for q in rescue_sizes(m):
+        ok=True
+        for x in probes:
+            stock=projection(x)
+            # Nonadjacent rows, reversed order, duplicated padding rows.
+            spread=torch.arange(q,device=x.device,dtype=torch.long)*m//q
+            for ids in (spread,spread.flip(0),spread[:1].expand(q).contiguous()):
+                actual=projection(x.index_select(0,ids))
+                expected=stock.index_select(0,ids)
+                if not topk_equivalent(expected,actual,k):
+                    ok=False;break
+            if not ok:break
+        if ok:return q
+    return 0
+
+
+@tr.jit
+def _scatter_certified(Keys,Values,Good,Out,N:tl.constexpr,C:tl.constexpr,B:tl.constexpr):
+    row=tl.program_id(1)
+    if tl.load(Good+row):
+        j=tl.program_id(0)*B+tl.arange(0,B)
+        ids=tl.load(Keys+row*C+j,j<C,N).to(tl.int64)
+        value=tl.load(Values+row*C+j,j<C,-float('inf'))
+        tl.store(Out+row*N+ids,value,(j<C)&(ids>=0)&(ids<N))
+
+
+@tr.jit
+def _plan_dense(Done,Force,Ids,Count,Small,Full,Route,Routes,ActualM,
+                M:tl.constexpr,Q:tl.constexpr,B:tl.constexpr):
+    r=tl.arange(0,B)
+    real=tl.load(ActualM)
+    active=r<real
+    fail=active&~tl.load(Done+r,active,True)
+    n=tl.sum(fail.to(tl.int32),0)
+    partial=(n>0)&(n<=Q)&~tl.load(Force)
+    full=(n>0)&~partial
+    if Q>0:
+        ordered=tl.sort(tl.where(fail,r,M))
+        tl.store(Ids+r,tl.where(partial&(ordered<M),ordered,0).to(tl.int64),r<Q)
+    tl.store(Count,n)
+    tl.store(Small,partial)
+    tl.store(Full,full)
+    # Classify by physical GEMM work, not merely which rows are overwritten.
+    tl.store(Route,tl.where(full,0,tl.where(partial,2,1)))
+    tl.atomic_add(Routes+3,(real-n).to(tl.int64),sem='relaxed')
+    tl.atomic_add(Routes+4,tl.where(partial,n,0).to(tl.int64),sem='relaxed')
+    tl.atomic_add(Routes+5,tl.where(full,n,0).to(tl.int64),sem='relaxed')
+    tl.atomic_add(Routes+6,tl.where(full,M,tl.where(partial,Q,0)).to(tl.int64),sem='relaxed')
+
+
+@tr.jit
+def _scatter_dense(Logits,Ids,Count,Out,N:tl.constexpr,B:tl.constexpr):
+    i=tl.program_id(1)
+    if i<tl.load(Count):
+        col=tl.program_id(0)*B+tl.arange(0,B)
+        row=tl.load(Ids+i)
+        v=tl.load(Logits+i*N+col,col<N,0)
+        tl.store(Out+row*N+col,v,col<N)
+
+
+@tr.jit
+def _copy_full_failed(Logits,Done,Out,N:tl.constexpr,B:tl.constexpr):
+    row=tl.program_id(1)
+    if ~tl.load(Done+row):
+        col=tl.program_id(0)*B+tl.arange(0,B)
+        v=tl.load(Logits+row*N+col,col<N,0)
+        tl.store(Out+row*N+col,v,col<N)
+
+
+def finish_dense(path,if_body,done,project):
+    m,n,q=path.m,path.n,path.spec_rescue_q
+    dev=path.x.device
+    ids=torch.zeros(max(1,q),device=dev,dtype=torch.long)
+    count=torch.zeros((),device=dev,dtype=torch.int32)
+    small=torch.empty((),device=dev,dtype=torch.bool)
+    full=torch.empty_like(small)
+    _plan_dense[(1,)](done,path.force,ids,count,small,full,path.route,
+                      path.route_counts,path.spec_actual_m,m,q,tr.next_power_of_2(m),num_warps=1)
+    if q:
+        def rescue():
+            values=project(path.x.index_select(0,ids))
+            # Warmup runs every body: bound writes by Q even if the plan
+            # selected a full-M fallback, and leave its output untouched then.
+            safe_count=torch.where(small,count,0)
+            _scatter_dense[(tr.cdiv(n,256),q)](values,ids,safe_count,path.y,n,256,num_warps=4)
+        if_body(small,rescue)
+    def dense():
+        values=project(path.x)
+        _copy_full_failed[(tr.cdiv(n,256),m)](values,done,path.y,n,256,num_warps=4)
+    if_body(full,dense)
+
+
+def execute_rowwise_sampling(path,if_body,state):
+    x,head=path.x,path.head
+    m,n,capmax=path.m,path.n,path.capmax
+    device=x.device
+    row_bad=state['bad']
+    # Diagnostic forced rows exercise mixed sparse/dense qualification.
+    inactive=torch.arange(m,device=device)>=path.spec_actual_m
+    row_bad.bitwise_or_((path.spec_force_rows|inactive).to(row_bad.dtype))
+    mask=state['mask']
+    done=inactive
+    path.y.fill_(-torch.inf)
+    ids=torch.empty(capmax,device=device,dtype=torch.int32)
+    count=torch.zeros(1,device=device,dtype=torch.int32)
+    union_bad=torch.zeros_like(count)
+    row_tile=tr.next_power_of_2(m)
+    vocab_tile=min(64,4096//row_tile) if m>16 else 256
+    union_grid=(tr.cdiv(n,vocab_tile),)
+    path.used_capacity.zero_()
+
+    def compact(rows,group):
+        union_compact[union_grid](mask,ids,count,union_bad,n,m,row_tile,
+                                  capmax,vocab_tile,rows,group,num_warps=4)
+
+    def rescore(cap,rows,group):
+        # Preserve the qualified original-M Native descriptor for candidate
+        # values. Only rows in this group participate in the certificate.
+        values=head.native_linear(x,path.gather(ids,count,cap,union_bad))
+        if path.policy=='interval':
+            native_rows[(cap,m)](x,head.w,head.wn,state['hn'],ids,count,mask,values,
+                row_bad,row_bad,row_bad,n,path.d,cap,head.acc,tr.next_power_of_2(path.d),
+                False,True,True,rows,group,num_warps=4,enable_fp_fusion=False)
+        keys,raw=path._keys[cap],path._values[cap]
+        pack_union[(tr.cdiv(cap,128),m)](ids,count,values,mask,keys,raw,row_bad,
+            n,cap,cap,128,ROW_BAD=True,Rows=rows,GROUP=group,num_warps=4)
+        head_good=((rows==group)&(row_bad==0)&~done&(union_bad[0]==0)
+                   &(count[0]>0)&(count[0]<=cap)&~path.force)
+        certify_support(path,keys,raw,union_bad,cap,head_good=head_good,
+                        expected_count=state['counts'])
+        _scatter_certified[(tr.cdiv(cap,128),m)](keys,raw,path.spec_good,
+                                                path.y,n,cap,128,num_warps=4)
+        done.logical_or_(path.spec_good)
+
+    compact(row_bad,0)
+    path.packed_ids,path.packed_count=ids,count
+    flags=torch.empty(len(path.active_caps),device=device,dtype=torch.bool)
+    groups=torch.empty(m,device=device,dtype=torch.int32)
+    recover=torch.empty(2,device=device,dtype=torch.bool)
+    _plan_rows[(1,)](count,state['counts'],row_bad,union_bad,path.force,path.enabled,
+                    flags,groups,recover,m,row_tile,n,tuple(path.active_caps),num_warps=1)
+    for i,cap in enumerate(path.active_caps):
+        def primary(cap=cap):
+            rescore(cap,row_bad,0)
+            path.used_capacity[0].fill_(cap)
+        if_body(flags[i],primary)
+    # Overflow of the cross-row candidate union is recoverable by partitioning
+    # valid rows. Oversized or invalid individual rows go to dense rescue.
+    for group in range(2):
+        def retry(group=group):
+            count.zero_();union_bad.zero_()
+            compact(groups,group)
+            rescore(capmax,groups,group)
+            path.used_capacity[0].fill_(capmax)
+        if_body(recover[group],retry)
+
+    finish_dense(path,if_body,done,lambda h:F.linear(h,head.w))
+    path.spec_done=done
+    return path.y

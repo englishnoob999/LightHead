@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -56,6 +56,11 @@ class DynamicServingPath(DynamicCapacityPath):
         self.spec_sampling=bool(spec_sampling)
         if self.spec_sampling and (not greedy_logits or greedy_target or draft_targets is not None):
             raise ValueError('stochastic verification requires candidate logits output')
+        self.spec_rowwise=bool(self.spec_sampling and spec_rowwise and m>1)
+        self.spec_rescue_q=int(spec_rescue_q) if self.spec_rowwise else 0
+        if self.spec_rowwise:
+            self.spec_force_rows=torch.zeros(m,device=dev,dtype=torch.bool)
+            self.spec_actual_m=torch.full((),m,device=dev,dtype=torch.int32)
         self.greedy_target = greedy_target
         self.greedy_direct=bool(greedy_direct)
         self.greedy_seed_mode=greedy_seed_mode
@@ -118,6 +123,12 @@ class DynamicServingPath(DynamicCapacityPath):
             tokens=execute_rowwise_target(self, if_body, self.state)
             count_greedy_route[(1,)](self.route,self.route_counts,num_warps=1)
             return tokens
+        if self.spec_rowwise:
+            from .spec_row_rescue import execute_rowwise_sampling
+            self.state=h.candidates_dynamic(x,self.seed_cap,self.seed_count,rowwise=True,actual_m=self.spec_actual_m)
+            logits=execute_rowwise_sampling(self,if_body,self.state)
+            count_greedy_route[(1,)](self.route,self.route_counts,num_warps=1)
+            return logits
         samp = None if self.greedy_logits else self.sampler
         # Greedy paths use the fixed K=1 on the head and need no large-K branch.
         runtime_k = None if self.greedy_logits else samp.K
