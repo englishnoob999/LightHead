@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 import torch
 from lighthead.bounds.storage import candidate_buffers
+from lighthead.bounds.screening.sparse_mask import sparse_mask_enabled,sparse_validate_mask
 import torch.nn.functional as F
 import triton as tr
 from lighthead.data.channel_layout.plan import layout
@@ -70,7 +71,9 @@ class ProgressiveResidualHead(DirectedResidualMetadata):
         if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
         zl,zh,lo,hi,src,dst=candidate_buffers(m,n,dev,self.w.dtype)
         ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=torch.zeros_like(ct)
-        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,num_warps=4,enable_fp_fusion=False)
+        mask=torch.empty_like(sm)
+        sparse=sparse_mask_enabled(snapshots)
+        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,Live=mask,SEED_MASK_ONLY=sparse,num_warps=4,enable_fp_fusion=False)
         initial=ct.clone();stages=[]
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
         if self.pipeline=='split':
@@ -91,7 +94,10 @@ class ProgressiveResidualHead(DirectedResidualMetadata):
                 if np==3:stages.append((ml2,mu2,mc2))
             src,ct=dst,nc
             if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
-        mask=torch.empty_like(sm);counts=torch.zeros_like(ct)
-        validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,num_warps=4)
+        if sparse:
+            counts=sparse_validate_mask(lo,hi,sm,t,mask,src,ct,bad,seed_count)
+        else:
+            counts=torch.zeros_like(ct)
+            validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),num_warps=4)
         return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)

@@ -15,10 +15,11 @@ except ImportError:
 
 @unittest.skipUnless(CUDA,'CUDA required')
 class EndpointStorageGPU(unittest.TestCase):
-    def case(self,dtype,mode,rowwise,fp32,prune=False):
+    def case(self,dtype,mode,rowwise,fp32,prune=False,sparse=False):
         from lighthead.bounds.storage import candidate_buffers
         from lighthead.bounds.screening.kernels import initial_emit,refine_emit,validate_mask
         from lighthead.bounds.screening.split_int8 import refine_split_int8,fused_split_int8
+        from lighthead.bounds.screening.sparse_mask import sparse_validate_mask
         from lighthead.core.metadata.kernels import refine_three
         from lighthead.sampling.policy import lower_cutoff
         m,n,d,g,qg=3,128,256,2,128
@@ -51,11 +52,11 @@ class EndpointStorageGPU(unittest.TestCase):
             fused_split_int8[(2,m)](
                 c,qn,wn,r0,a,hn,h,p,scale,rs[0],zl,zh,lo,hi,sm,t,ct,dst,nc,bad,
                 mask,bad,bad,n,d,qg,g,bits,acc,d,g,64,rowwise,prune,False,
-                ct,False,num_warps=4,enable_fp_fusion=False)
+                ct,False,SEED_MASK_ONLY=sparse,num_warps=4,enable_fp_fusion=False)
             src,ct=dst,nc
         else:
             initial_emit[(2,m)](c,qn,wn,r0,a,hn,zl,zh,lo,hi,sm,t,src,ct,
-                bad,n,g,g,acc,64,False,rowwise,mask,prune,num_warps=4,enable_fp_fusion=False)
+                bad,n,g,g,acc,64,False,rowwise,mask,prune,SEED_MASK_ONLY=sparse,num_warps=4,enable_fp_fusion=False)
             if mode=='progressive_fused':
                 refine_three[(8,m)](h,a,hn,src,ct,p,scale,rs[0],p,scale,rs[1],
                     p,scale,rs[2],wn,zl,zh,lo,hi,t,dst,nc,
@@ -70,9 +71,12 @@ class EndpointStorageGPU(unittest.TestCase):
                     fn[(8,m)](h,a,hn,src,ct,p,scale,r,wn,zl,zh,lo,hi,t,dst,nc,
                         bad,n,d,qg,g,bits,acc,d,g,8,rowwise,num_warps=4,enable_fp_fusion=False)
                     src,dst=dst,src;ct,nc=nc,ct
-        counts=torch.zeros_like(ct)
-        validate_mask[(1,m)](lo,hi,sm,t,mask,counts,bad,n,128,rowwise,prune,
-            num_warps=4)
+        if sparse:
+            counts=sparse_validate_mask(lo,hi,sm,t,mask,src,ct,bad,1,rowwise=rowwise)
+        else:
+            counts=torch.zeros_like(ct)
+            validate_mask[(1,m)](lo,hi,sm,t,mask,counts,bad,n,128,rowwise,prune,
+                num_warps=4)
         lists=[torch.sort(src[row,:int(ct[row].item())]).values for row in range(m)]
         cutoff=lower_cutoff(lo,torch.full((m,),20,device=dev,dtype=torch.int32),20)
         self.assertEqual(cutoff.dtype,torch.float32)
@@ -95,5 +99,23 @@ class EndpointStorageGPU(unittest.TestCase):
                                     self.assertTrue(torch.equal(a.contiguous().view(torch.int32),b.contiguous().view(torch.int32)))
                                 else:self.assertTrue(torch.equal(a,b))
 
+
+    def test_sparse_mask_same_as_full_scan(self):
+        for dtype in (torch.float16,torch.bfloat16):
+            for mode in ('progressive_fused','progressive_split','int8_split','int8_fused'):
+                if dtype==torch.bfloat16 and mode.startswith('int8'):continue
+                for rowwise in (False,True):
+                    for prune in (False,True):
+                        with self.subTest(dtype=dtype,mode=mode,rowwise=rowwise,prune=prune):
+                            reference=self.case(dtype,mode,rowwise,False,prune,sparse=False)
+                            sparse=self.case(dtype,mode,rowwise,False,prune,sparse=True)
+                            # Metadata constructed above gives valid intervals;
+                            # ensure we exercise successful paths, not fallback.
+                            self.assertFalse(bool(reference[6].any()))
+                            self.assertFalse(bool(sparse[6].any()))
+                            for a,b in zip(reference,sparse):
+                                if a.dtype==torch.float32:
+                                    self.assertTrue(torch.equal(a.contiguous().view(torch.int32),b.contiguous().view(torch.int32)))
+                                else:self.assertTrue(torch.equal(a,b))
 
 if __name__=='__main__':unittest.main()

@@ -11,6 +11,7 @@ from lighthead.data.captures.selection import select_seed
 from lighthead.kernels.seed_gather.kernels import seed_gather
 from lighthead.bounds.directed.head import norm
 from lighthead.bounds.storage import candidate_buffers as allocate_candidate_buffers
+from lighthead.bounds.screening.sparse_mask import sparse_mask_enabled,sparse_validate_mask
 from lighthead.bounds.screening.kernels import initial_emit,validate_mask,validate_meta,refine_emit
 from lighthead.core.metadata.metadata import DirectedResidualMetadata
 from lighthead.core.metadata.kernels import group_norm,seed_interval,refine_three
@@ -73,6 +74,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         initial=torch.zeros(m,device=dev,dtype=torch.int32)
         terminal=torch.zeros_like(initial)
         mask=self.dense_mask('mask',m,n,dev)
+        sparse=sparse_mask_enabled(snapshots)
         ml=torch.empty_like(lo) if snapshots else bad
         mu=torch.empty_like(hi) if snapshots else bad
         p,s,r,_,b,_mul=self.planes[0]
@@ -83,7 +85,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
             fused_split_int8[(min(self.ctas,tiles) if persistent else tiles,m)](
                 y,self.qn,self.wn,self.r0,an,hn,hp,p,s,r,zl,zh,lo,hi,sm,t,
                 initial,dst,terminal,bad,mask,ml,mu,n,d,self.g,self.ng,b,self.acc,
-                db,gb,tile,rowwise,prune_bounds,snapshots,work,persistent,ActualM=actual_m,
+                db,gb,tile,rowwise,prune_bounds,snapshots,work,persistent,ActualM=actual_m,SEED_MASK_ONLY=sparse,
                 num_warps=self.warps,enable_fp_fusion=False)
         if runtime_k is None:
             fused()
@@ -99,7 +101,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 initial.zero_();terminal.zero_()
                 initial_emit[(tr.cdiv(n,64),m)](
                     y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,initial,bad,
-                    n,self.ng,gb,self.acc,64,False,rowwise,mask,False,ActualM=actual_m,PAD_LO=True,
+                    n,self.ng,gb,self.acc,64,False,rowwise,mask,False,ActualM=actual_m,PAD_LO=True,SEED_MASK_ONLY=sparse,
                     num_warps=4,enable_fp_fusion=False)
                 is_large=runtime_k>seed_count
                 kth=lower_cutoff(lo,runtime_k,max_k)
@@ -121,8 +123,12 @@ class NativeRescoreHead(ProgressiveResidualHead):
             fused()
             if_body(large,large_k)
         if profile:profile.mark('refinement_end')
-        counts=torch.zeros_like(terminal)
-        validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,ActualM=actual_m,num_warps=4)
+        if sparse:
+            counts=sparse_validate_mask(lo,hi,sm,t,mask,dst,terminal,bad,seed_count,
+                                        rowwise=rowwise,actual_m=actual_m)
+        else:
+            counts=torch.zeros_like(terminal)
+            validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,ActualM=actual_m,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,terminal,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),rowwise,ActualM=actual_m,num_warps=4)
         if profile:profile.mark('validate_end')
         stages=[(ml,mu,initial),(lo.clone(),hi.clone(),terminal.clone())] if snapshots else []
@@ -165,8 +171,9 @@ class NativeRescoreHead(ProgressiveResidualHead):
         zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
         direct_int8=getattr(self,'split_bits',None)==(8,0)
         ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=ct if direct_int8 else torch.zeros_like(ct)
-        mask=self.dense_mask('mask',m,n,dev) if prune_bounds else None
-        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,False,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,num_warps=4,enable_fp_fusion=False)
+        sparse=sparse_mask_enabled(snapshots)
+        mask=self.dense_mask('mask',m,n,dev) if prune_bounds or sparse else None
+        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,False,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,SEED_MASK_ONLY=sparse,num_warps=4,enable_fp_fusion=False)
         initial=ct if direct_int8 else ct.clone();stages=[]
         if profile:profile.mark('initial_end')
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
@@ -200,8 +207,11 @@ class NativeRescoreHead(ProgressiveResidualHead):
             if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
         if profile:profile.mark('refinement_end')
         if mask is None:mask=self.dense_mask('mask',m,n,dev)
-        counts=torch.zeros_like(ct)
-        validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,False,prune_bounds,ActualM=actual_m,num_warps=4)
+        if sparse:
+            counts=sparse_validate_mask(lo,hi,sm,t,mask,src,ct,bad,seed_count,actual_m=actual_m)
+        else:
+            counts=torch.zeros_like(ct)
+            validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,False,prune_bounds,ActualM=actual_m,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),ActualM=actual_m,num_warps=4)
         if profile:profile.mark('validate_end')
         result=dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
@@ -289,7 +299,8 @@ class NativeRescoreHead(ProgressiveResidualHead):
         direct_int8=getattr(self,'split_bits',None)==(8,0)
         ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=ct if direct_int8 else torch.zeros_like(ct)
         mask=self.dense_mask('mask',m,n,dev)
-        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,rowwise,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,PAD_LO=runtime_k is not None,num_warps=4,enable_fp_fusion=False)
+        sparse=sparse_mask_enabled(snapshots)
+        initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,rowwise,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,PAD_LO=runtime_k is not None,SEED_MASK_ONLY=sparse,num_warps=4,enable_fp_fusion=False)
         if runtime_k is not None and not rowwise:
             if if_body is None or not seed_count<=max_k<=n:raise ValueError('dynamic candidate geometry')
             from lighthead.bounds.screening.kernels import reemit_large
@@ -343,8 +354,12 @@ class NativeRescoreHead(ProgressiveResidualHead):
             if profile_counts:stage_counts=[mc,mc2,ct]
             if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
         if head_events is not None:head_events[4].record()
-        counts=torch.zeros_like(ct)
-        validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,ActualM=actual_m,num_warps=4)
+        if sparse:
+            counts=sparse_validate_mask(lo,hi,sm,t,mask,src,ct,bad,seed_count,
+                                        rowwise=rowwise,actual_m=actual_m)
+        else:
+            counts=torch.zeros_like(ct)
+            validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,ActualM=actual_m,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),rowwise,ActualM=actual_m,num_warps=4)
         if head_events is not None:head_events[5].record()
         return dict(stage_counts=stage_counts,mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)

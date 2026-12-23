@@ -66,6 +66,19 @@ by the proof kernels; storing and widening them is lossless. ZL/ZH partial
 accumulator bounds, directed arithmetic, thresholds and norms remain FP32.
 Set `LIGHTHEAD_BOUNDS_FP32=1` before startup to compare the old FP32 L/U storage.
 
+The final mask is now constructed sparsely from the validated seed set and
+terminal survivor list instead of scanning every vocabulary bound again.
+The initial scan writes the seed mask as a side effect. Since each successive
+upper interval endpoint is nonincreasing and the final cutoff is fixed during
+refinement, no removed token can become eligible again. The sparse pass
+checks each terminal ID, its finite intersected bounds, cutoff membership,
+seed exclusion and uniqueness (a per-row atomic bitset detects duplicates).
+Counts of unique insertions are checked against the existing seed/list
+accounting. Malformed rows retain the original Stock fallback. Dynamic large-K
+screening rebuilds its list when the cutoff changes. Snapshots/full audit retain
+the independent dense scan; set `LIGHTHEAD_SCREEN_MASK_SCAN=1` to compare.
+
+
 ## Performance and strict modes
 
 | Mode | Ordinary TP1 | Ordinary TP2 | Speculative serving |

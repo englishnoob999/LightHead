@@ -4,7 +4,7 @@ import triton.language as tl
 from lighthead.bounds.directed.kernels import inverse_cell,au, ad, mu, md, finite
 
 @tr.jit
-def initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,SM,T,Ids,Count,Bad,N:tl.constexpr,NG:tl.constexpr,G:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,DIRECT:tl.constexpr,ROW_BAD:tl.constexpr=False,Live=None,PRUNE:tl.constexpr=False,STORE_CENTER:tl.constexpr=True,ActualM=None,PAD_LO:tl.constexpr=False):
+def initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,SM,T,Ids,Count,Bad,N:tl.constexpr,NG:tl.constexpr,G:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,DIRECT:tl.constexpr,ROW_BAD:tl.constexpr=False,Live=None,PRUNE:tl.constexpr=False,STORE_CENTER:tl.constexpr=True,ActualM=None,PAD_LO:tl.constexpr=False,SEED_MASK_ONLY:tl.constexpr=False):
     t=tl.program_id(1); i=tl.program_id(0)*B+tl.arange(0,B); g=tl.arange(0,G); p=t*N+i
     row_active=True
     if ActualM is not None:row_active=t<tl.load(ActualM)
@@ -30,9 +30,12 @@ def initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,SM,T,Ids,Count,Bad,N:tl.constexpr,NG:t
             # A finite upper endpoint strictly below the threshold cannot survive
             # later interval intersections. Seeds and inconclusive lanes stay live.
             live=(i<N)&(keep|seed)
-            tl.store(Live+p,live,i<N)
         else:
             live=i<N
+        if SEED_MASK_ONLY:
+            tl.store(Live+p,seed,i<N)
+        elif PRUNE:
+            tl.store(Live+p,live,i<N)
         if STORE_CENTER:
             tl.store(ZL+p,zl,live);tl.store(ZH+p,zh,live)
         tl.store(L+p,lo,live);tl.store(U+p,hi,live)
