@@ -522,6 +522,12 @@ def install(runtime_config):
                     fp16=w.dtype==torch.float16,mapped_draft=mapped_draft,rows=m)=='direct'
                 path_options['greedy_direct']=greedy_direct
                 path_options['greedy_seed_mode']=speculative_seed_mode(role,direct=greedy_direct)
+                if (role=='draft' and mapped_draft and greedy_direct
+                        and os.getenv('LIGHTHEAD_SPEC_DRAFT_ROW_RESCUE','1')!='0'
+                        and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+                        and not getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',False)):
+                    from lighthead.native.lt_backend.draft_small_rescue import rescue_q
+                    path_options['draft_rescue_q']=rescue_q(m)
             if query_rescue and not greedy_logits and len(enabled)==1 and m>=16:path_options['query_rescue']=True
             if prune_bounds and len(enabled)==1:path_options['prune_bounds']=True
             if profile:path_options['profile']=True
@@ -569,6 +575,16 @@ def install(runtime_config):
                     p.graph.replay()
                     if not torch.equal(output(),expected):
                         raise RuntimeError(f'LightHead {role} greedy projection mismatch M={m}')
+                    if getattr(p,'draft_rescue_q',0):
+                        # Force one row through the independent small-M proof
+                        # (or original M fallback if ambiguous). A full-force
+                        # probe above still requires the original Stock route.
+                        p.draft_force_rows[0:1].fill_(True)
+                        try:
+                            p.graph.replay()
+                            if not torch.equal(output(),expected):
+                                raise RuntimeError(f'LightHead draft small rescue mismatch M={m}')
+                        finally:p.draft_force_rows.zero_()
                     if spec_sampling:
                         from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection
                         stock=stock_projection(probe)
@@ -612,6 +628,8 @@ def install(runtime_config):
                 p=None
                 try:
                     attempts=[path_options.copy()]
+                    if path_options.get('draft_rescue_q'):
+                        attempts.append(dict(path_options,draft_rescue_q=0))
                     if path_options.get('spec_rowwise'):
                         if path_options.get('spec_candidate_rescue'):
                             attempts.append(dict(attempts[-1],spec_candidate_rescue=False))
@@ -657,7 +675,7 @@ def install(runtime_config):
                     print(f'[LightHead] TP1 speculative {role} M={m} direct unavailable: {exc}; trying Native',flush=True)
                     p=None
                     torch.cuda.synchronize(w.device)
-                    path_options.update(greedy_direct=False,greedy_seed_mode='native')
+                    path_options.update(greedy_direct=False,greedy_seed_mode='native',draft_rescue_q=0)
                     p=capture_path(path_options)
                     check_greedy_path(p)
             else:
@@ -773,6 +791,10 @@ def install(runtime_config):
             meta[f'speculative_{role}_seed_count']=cfg['seed_count']
             if direct_ms:print(f'[LightHead] TP1 speculative {role} seed_count={cfg["seed_count"]}; seed_modes={meta[f"speculative_{role}_seed_modes"]}',flush=True)
             if direct_ms:mode_label+=f' (direct greedy M={direct_ms})'
+            if role=='draft':
+                rescue_ms={m:p.draft_rescue_q for m,p in paths.items() if getattr(p,'draft_rescue_q',0)}
+                meta['speculative_draft_rescue_shapes']=rescue_ms
+                print(f'[LightHead] TP1 speculative draft certified row rescue M:Q={rescue_ms}',flush=True)
             meta[f'speculative_{role}_shapes']=sorted(paths)
             meta[f'speculative_{role}_missing_shapes']=sorted(set(cfg['batch_sizes'])-set(paths))
             meta[f'speculative_{role}_signature_fallback_ms']=[m for m in sorted(paths) if qualification[str(m)].get('signature_policy')=='bitwise_fallback']

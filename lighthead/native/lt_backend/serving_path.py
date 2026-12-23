@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -89,6 +89,11 @@ class DynamicServingPath(DynamicCapacityPath):
         self.fp64 = fp64
         self.draft_targets = draft_targets
         self.stock_draft_tokens = stock_draft_tokens
+        self.draft_rescue_q=int(draft_rescue_q) if self.greedy_direct and draft_targets is not None else 0
+        if self.draft_rescue_q:
+            if not 1<=self.draft_rescue_q<=m//2:raise ValueError('draft rescue geometry')
+            self.draft_rescue_stats=torch.zeros(4,device=dev,dtype=torch.int64)
+            self.draft_force_rows=torch.zeros(m,device=dev,dtype=torch.bool)
         if draft_targets is not None:
             self.draft_tokens = torch.empty(m, device=dev, dtype=torch.int64)
         if greedy_target:
@@ -123,6 +128,7 @@ class DynamicServingPath(DynamicCapacityPath):
 
     def reset_stats(self):
         super().reset_stats()
+        if getattr(self,'draft_rescue_q',0):self.draft_rescue_stats.zero_()
         if getattr(self,"spec_compact",False):
             self.spec_direct_count.zero_()
             self.spec_sampler_rescue_count.zero_()
@@ -135,6 +141,8 @@ class DynamicServingPath(DynamicCapacityPath):
             # stock-logit uncertainty bounds all the way to the token ID.
             self.state=h.candidates_dynamic(x,self.seed_cap,self.seed_count,
                 rowwise=True,seed_mode=self.greedy_seed_mode)
+            if self.draft_rescue_q:
+                self.state['bad'].bitwise_or_(self.draft_force_rows.to(self.state['bad'].dtype))
             tokens=execute_greedy_direct(self,if_body,self.state)
             count_greedy_route[(1,)](self.route,self.route_counts,num_warps=1)
             return tokens

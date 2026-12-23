@@ -268,8 +268,11 @@ class GreedyProjection:
                         if len(values)>7:resolved+=f' direct={values[7]}'
                         if len(values)>8:resolved+=f' sampler_rescue={values[8]}'
                     else:
-                        early,direct,native,dense_rows=values[3:]
-                        resolved=f'; graph rows interval={early} direct={direct} native_rescue={native} dense={dense_rows}' 
+                        early,direct,native,dense_rows=values[3:7]
+                        resolved=f'; graph rows interval={early} direct={direct} native_rescue={native} dense={dense_rows}'
+                        if len(values)>=11:
+                            attempts,attempted_rows,rescued,full_steps=values[7:11]
+                            resolved+=f' small_steps={attempts} small_attempted={attempted_rows} small_rescued={rescued} full_dense_rows={dense_rows-rescued} full_dense_steps={full_steps}'
                 attempted=self.counts.get(f'lighthead_speculative_{self.role}_attempted_rows',0)
                 bypass=self.counts.get(f'lighthead_speculative_{self.role}_bypass_rows',0)
                 print(f'[LightHead] TP1 speculative {self.role} M={m}: graph steps sparse={sparse} partial={partial} dense={dense}; host rows replay={attempted} bypass={bypass}{resolved}',flush=True)
@@ -284,10 +287,13 @@ class GreedyProjection:
         replay_count=self.counts[f'lighthead_speculative_{self.role}_m{m}_attempted']
         if replay_count!=1 and replay_count%128:return
         if m not in self.route_snapshots:
-            self.route_snapshots[m]=(torch.empty(9 if getattr(path,'spec_compact',False) else 7 if (getattr(path,'greedy_direct',False) or getattr(path,'spec_rowwise',False)) else 3,dtype=torch.int64,pin_memory=True),torch.cuda.Event(),False)
+            self.route_snapshots[m]=(torch.empty(11 if getattr(path,'draft_rescue_q',0) else 9 if getattr(path,'spec_compact',False) else 7 if (getattr(path,'greedy_direct',False) or getattr(path,'spec_rowwise',False)) else 3,dtype=torch.int64,pin_memory=True),torch.cuda.Event(),False)
         buffer,event,pending=self.route_snapshots[m]
         if not pending:
-            if getattr(path,'spec_compact',False):
+            if getattr(path,'draft_rescue_q',0):
+                buffer[:7].copy_(path.route_counts[:7],non_blocking=True)
+                buffer[7:11].copy_(path.draft_rescue_stats,non_blocking=True)
+            elif getattr(path,'spec_compact',False):
                 buffer[:7].copy_(path.route_counts[:7],non_blocking=True)
                 buffer[7:8].copy_(path.spec_direct_count,non_blocking=True)
                 buffer[8:9].copy_(path.spec_sampler_rescue_count,non_blocking=True)

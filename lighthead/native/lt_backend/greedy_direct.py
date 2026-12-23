@@ -317,6 +317,10 @@ def execute_greedy_direct(path, if_body, state, done=None):
     # Save the sparse certification mask for diagnostics and padded dispatch.
     path.greedy_done=done
 
+    if mapped and getattr(path,'draft_rescue_q',0):
+        from .draft_small_rescue import finish_small_draft
+        finish_small_draft(path,if_body,state,done,fallback)
+
     def dense():
         if mapped:
             stock = path.stock_draft_tokens(x)
