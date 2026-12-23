@@ -133,12 +133,12 @@ class SpecSamplingGPU(unittest.TestCase):
             certify_support(p,keys,vals,bad,c,head_good=head_good,expected_count=expected)
             # Model an inconclusive top-p certificate on a known-complete
             # raw head row, independently of the compact acceptance proof.
-            p.spec_reason[1]=1
-            p.spec_good[1]=False
+            p.spec_reason[1:2].fill_(1)
+            p.spec_good[1:2].zero_()
             claim_compact(p,keys,vals,c,done)
             # Simulate rejection-only uncertainty on row 2, when its filter
             # was certified. The raw native-filter route is used on rows 0/1.
-            done[2]=False
+            done[2:3].zero_()
             finish_sampler(p,if_body,done)
             p.spec_done=done
         side=torch.cuda.Stream()
