@@ -13,12 +13,14 @@ def tp1_row_counts(counts,m):
     prefix=f'lighthead_runtime_m{m}_'
     routes=[int(counts.get(prefix+f'route{i}',0))*m for i in range(6)]
     partial=routes[5];dense=int(counts.get(prefix+'query_dense_rows',0))
+    candidate=int(counts.get(prefix+'query_candidate_rows',0))
     # Every partial step rescues at least one and at most four rows, with
     # at least one already-certified row remaining. Fail closed on counters.
     steps=int(counts.get(prefix+'route5',0))
-    valid=(m>1 and steps<=dense<=min(4,m-1)*steps if steps else dense==0)
+    rescued=dense+candidate
+    valid=(m>1 and steps<=rescued<=min(4,m-1)*steps if steps else rescued==0)
     return dict(routes=routes,compact_fast_tokens=routes[0]+partial-dense,
-                query_rescue_steps=steps,query_dense_rows=dense,
+                query_rescue_steps=steps,query_dense_rows=dense,query_candidate_rows=candidate,
                 query_saved_rows=partial-dense,query_accounting_valid=valid)
 
 
@@ -43,7 +45,7 @@ def fallback_report(diagnostics,tp,qualified,total,attempted,fast,query=False):
                      mixed_prefill_attempted_steps=int(counts.get(prefix+'mixed_prefill_attempted',0)),
                      mixed_prefill_attempted_rows=m*int(counts.get(prefix+'mixed_prefill_attempted',0)),
                      attempted_tokens=a,compact_fast_tokens=query_counts['compact_fast_tokens'],
-                     compact_sampler_rescue_rows=routes[1],full_stock_rows=sum(routes[2:5]),
+                     compact_sampler_rescue_rows=routes[1]+query_counts['query_candidate_rows'],full_stock_rows=sum(routes[2:5]),
                      dense_fallback_rows=query_counts['query_dense_rows'],stock_split_tie_rows=routes[2],
                      query_rescue_steps=query_counts['query_rescue_steps'],query_saved_rows=query_counts['query_saved_rows'],
                      stock_head_reject_rows=routes[3],stock_sampler_reject_rows=routes[4],

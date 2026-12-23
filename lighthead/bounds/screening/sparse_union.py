@@ -1,0 +1,62 @@
+"""Deduplicate the validated candidate lists without scanning M*N masks.
+
+A single vocabulary bitset tracks union membership (one bit per token, not
+one dense mask per row). Each candidate is visited once; atomic OR returns
+the previous bit, so only its first occurrence appends an ID. Validated
+seed/terminal lists and mask membership remain the certificate. Malformed
+lists and capacity overflow retain the existing Native fallback.
+"""
+import os
+import torch
+import triton as tr
+import triton.language as tl
+from .sparse_mask import sparse_mask_enabled
+
+
+def enabled():
+    return sparse_mask_enabled() and os.getenv('LIGHTHEAD_SPARSE_UNION','1')!='0'
+
+
+@tr.jit
+def _union(Seed,Terminal,Count,Mask,Seen,Ids,Total,Bad,
+           M:tl.constexpr,N:tl.constexpr,S:tl.constexpr,CAP:tl.constexpr,
+           B:tl.constexpr,CTAS:tl.constexpr,ActualM=None):
+    row=tl.program_id(1);pid=tl.program_id(0)
+    active=True if ActualM is None else row<tl.load(ActualM)
+    if active:
+        raw=tl.load(Count+row)
+        count_ok=(raw>=0)&(raw<=N-S)
+        if ~count_ok:tl.atomic_or(Bad,1,sem='relaxed')
+        count=tl.where(count_ok,raw,0)
+        for start in range(pid*B,S+count,CTAS*B):
+            j=start+tl.arange(0,B)
+            live=j<S+count
+            seed=j<S
+            a=tl.load(Seed+row*S+j,live&seed,-1).to(tl.int64)
+            b=tl.load(Terminal+row*N+j-S,live&~seed,-1).to(tl.int64)
+            key=tl.where(seed,a,b)
+            valid=live&(key>=0)&(key<N)
+            keep=valid&tl.load(Mask+row*N+key,valid,False)
+            if tl.sum((live&~keep).to(tl.int32),0)>0:
+                tl.atomic_or(Bad,1,sem='relaxed')
+            bit=(tl.full((B,),1,tl.uint32)<<(key.to(tl.uint32)&31)).to(tl.int32)
+            old=tl.atomic_or(Seen+key//32,bit,mask=keep,sem='relaxed')
+            unique=keep&((old&bit)==0)
+            flags=unique.to(tl.int32)
+            n=tl.sum(flags,0)
+            pos=tl.cumsum(flags,0)-1
+            if n>0:
+                base=tl.atomic_add(Total,n,sem='relaxed')
+                dst=base+pos
+                if (base<0)|(base+n>N):tl.atomic_or(Bad,1,sem='relaxed')
+                # Route planner sees the full count and takes Stock on
+                # overflow. Never claim a partial union as a complete one.
+                tl.store(Ids+dst,key.to(tl.int32),unique&(dst>=0)&(dst<CAP))
+
+
+def compact(state,ids,count,bad,n,m,cap,actual_m=None):
+    seen=torch.zeros(tr.cdiv(n,32),device=ids.device,dtype=torch.int32)
+    s=state['seed'].shape[1]
+    ctas=4
+    _union[(ctas,m)](state['seed'],state['terminal_ids'],state['terminal'],
+        state['mask'],seen,ids,count,bad,m,n,s,cap,64,ctas,actual_m,num_warps=2)

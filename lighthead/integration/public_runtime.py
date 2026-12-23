@@ -340,7 +340,13 @@ def register():
     if not rn_assumptions_accepted():
         raise RuntimeError('LightHead: set USE_LIGHTHEAD=1 to accept the arithmetic assumptions; see docs/PLUGIN.md')
     developer=bool(os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR'))
-    if not os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR'):os.environ.pop('LIGHTHEAD_DIAGNOSTICS_FILE',None)
+    serving_diag=os.getenv('LIGHTHEAD_SERVING_DIAGNOSTICS_FILE') if not developer else None
+    if not developer:
+        os.environ.pop('LIGHTHEAD_DIAGNOSTICS_FILE',None)
+        if serving_diag:
+            target=Path(serving_diag).expanduser().resolve()
+            target.parent.mkdir(parents=True,exist_ok=True)
+            os.environ['LIGHTHEAD_DIAGNOSTICS_FILE']=str(target)
     if os.getenv('VLLM_BATCH_INVARIANT') not in (None,'0') or os.getenv('VLLM_HUMMING_INPUT_QUANT_CONFIG'):
         from .runtime_compat import reject
         reject('unsupported batch-invariant or input-quant override');return
@@ -355,7 +361,9 @@ def register():
     if reason:
         reject(reason);return
     print(f'[LightHead] vLLM {vllm.__version__}; mode={policy}; checking actual runner ABI',flush=True)
-    os.environ.update(LIGHTHEAD_BASE_MODE='stock',LIGHTHEAD_EXPLICIT_DIAGNOSTICS='1')
+    # Opt-in asynchronous stats snapshots on the actual dynamic graph;
+    # never select the fixed benchmark route just to obtain diagnostics.
+    os.environ.update(LIGHTHEAD_BASE_MODE='stock',LIGHTHEAD_EXPLICIT_DIAGNOSTICS='0' if serving_diag else '1')
     if developer:os.environ['LIGHTHEAD_FORCE_PYTORCH_SAMPLER']='1'
     try:
         from vllm.v1.worker.gpu.model_runner import GPUModelRunner

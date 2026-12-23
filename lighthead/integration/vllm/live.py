@@ -37,9 +37,13 @@ def stats_views(p,m):
     return p.route_counts,p.capacity_counts,p.capacity_fast_counts,p.candidate_sum,p.candidate_max
 
 
-def route_metric(i):
-    # DynamicCapacityPath reserves slot 6 for a row count (not a step count).
-    return 'query_dense_rows' if i==6 else f'route{i}'
+def route_metric(i,p=None):
+    # Dynamic candidate-only rescue and diagnostic dense query rescue use
+    # distinct row counters; both retain the same route=5 step accounting.
+    if i==6:
+        sampler=getattr(p,'sampler',None)
+        return 'query_candidate_rows' if getattr(sampler,'candidate_query_rescue',False) else 'query_dense_rows'
+    return f'route{i}'
 
 
 class Snapshots:
@@ -50,7 +54,7 @@ class Snapshots:
         for m,(buf,event,pending) in self.items.items():
             if pending and event.query():
                 vs=buf.tolist();p=self.paths[m];l=len(p.native)+1;r=stats_views(p,m)[0].numel()
-                for i,v in enumerate(vs[:r]):counts[f'lighthead_runtime_m{m}_{route_metric(i)}']=v
+                for i,v in enumerate(vs[:r]):counts[f'lighthead_runtime_m{m}_{route_metric(i,p)}']=v
                 for i,c in enumerate([0]+p.native):
                     counts[f'lighthead_runtime_m{m}_cap{c}_selected']=vs[r+i]
                     counts[f'lighthead_runtime_m{m}_cap{c}_fast']=vs[r+l+i]
@@ -154,7 +158,7 @@ def install(runtime_config):
             for m,bucket in state['dispatch'].items():
                 p=state['paths'][bucket]
                 routes,selected,fast,candidate_sum,candidate_max=stats_views(p,m)
-                for i,v in enumerate(routes.tolist()):counts[f'lighthead_runtime_m{m}_{route_metric(i)}']=v
+                for i,v in enumerate(routes.tolist()):counts[f'lighthead_runtime_m{m}_{route_metric(i,p)}']=v
                 for i,c in enumerate([0]+p.native):
                     counts[f'lighthead_runtime_m{m}_cap{c}_selected']=selected[i].item()
                     counts[f'lighthead_runtime_m{m}_cap{c}_fast']=fast[i].item()
@@ -814,6 +818,12 @@ def install(runtime_config):
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         state['dispatch']=dispatch_shapes(paths,padding=pad_m)
         if mode=='speed' and not explicit:state['snapshots']=Snapshots({m:paths[b] for m,b in state['dispatch'].items()})
+        from lighthead.bounds.screening.sparse_union import enabled as sparse_union_enabled
+        plugin.LOADED['lighthead_runtime']['sparse_union']=bool(sparse_union_enabled())
+        plugin.LOADED['lighthead_runtime']['query_candidate_rescue_ms']=[
+            m for m,p in paths.items() if p.query_rescue and p.sampler.candidate_query_rescue]
+        if not explicit and dynamic:
+            print('[LightHead] serving diagnostics enabled (dynamic graph unchanged)',flush=True)
         plugin.LOADED['lighthead_runtime'].update(padding_enabled=pad_m,mixed_prefill_enabled=mixed_prefill,skip_padding_rows_enabled=skip_padding_rows,query_rescue_ms=[m for m,p in paths.items() if getattr(p,'query_rescue',False)],pruned_bounds_ms=[m for m,p in paths.items() if getattr(p,'prune_bounds',False)],active_rows_checked_ms=active_rows_checked,graph_memory=graph_memory,compact_graph_memory=compact,dispatch_m={str(m):b for m,b in state['dispatch'].items()},capture_memory_by_m=shape_memory)
         if query_rescue or prune_bounds:print(f"[LightHead] TP1 performance query rescue M={plugin.LOADED['lighthead_runtime']['query_rescue_ms']} pruned bounds M={plugin.LOADED['lighthead_runtime']['pruned_bounds_ms']}",flush=True)
         if active_rows_checked:print(f'[LightHead] active-row replay checks passed M={active_rows_checked}',flush=True)

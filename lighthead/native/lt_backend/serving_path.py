@@ -177,6 +177,8 @@ class DynamicServingPath(DynamicCapacityPath):
         else:
             ui=torch.empty(capmax,device=dev,dtype=torch.int32);uc=torch.zeros(1,device=dev,dtype=torch.int32)
             if m==1:pack_final[(tr.cdiv(capmax,128),)](s['seed'],s['terminal_lists'][0],s['terminal'],s['mask'],ui,uc,bad,n,self.seed_count,capmax,128,num_warps=4)
+            elif sparse_union_enabled() and getattr(h,'sparse_initial_store',False):
+                sparse_union(s,ui,uc,bad,n,m,capmax,self.active_m)
             else:
                 row_tile=tr.next_power_of_2(m);vocab_tile=min(64,4096//row_tile) if m>16 else 256
                 union_compact[(tr.cdiv(n,vocab_tile),)](s['mask'],ui,uc,bad,n,m,row_tile,capmax,vocab_tile,ActualM=self.active_m,num_warps=4)

@@ -43,6 +43,7 @@ class BatchSampler:
         check_native()
         if not (1<=topk<=cap<=4096 and 0<p<=1 and temp>0):raise ValueError('unsupported sampling parameters')
         self.actual_m=None
+        self.candidate_query_rescue=bool(dynamic and os.getenv("LIGHTHEAD_SERVING_CANDIDATE_RESCUE","1")!="0")
         self.m=m;self.n=n;self.cap=cap;self.p=fp32(p);self.temp=fp32(temp);self.k=topk;self.fp64=fp64;self.dynamic=dynamic
         qualify_temperature(self.temp,cap,device,dtype)
         self.mapping=torch.arange(m,device=device,dtype=torch.int32)
@@ -90,19 +91,36 @@ class BatchSampler:
         k.plan_query_rescue[(1,)](self.reason,head_good,self.rescue_ids,self.rescue_count,self.rescue_flag,self.candidate_flag,self.m,q,tr.next_power_of_2(self.m),self.actual_m,num_warps=1)
         return self.rescue_flag
 
-    def query_native(self,x,project):
-        # Gather RNG metadata in the same order as packed hidden rows. Native
-        # filtering still sees the complete vocabulary and original token IDs.
+    def stage_query_rescue(self):
+        # Shared RNG/parameter staging for full and candidate-only rescue.
         q=self.rescue;ids=self.rescue_ids
         req=self.mapping.index_select(0,ids).long()
         q.seeds.copy_(self.seeds.index_select(0,req))
         q.pos.copy_(self.pos.index_select(0,ids))
         q.temperature.copy_(self.temperature.index_select(0,req))
-        q.K.copy_(self.K.index_select(0,ids))
-        if q.P is not None:q.P.copy_(self.P.index_select(0,ids))
+        q.K.copy_(self.K.index_select(0,req))
+        if q.P is not None:q.P.copy_(self.P.index_select(0,req))
+        return q,ids
+
+    def query_native(self,x,project):
+        q,ids=self.stage_query_rescue()
         q.native(project(x.index_select(0,ids)))
         k.scatter_query_tokens[(1,)](ids,self.rescue_count,q.token,self.token,q.m,tr.next_power_of_2(q.m),num_warps=1)
         self.route.fill_(5)
+
+    def query_candidate_native(self,keys):
+        # reason=1 with head_good: complete finite-k support, only the
+        # compact sampler is inconclusive. Reuse the actual already-scaled
+        # candidate scores instead of reading the dense LM-head weights.
+        q,ids=self.stage_query_rescue()
+        q.scaled.copy_(self.scaled.index_select(0,ids))
+        q.candidate_native(keys.index_select(0,ids))
+        # A native split tie may depend on omitted logits; never commit that
+        # packet. Route 4 goes directly to original full-M Stock recompute.
+        good=q.route==1
+        safe_count=torch.where(good,self.rescue_count,0)
+        k.scatter_query_tokens[(1,)](ids,safe_count,q.token,self.token,q.m,tr.next_power_of_2(q.m),num_warps=1)
+        self.route.copy_(torch.where(good,5,4))
 
     def finish_dynamic(self,head_good,stock,if_body,*,keys=None,query=None):
         """Finish a local serving draw without a host route decision.
@@ -117,7 +135,9 @@ class BatchSampler:
         select_route[(1,)](head_good,self.good,self.reason,self.route,self.m,tr.next_power_of_2(self.m),num_warps=1)
         if query is not None:
             flag=self.plan_query_rescue(head_good)
-            if_body(flag,lambda:self.query_native(*query))
+            if keys is not None and self.candidate_query_rescue:
+                if_body(flag,lambda:self.query_candidate_native(keys))
+            else:if_body(flag,lambda:self.query_native(*query))
         if keys is not None:
             if_body(self.route == 2, lambda: self.candidate_native(keys))
             if_body((self.route>=2)&(self.route<=4), lambda: self.native(stock()))
