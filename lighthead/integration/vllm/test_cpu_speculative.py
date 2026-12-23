@@ -214,6 +214,8 @@ class SpeculativeTests(unittest.TestCase):
         self.assertFalse(verification_allowed(runner, sampler, batch, None, 4, {3}))
         from lighthead.integration.vllm.speculative import verification_issue
         self.assertEqual(verification_issue(runner,sampler,batch,None,4,{3}),'unqualified M')
+        self.assertTrue(verification_allowed(runner,sampler,batch,None,4,{8},dispatch={4:8}))
+        self.assertFalse(verification_allowed(runner,sampler,batch,None,4,{8},dispatch={3:8}))
         for obj, field, value in (
             (batch, "num_draft_tokens", 0),
             (sampler, "return_sampling_mask", True),
@@ -230,6 +232,37 @@ class SpeculativeTests(unittest.TestCase):
         self.assertTrue(verification_allowed(runner, sampler, batch, None, serving_rows(batch), {2}))
         sampler.sampling_states.top_p.np[0] = 0.1
         self.assertFalse(verification_allowed(runner, sampler, batch, None, 2, {2}))
+
+    def test_padding_admits_only_independently_checked_mappings(self):
+        from lighthead.integration.vllm.speculative import qualify_speculative_dispatch
+        from unittest.mock import Mock
+        paths = {2: NS(m=2), 4: NS(m=4), 8: NS(m=8)}
+        probe = Mock(side_effect=lambda m, p: (m,p.m) in {(1,2),(3,4),(6,8)})
+        self.assertEqual(qualify_speculative_dispatch(paths, padding=True, probe=probe),
+                         {1:2,2:2,3:4,4:4,6:8,8:8})
+        self.assertEqual([call.args[0] for call in probe.call_args_list], [1,3,5,6,7])
+        probe.reset_mock()
+        self.assertEqual(qualify_speculative_dispatch(paths, padding=False, probe=probe), {2:2,4:4,8:8})
+        probe.assert_not_called()
+        with self.assertRaisesRegex(ValueError, 'actual-M qualification'):
+            qualify_speculative_dispatch(paths, padding=True)
+        projection=GreedyProjection(paths,None,{},'target',dispatch={1:2,2:2,4:4,8:8})
+        self.assertNotIn(3,projection.dispatch)
+        self.assertNotIn(9,projection.dispatch)
+
+    def test_speculative_padding_replicates_real_row_and_checks_native_bits(self):
+        try:import torch
+        except ImportError:self.skipTest('requires CPU torch')
+        from lighthead.integration.vllm.speculative import stage_speculative_input, padded_projection_matches
+        real=torch.tensor([[2.,3.],[8.,9.]],dtype=torch.float16)
+        padded=torch.full((4,2),float('nan'),dtype=torch.float16)
+        stage_speculative_input(padded,real)
+        self.assertEqual(padded.tolist(), [[2.,3.],[8.,9.],[2.,3.],[2.,3.]])
+        self.assertTrue(padded_projection_matches(lambda x:x.clone(),real,padded))
+        def same_winner_different_bits(x):return x + (0.125 if x.shape[0]==4 else 0.)
+        self.assertFalse(padded_projection_matches(same_winner_different_bits,real,padded))
+        stage_speculative_input(padded,torch.ones_like(padded))
+        self.assertTrue(bool((padded==1).all()))
 
     def test_draft_projection_scope_restores_state_on_exception(self):
         projection = GreedyProjection({}, None, {}, "draft")

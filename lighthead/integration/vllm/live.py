@@ -77,7 +77,7 @@ def install(runtime_config):
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.distributed import get_tensor_model_parallel_world_size,get_pp_group
     from lighthead.integration.bootstrap import plugin
-    from .speculative import GreedyProjection, draft_enabled, row_fallback_enabled, valid_draft_targets, verification_issue
+    from .speculative import GreedyProjection, draft_enabled, row_fallback_enabled, valid_draft_targets, verification_issue, qualify_tp1_padding
     from .greedy_target import sample_target
     from lighthead.data.checkpoint_tools.capture import digest
     from lighthead.native.lt_backend.native import open_library
@@ -267,8 +267,12 @@ def install(runtime_config):
                 return drafter.compute_draft_logits(hidden_states, 0)
 
         plugin.LOADED['lighthead_runtime'].pop('startup_rejection',None)
+        from .greedy_policy import speculative_greedy_mode,speculative_draft_seed_count
+        draft_direct=speculative_greedy_mode('draft',compatible=compatible and mode=='speed',
+            fp16=getattr(getattr(getattr(model,'lm_head',None),'weight',None),'dtype',None)==torch.float16,mapped_draft=eagle)=='direct'
+        draft_seed_count=speculative_draft_seed_count(cfg['seed_count'],direct=draft_direct)
         projection = prepare(
-            runner, dict(cfg, batch_sizes=draft_shapes), model,
+            runner, dict(cfg, batch_sizes=draft_shapes,seed_count=draft_seed_count), model,
             drafter.draft_model_config, stock_projection, False, role='draft',
             draft_targets=targets, stock_draft_tokens=stock_draft_tokens,
         )
@@ -471,7 +475,13 @@ def install(runtime_config):
             if pad_m and not greedy_logits:
                 path_options['padding']=True
                 if skip_padding_rows and m>1 and m-1 not in paths:path_options['skip_padding_rows']=True
-            if direct_fused:path_options['direct_fused']=True
+            if direct_fused and not greedy_logits:path_options['direct_fused']=True
+            if greedy_logits:
+                from .greedy_policy import speculative_greedy_mode,speculative_seed_mode
+                greedy_direct=speculative_greedy_mode(role,compatible=compatible and mode=='speed',
+                    fp16=w.dtype==torch.float16,mapped_draft=mapped_draft,rows=m)=='direct'
+                path_options['greedy_direct']=greedy_direct
+                path_options['greedy_seed_mode']=speculative_seed_mode(role,direct=greedy_direct)
             if query_rescue and not greedy_logits and len(enabled)==1 and m>=16:path_options['query_rescue']=True
             if prune_bounds and len(enabled)==1:path_options['prune_bounds']=True
             if profile:path_options['profile']=True
@@ -481,37 +491,57 @@ def install(runtime_config):
                 # allocator blocks before building another persistent graph.
                 torch.cuda.synchronize(w.device);torch.cuda.empty_cache()
             memory_capture=report_memory(f'M={m} CUDA Graph capture start')
-            p=make_path(dispatch_mode,h,x,caps,cfg['seed_count'],cfg['policy'],'legacy',opt['p'],opt['temperature'],fp64,enabled=enabled,**path_options)
+            def capture_path(options):
+                return make_path(dispatch_mode,h,x,caps,cfg['seed_count'],cfg['policy'],'legacy',opt['p'],opt['temperature'],fp64,enabled=enabled,**options)
+
+            def check_greedy_path(p):
+                # Probe each graph against the actual stock consumer, not a
+                # rounded indexed dot. Test both normal and forced fallback.
+                for probe in (z,torch.randn_like(x)*.125):
+                    if mapped_draft:
+                        expected=stock_draft_tokens(probe)
+                        output=lambda:p.draft_tokens
+                    elif role=='target':
+                        expected=stock_projection(probe).argmax(dim=1,keepdim=True).expand_as(p.target_tokens)
+                        output=lambda:p.target_tokens
+                    else:
+                        expected=stock_projection(probe).argmax(dim=1)
+                        output=lambda:p.y.argmax(dim=1)
+                    p.force.fill_(True)
+                    try:
+                        p.x.copy_(probe);p.graph.replay()
+                        if int(p.route.item())!=0 or not torch.equal(output(),expected):
+                            raise RuntimeError(f'LightHead {role} forced fallback failed M={m}')
+                        if role=='draft' and not mapped_draft and not torch.equal(p.y.view(torch.int16),projection(probe,w).view(torch.int16)):
+                            raise RuntimeError(f'LightHead {role} forced logits fallback failed M={m}')
+                    finally:
+                        p.force.zero_()
+                    p.graph.replay()
+                    if not torch.equal(output(),expected):
+                        raise RuntimeError(f'LightHead {role} greedy projection mismatch M={m}')
+
+            if greedy_logits:
+                p=None
+                try:
+                    p=capture_path(path_options)
+                    check_greedy_path(p)
+                except Exception as exc:
+                    if not path_options.get('greedy_direct'):
+                        raise
+                    # A rejected optimization must not disable a previously
+                    # supported shape. Keep the original qualified graph.
+                    print(f'[LightHead] TP1 speculative {role} M={m} direct unavailable: {exc}; trying Native',flush=True)
+                    p=None
+                    torch.cuda.synchronize(w.device)
+                    path_options.update(greedy_direct=False,greedy_seed_mode='native')
+                    p=capture_path(path_options)
+                    check_greedy_path(p)
+            else:
+                p=capture_path(path_options)
             enabled_by_m[str(m)]=enabled
             dispatch_by_m[str(m)]=dict(mode=dispatch_mode,planned=planned,enabled=enabled,conditional_nodes=node_count(dispatch_mode,enabled))
             if greedy_logits:
-                p.force.fill_(True)
-                try:
-                    p.x.copy_(z)
-                    p.graph.replay()
-                    if mapped_draft:
-                        fallback_ok = torch.equal(p.draft_tokens, stock_draft_tokens(z))
-                    elif role == 'target':
-                        expected = stock_projection(z).argmax(dim=1, keepdim=True)
-                        fallback_ok = torch.equal(p.target_tokens, expected.expand_as(p.target_tokens))
-                    else:
-                        fallback_ok = torch.equal(p.y.view(torch.int16), projection(z, w).view(torch.int16))
-                    if int(p.route.item()) != 0 or not fallback_ok:
-                        raise RuntimeError(f'LightHead {role} forced fallback failed M={m}')
-                finally:
-                    p.force.zero_()
-                p.graph.replay()
-                if mapped_draft:
-                    actual = p.draft_tokens
-                    expected = stock_draft_tokens(z)
-                elif role == 'target':
-                    actual = p.target_tokens
-                    expected = stock_projection(z).argmax(dim=1, keepdim=True).expand_as(actual)
-                else:
-                    actual = p.y.argmax(dim=1)
-                    expected = stock_projection(z).argmax(dim=1)
-                if not torch.equal(actual, expected):
-                    raise RuntimeError(f'LightHead {role} greedy projection mismatch M={m}')
+                dispatch_by_m[str(m)].update(greedy_direct=p.greedy_direct,greedy_seed_mode=p.greedy_seed_mode)
             else:
                 # Warm fused input gather before the first real decode; no CPU flag reads in replay.
                 inds=torch.arange(m,device=w.device,dtype=torch.int64);stage_inputs[(m,)](x,inds,inds,inds,inds,p.x,p.sampler.seeds,p.sampler.pos,p.d,tr.next_power_of_2(p.d),m,getattr(p,'stats_m',None),num_warps=4)
@@ -580,6 +610,9 @@ def install(runtime_config):
             replay_probes.clear();normal.clear()
             plugin.LOADED['lighthead_runtime']['compact_cross_shape_checked_ms']=sorted(paths)
             print(f'[LightHead] compact graph cross-shape checks passed M={sorted(paths)}',flush=True)
+        if greedy_logits:
+            spec_dispatch=qualify_tp1_padding(paths, stock_projection, role=role,
+                stock_draft_tokens=stock_draft_tokens, padding=pad_m)
         torch.cuda.synchronize(w.device)
         if compact:torch.cuda.empty_cache()
         plugin.LOADED['lighthead_runtime']['graph_memory_final']=report_memory(f'TP1 {graph_memory} graph memory final')
@@ -590,13 +623,21 @@ def install(runtime_config):
             if any(path.rowwise_target for path in paths.values()):
                 mode_label += ' (row fallback enabled)'
             meta=plugin.LOADED['lighthead_runtime']
+            direct_ms=sorted(m for m,p in paths.items() if p.greedy_direct)
+            meta[f'speculative_{role}_direct_shapes']=direct_ms
+            meta[f'speculative_{role}_seed_modes']={str(m):p.greedy_seed_mode for m,p in paths.items()}
+            meta[f'speculative_{role}_seed_count']=cfg['seed_count']
+            if direct_ms:print(f'[LightHead] TP1 speculative {role} seed_count={cfg["seed_count"]}; seed_modes={meta[f"speculative_{role}_seed_modes"]}',flush=True)
+            if direct_ms:mode_label+=f' (direct greedy M={direct_ms})'
             meta[f'speculative_{role}_shapes']=sorted(paths)
             meta[f'speculative_{role}_missing_shapes']=sorted(set(cfg['batch_sizes'])-set(paths))
             meta[f'speculative_{role}_signature_fallback_ms']=[m for m in sorted(paths) if qualification[str(m)].get('signature_policy')=='bitwise_fallback']
+            meta[f'speculative_{role}_dispatch_m']={str(m):q for m,q in spec_dispatch.items()}
+            print(f'[LightHead] TP1 speculative {role} padding qualified={[(m,q) for m,q in spec_dispatch.items() if m!=q]}',flush=True)
             meta['ready']=True
             print(f'[LightHead] TP1 speculative {role} ready M={sorted(paths)}{mode_label}; missing={meta[f"speculative_{role}_missing_shapes"]}', flush=True)
             flush()
-            return GreedyProjection(paths, scratch, counts, role)
+            return GreedyProjection(paths, scratch, counts, role, dispatch=spec_dispatch)
         state['softcap']=softcap;state['raw_projection']=raw_projection
         plugin.LOADED['lighthead_runtime']['softcap']=softcap.cap if softcap is not None else None
         plugin.LOADED['lighthead_runtime']['tp1_rescore_mode']=cfg.get('tp1_rescore_mode','native')
@@ -635,7 +676,7 @@ def install(runtime_config):
         s=self.sampler;bucket=state['dispatch'].get(m);p=state['paths'].get(bucket)
         verification = state['verification']
         if verification is not None:
-            reason=verification_issue(self,s,ib,grammar_output,m,verification.paths)
+            reason=verification_issue(self,s,ib,grammar_output,m,verification.paths,dispatch=verification.dispatch)
             if reason is None:
                 tokens = verification.project(hidden_states[ib.logits_indices])
                 if tokens is not None:

@@ -104,13 +104,30 @@ uses vLLM's sampled/rejected bookkeeping. Other batches use the original target
 projection. `LIGHTHEAD_BATCH_SIZES` counts **logits rows** for target verification,
 including rows from prefill requests in the same step. For example, two requests
 with four drafts each need an M=10 path. Eligible greedy steps before the first
-draft is available can also use the target path.
+draft is available can also use the target path. Performance mode can dispatch
+intermediate M to a larger qualified graph on TP1 and TP2. Exact M takes
+priority; a padded graph replicates an active row and slices the output to
+the real M. Each additional mapping is admitted after actual-M vs padded-M
+native bitwise projection and greedy replay probes. This is empirical
+cross-shape qualification, not a guarantee of identical GEMM order for all
+inputs. Failed mappings use stock. Set `LIGHTHEAD_SPEC_PAD_M=0` to disable.
 
-Set `LIGHTHEAD_ROW_FALLBACK=1` to retain certified token IDs per row on the TP1
-greedy target. If a shared candidate set exceeds capacity, LightHead tries up
-to two smaller sets at the original GEMM shape. If any row still needs the full
-head, LightHead runs the original GEMM and reduces its logits for those rows.
-The accuracy benchmark sets this option to `0`.
+In TP1 FP16 performance mode, the default token-only route first certifies the
+argmax from the existing directed intervals. Ambiguous rows receive indexed
+dot products with outward bounds; this does not assume a direct dot rounds
+identically to the stock GEMM. Remaining valid rows can use a Native-qualified
+compact rescue, and only unresolved rows require the original dense head and
+stock reduction. Dense fallback still runs the full original capture shape to
+preserve the qualified arithmetic. The target's M=1 path retains its existing
+single-query Native route by default.
+
+The mapped EAGLE draft uses an independent, smaller seed set (8 by default,
+bounded by the configured seed count) and rowwise indexed seed projection.
+The interval shortcut fuses candidate reduction and target-ID tie handling
+without materializing a compact logits matrix or recomputing logits for
+already-certified rows. Set `LIGHTHEAD_SPEC_DRAFT_MODE=native` or
+`LIGHTHEAD_SPEC_TARGET_MODE=native` to compare with the original union route.
+The optional `LIGHTHEAD_ROW_FALLBACK=1` applies to the Native target route.
 
 Set `LIGHTHEAD_SPEC_DRAFT=1` to qualify the greedy draft LM head from its own
 weights on TP1. The draft path counts one row per proposal request. It supports
@@ -164,8 +181,10 @@ metrics for the same prompts with LightHead off, with its target path enabled,
 and with both paths enabled. Keep the vLLM graph mode fixed for that comparison.
 Use `temperature: 0` and `chat_template_kwargs: {"enable_thinking": false}`
 with this checkpoint. Check the `[LightHead] TP1 speculative target replay` and `draft replay` logs to confirm live execution. Per-shape sparse/partial/dense graph counts and bypass reasons distinguish accelerated work from stock execution. A replay may still use the full
-projection when the certificate fails. End-to-end GPU agreement and throughput
-for the EAGLE-3 draft adapter have yet to be measured.
+projection when the certificate fails. Direct-path logs also break down graph
+rows (including padding) into interval-only, direct, Native rescue and dense
+resolution. Verify the new direct and padded routes on the actual GPU;
+acceptance length alone does not establish token-by-token agreement.
 
 ## Runtime settings
 
@@ -178,7 +197,11 @@ for the EAGLE-3 draft adapter have yet to be measured.
 | `LIGHTHEAD_EXPERIMENTAL_BF16` | 1 in ordinary performance mode | Set 0 to disable experimental BF16; strict requires opt-in |
 | `LIGHTHEAD_PRESERVE_MATMUL_PRECISION` | 0 | Preserve BF16 reduction settings and bypass incompatible heads |
 | `LIGHTHEAD_SPEC_DRAFT` | unset | Enable supported TP1 greedy draft heads |
-| `LIGHTHEAD_ROW_FALLBACK` | 0 | Opt in to TP1 greedy target row rescue |
+| `LIGHTHEAD_SPEC_TARGET_MODE` / `LIGHTHEAD_SPEC_DRAFT_MODE` | auto | TP1 greedy route: auto, direct, or native |
+| `LIGHTHEAD_SPEC_DRAFT_SEED` | rowwise | Indexed draft seed projection (native, rowwise, rowwise_splitk) |
+| `LIGHTHEAD_SPEC_DRAFT_SEED_COUNT` | min(8, configured seed count) | Seed count for TP1 direct mapped draft |
+| `LIGHTHEAD_SPEC_PAD_M` | 1 | Enable qualified speculative padding on TP1/TP2 |
+| `LIGHTHEAD_ROW_FALLBACK` | 0 | Opt in to legacy TP1 Native greedy target row rescue |
 | `LIGHTHEAD_SHARE_WORKSPACE` | TP1: shared; TP2: private | Override scratch sharing with 0 or 1 |
 | `LIGHTHEAD_GRAPH_MEMORY` | compact for TP1 performance; legacy otherwise | Select graph storage layout |
 | `LIGHTHEAD_CACHE_DIR` | `$XDG_CACHE_HOME/lighthead` or `~/.cache/lighthead` | Local weight-statistics and Native startup cache |

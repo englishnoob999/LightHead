@@ -67,6 +67,27 @@ class TestCPU(unittest.TestCase):
         self.assertTrue((gather.call_args.args[0] == -1).all())
         self.assertEqual(path.run.call_count, 2)
 
+    def test_padded_speculative_packet_uses_real_rows_and_consensus(self):
+        from collections import Counter
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock
+        from .speculative import DistributedGreedyProjection
+        x = torch.ones((2, 8), dtype=torch.float16)
+        packet = torch.tensor([[1 << 16],[2 << 16],[-1],[-1]])
+        peer = torch.tensor([[10 << 16],[11 << 16]])
+        gather = Mock(side_effect=lambda p,**kw:torch.cat((p,peer),1))
+        path = NS(x=torch.zeros((4,8),dtype=torch.float16),m=4,rank=1,y=packet,
+                  graph=NS(replay=Mock()))
+        projection=DistributedGreedyProjection({4:path},None,Counter(),gather,16,8,2,
+                                                NS(draft_logits=None),dispatch={2:4,4:4})
+        self.assertEqual(projection.project(x).tolist(),[[1,1,1],[2,2,2]])
+        self.assertTrue(bool((path.x==1).all()))
+        self.assertEqual(gather.call_args.args[0].shape,(2,1))
+        self.assertEqual(projection.counts['spec_target_padded_m2_q4'],1)
+        peer[1,0]=-1
+        self.assertIsNone(projection.project(x))
+        self.assertEqual(projection.counts['spec_target_fallback'],1)
+
     @unittest.skipUnless(torch.cuda.is_available(), 'requires CUDA and Triton')
     def test_speculative_local_winner_cuda(self):
         from .speculative import merge_winners

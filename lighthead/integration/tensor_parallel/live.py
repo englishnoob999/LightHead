@@ -58,7 +58,7 @@ def install(runtime_config):
     from lighthead.integration.vllm.greedy_target import sample_target
     from .path import LocalPath
     from .sampler import DeferredSampler
-    from .speculative import DistributedGreedyProjection,merge_winners,shard_range,target_capacities,target_supported
+    from .speculative import DistributedGreedyProjection,merge_winners,shard_range,target_capacities,target_supported,qualify_distributed_padding
     cfg=runtime_config
     if not cfg.get('public_startup') or cfg.get('strategy')!=STRATEGY:
         raise ValueError('TP2 requires public full-gather collective graph configuration')
@@ -399,12 +399,15 @@ def install(runtime_config):
         if not paths:
             state['disabled']=True;state['meta']['startup_rejection']='no common Native-qualified shape';print(f'[LightHead] TP{tp} Stock only: no common Native-qualified shape',flush=True);save();return result
         if spec_target:
-            verification=DistributedGreedyProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,n,stride,tp,self.speculator)
+            spec_dispatch=qualify_distributed_padding(paths,stock,self.model_state.compute_sample_logits,
+                tensor_model_parallel_all_gather,agree,n,stride,tp,padding=pad_m)
+            verification=DistributedGreedyProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,n,stride,tp,self.speculator,dispatch=spec_dispatch)
             state.update(verification=verification,paths=paths)
             torch.cuda.synchronize(w.device)
             extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
             if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra
-            state['meta'].update(ready=True,additional_bytes=extra,speculative_target_shapes=sorted(paths))
+            state['meta'].update(ready=True,additional_bytes=extra,speculative_target_shapes=sorted(paths),speculative_target_dispatch_m={str(m):q for m,q in spec_dispatch.items()})
+            print(f'[LightHead] TP{tp} speculative target rank={rank} padding qualified={[(m,q) for m,q in spec_dispatch.items() if m!=q]}',flush=True)
             print(f'[LightHead] TP{tp} speculative target rank={rank} ready M={sorted(paths)}',flush=True)
             return result
         # Exhaustive binary16 order check on the full global sampler width.
@@ -450,7 +453,7 @@ def install(runtime_config):
         if mixed:state['counts'][f'mixed_prefill_seen_m{m}']+=1
         verification=state['verification']
         if verification is not None:
-            reason=verification_issue(self,self.sampler,ib,grammar_output,m,verification.paths,target_vocab=verification.vocab)
+            reason=verification_issue(self,self.sampler,ib,grammar_output,m,verification.paths,target_vocab=verification.vocab,dispatch=verification.dispatch)
             if reason is None:
                 tokens = verification.project(hidden_states[ib.logits_indices])
                 if tokens is not None:

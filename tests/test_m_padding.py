@@ -18,9 +18,9 @@ class PaddingPolicy(unittest.TestCase):
         self.assertTrue(padding_enabled('performance', 1))
         self.assertFalse(padding_enabled('strict', 1))
         self.assertTrue(padding_enabled('performance', 2))
-        self.assertFalse(padding_enabled('performance', 2, speculative=True))
+        self.assertTrue(padding_enabled('performance', 2, speculative=True))
         self.assertFalse(padding_enabled('performance', 2, audit=True))
-        self.assertFalse(padding_enabled('performance', 1, speculative=True))
+        self.assertTrue(padding_enabled('performance', 1, speculative=True))
         self.assertFalse(padding_enabled('performance', 1, audit=True))
         # Padding must not allocate more graphs than the original exact-M plan.
         self.assertEqual(shapes(64, padding=True), list(range(1,17))+[32,64])

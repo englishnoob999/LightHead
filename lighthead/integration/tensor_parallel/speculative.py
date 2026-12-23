@@ -1,5 +1,6 @@
 """Merge certified vocabulary-shard winners for compact greedy verification."""
-from lighthead.integration.shape_policy import MAX_SPEC_M, MAX_SPEC_SEED_UNION
+from lighthead.integration.shape_policy import MAX_SPEC_M, MAX_SPEC_SEED_UNION, dispatch_shapes
+from lighthead.integration.vllm.speculative import qualify_speculative_dispatch, stage_speculative_input, padded_projection_matches
 
 
 def target_supported(runner, spec, rejection_sampler_type):
@@ -59,9 +60,39 @@ def merge_winners(packet, vocab, padded_shard, tp):
     return ids.gather(1, values.argmax(dim=1, keepdim=True)).squeeze(1)
 
 
+def qualify_distributed_padding(paths, stock, full_projection, gather, agree,
+                                vocab, padded_shard, tp, *, padding=False):
+    """Every rank must accept the actual-M mapping before dispatching it."""
+    import torch
+    def probe(rows, path):
+        dev = path.x.device
+        gen = torch.Generator(device=dev).manual_seed(27139 + rows)
+        for scale in (.125, 1.0):
+            real = torch.randn((rows,path.d), device=dev, dtype=path.x.dtype, generator=gen) * scale
+            stage_speculative_input(path.x, real)
+            local_ok = padded_projection_matches(stock, real, path.x)
+            # Do not short circuit a collective because a local rank failed.
+            full_ok = padded_projection_matches(full_projection, real, path.x)
+            if agree(local_ok and full_ok, dev) != tp:
+                return False
+            reference = full_projection(real).argmax(dim=1)
+            path.graph.replay()
+            token = merge_winners(gather(path.y[:rows], dim=-1), vocab, padded_shard, tp)
+            # All ranks use the real-M original stock projection on sentinel.
+            if agree(token is None or torch.equal(token, reference), dev) != tp:
+                return False
+        return True
+    plan = qualify_speculative_dispatch(paths, padding=padding, probe=probe)
+    if padding:
+        for path in paths.values():
+            path.stats.zero_()
+    return plan
+
+
 class DistributedGreedyProjection:
-    def __init__(self, paths, scratch, counts, gather, vocab, padded_shard, tp, speculator):
+    def __init__(self, paths, scratch, counts, gather, vocab, padded_shard, tp, speculator, *, dispatch=None):
         self.paths = paths
+        self.dispatch = dispatch_shapes(paths) if dispatch is None else dispatch
         self.scratch = scratch
         self.counts = counts
         self.gather = gather
@@ -75,14 +106,21 @@ class DistributedGreedyProjection:
 
         # The runner uses replicated batch metadata to enter the same collective
         # on each rank. A locally ineligible rank still sends a sentinel packet.
-        path = self.paths[hidden_states.shape[0]]
+        rows = hidden_states.shape[0]
+        path = self.paths[self.dispatch[rows]]
         if (getattr(self.speculator, 'draft_logits', None) is None
-                and hidden_states.shape == path.x.shape and hidden_states.dtype == path.x.dtype
+                and hidden_states.shape[1:] == path.x.shape[1:] and 0 < rows <= path.m
+                and hidden_states.dtype == path.x.dtype
                 and hidden_states.device == path.x.device
                 and (self.scratch is None or self.scratch.admits(torch.cuda.current_stream(path.x.device)))):
-            packet = path.run(hidden_states)
+            if rows == path.m:
+                packet = path.run(hidden_states)
+            else:
+                stage_speculative_input(path.x, hidden_states)
+                path.graph.replay()
+                packet = path.y[:rows]
         else:
-            packet = path.x.new_full((path.m, 1), -1, dtype=torch.int64)
+            packet = path.x.new_full((rows, 1), -1, dtype=torch.int64)
 
         token = merge_winners(self.gather(packet, dim=-1), self.vocab, self.padded_shard, self.tp)
         if token is None:
@@ -91,6 +129,11 @@ class DistributedGreedyProjection:
                 print(f'[LightHead] TP{self.tp} speculative target collective fallback M={path.m}',flush=True)
             return None
         self.counts['spec_target_accelerated'] += 1
+        if rows != path.m:
+            k=f'spec_target_padded_m{rows}_q{path.m}'
+            self.counts[k]=self.counts.get(k,0)+1
+            if self.counts[k]==1 and path.rank==0:
+                print(f'[LightHead] TP{self.tp} speculative target padded M={rows} Q={path.m}',flush=True)
         if self.counts['spec_target_accelerated'] == 1 and path.rank == 0:
             print(f'[LightHead] TP{self.tp} speculative target accelerated M={path.m}', flush=True)
         # The three greedy consumers share the same finite certified winner.

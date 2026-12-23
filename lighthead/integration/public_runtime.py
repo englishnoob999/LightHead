@@ -46,6 +46,10 @@ def options(tp, max_m=None, *, decode_widths=None):
     audit=os.getenv('LIGHTHEAD_DEV_FULL_AUDIT')=='1'
     if audit:policy='strict'
     padding=padding_enabled(policy,tp,speculative=speculative,audit=audit)
+    if speculative:
+        spec_padding=os.getenv('LIGHTHEAD_SPEC_PAD_M','1')
+        if spec_padding not in ('0','1'):raise ValueError('LIGHTHEAD_SPEC_PAD_M must be 0 or 1')
+        padding &= spec_padding=='1'
     requested=os.getenv('LIGHTHEAD_BATCH_SIZES')
     selected=shapes(m,[int(v) for v in requested.split(',')] if requested else None,decode_widths=decode_widths,split_seeds=split_seeds,padding=padding)
     cache_dir=os.getenv('LIGHTHEAD_CACHE_DIR')

@@ -4,6 +4,7 @@ from contextvars import ContextVar
 import os
 import inspect
 from threading import get_ident
+from lighthead.integration.shape_policy import dispatch_shapes
 
 
 def draft_enabled(spec):
@@ -75,9 +76,84 @@ def valid_draft_targets(targets, draft_vocab, target_vocab):
     )
 
 
-def verification_issue(runner,sampler,batch,grammar_output,rows,paths,*,target_vocab=None):
+def qualify_speculative_dispatch(paths, *, padding=False, probe=None):
+    """Prefer exact M. Admit a larger capture only after an actual-M check.
+
+    Performance-mode cross-M equivalence is empirical, not a proof that all
+    native GEMM reduction orders agree for arbitrary inputs. A failed check
+    does not disable any exact path. No extra CUDA graphs are allocated.
+    """
+    plan = dispatch_shapes(paths, padding=padding)
+    if padding and probe is None:
+        raise ValueError('speculative padding requires actual-M qualification')
+    return {m: q for m, q in plan.items() if m == q or probe(m, paths[q])}
+
+
+def stage_speculative_input(destination, hidden_states):
+    """Replicate one real row into the suffix; zero rows create vocab-wide ties."""
+    rows = hidden_states.shape[0]
+    if rows == destination.shape[0]:
+        destination.copy_(hidden_states)
+    else:
+        destination[:rows].copy_(hidden_states)
+        destination[rows:].copy_(hidden_states[:1].expand_as(destination[rows:]))
+
+
+def padded_projection_matches(stock_projection, real, padded):
+    """Check bitwise dense logits, not merely matching sampled winners."""
+    import torch
+    a = stock_projection(real)
+    b = stock_projection(padded)
+    if a is None or b is None:return False
+    b = b[:real.shape[0]]
+    return (a.shape == b.shape and a.dtype == b.dtype and torch.equal(
+        a.contiguous().view(torch.int16), b.contiguous().view(torch.int16)))
+
+
+def qualify_tp1_padding(paths, stock_projection, *, role, stock_draft_tokens=None,
+                        padding=False):
+    """Check actual-M native bits and both sparse/forced fallback outputs."""
+    import torch
+    def probe(rows, path):
+        gen = torch.Generator(device=path.x.device).manual_seed(27139 + rows)
+        for scale in (.125, 1.0):
+            real = torch.randn((rows, path.x.shape[1]), device=path.x.device,
+                               dtype=path.x.dtype, generator=gen) * scale
+            stage_speculative_input(path.x, real)
+            if not padded_projection_matches(stock_projection, real, path.x):
+                return False
+            if stock_draft_tokens is not None:
+                expected = stock_draft_tokens(real)
+                output = lambda: path.draft_tokens[:rows]
+            elif role == 'target':
+                expected = stock_projection(real).argmax(dim=1, keepdim=True).expand(-1,3)
+                output = lambda: path.target_tokens[:rows]
+            else:
+                expected = stock_projection(real).argmax(dim=1)
+                output = lambda: path.y[:rows].argmax(dim=1)
+            try:
+                path.force.fill_(True)
+                path.graph.replay()
+                if int(path.route.item()) != 0 or not torch.equal(output(), expected):
+                    return False
+                path.force.zero_()
+                path.graph.replay()
+                if not torch.equal(output(), expected):
+                    return False
+            finally:
+                path.force.zero_()
+        return True
+    plan = qualify_speculative_dispatch(paths, padding=padding, probe=probe)
+    if padding:
+        for path in paths.values():
+            path.reset_stats()
+    return plan
+
+
+def verification_issue(runner,sampler,batch,grammar_output,rows,paths,*,target_vocab=None,dispatch=None):
     if batch.num_reqs==0:return 'empty batch'
-    if rows not in paths:return 'unqualified M'
+    bucket=rows if dispatch is None else dispatch.get(rows)
+    if bucket not in paths:return 'unqualified M'
     if grammar_output is not None:return 'grammar mask'
     if runner.batch_sharder is not None:return 'sampler batch sharding'
     if batch.logits_indices.numel()!=rows or batch.num_reqs+batch.num_draft_tokens!=rows:return 'logits row geometry'
@@ -85,7 +161,7 @@ def verification_issue(runner,sampler,batch,grammar_output,rows,paths,*,target_v
     if runner.rejection_sampler.watermark_key is not None:return 'watermark'
     if batch.num_draft_tokens:
         draft_logits=runner.speculator.draft_logits
-        if draft_logits is not None and draft_logits.values.shape[-1]<(paths[rows].n if target_vocab is None else target_vocab):
+        if draft_logits is not None and draft_logits.values.shape[-1]<(paths[bucket].n if target_vocab is None else target_vocab):
             return 'draft cache vocabulary'
     indices=batch.idx_mapping_np
     if len(indices)!=batch.num_reqs or any(int(i)<0 for i in indices):return 'request index mapping'
@@ -98,8 +174,8 @@ def verification_issue(runner,sampler,batch,grammar_output,rows,paths,*,target_v
     return None
 
 
-def verification_allowed(runner,sampler,batch,grammar_output,rows,paths,*,target_vocab=None):
-    return verification_issue(runner,sampler,batch,grammar_output,rows,paths,target_vocab=target_vocab) is None
+def verification_allowed(runner,sampler,batch,grammar_output,rows,paths,*,target_vocab=None,dispatch=None):
+    return verification_issue(runner,sampler,batch,grammar_output,rows,paths,target_vocab=target_vocab,dispatch=dispatch) is None
 
 
 def log_spec_bypass(counts,role,rows,reason,*,prefix='TP1'):
@@ -113,8 +189,9 @@ def log_spec_bypass(counts,role,rows,reason,*,prefix='TP1'):
 
 
 class GreedyProjection:
-    def __init__(self, paths, scratch, counts, role):
+    def __init__(self, paths, scratch, counts, role, *, dispatch=None):
         self.paths = paths
+        self.dispatch = dispatch_shapes(paths) if dispatch is None else dispatch
         self.scratch = scratch
         self.counts = counts
         self.role = role
@@ -128,10 +205,15 @@ class GreedyProjection:
     def _poll_routes(self):
         for m,(buffer,event,pending) in list(self.route_snapshots.items()):
             if pending and event.query():
-                dense,sparse,partial=map(int,buffer.tolist())
+                values=list(map(int,buffer.tolist()))
+                dense,sparse,partial=values[:3]
+                resolved=''
+                if len(values)==7:
+                    early,direct,native,dense_rows=values[3:]
+                    resolved=f'; graph rows interval={early} direct={direct} native_rescue={native} dense={dense_rows}' 
                 attempted=self.counts.get(f'lighthead_speculative_{self.role}_attempted_rows',0)
                 bypass=self.counts.get(f'lighthead_speculative_{self.role}_bypass_rows',0)
-                print(f'[LightHead] TP1 speculative {self.role} M={m}: graph steps sparse={sparse} partial={partial} dense={dense}; host rows replay={attempted} bypass={bypass}',flush=True)
+                print(f'[LightHead] TP1 speculative {self.role} M={m}: graph steps sparse={sparse} partial={partial} dense={dense}; host rows replay={attempted} bypass={bypass}{resolved}',flush=True)
                 self.route_snapshots[m]=(buffer,event,False)
 
     def _snapshot_route(self,path):
@@ -143,10 +225,10 @@ class GreedyProjection:
         replay_count=self.counts[f'lighthead_speculative_{self.role}_m{m}_attempted']
         if replay_count!=1 and replay_count%128:return
         if m not in self.route_snapshots:
-            self.route_snapshots[m]=(torch.empty(3,dtype=torch.int64,pin_memory=True),torch.cuda.Event(),False)
+            self.route_snapshots[m]=(torch.empty(7 if getattr(path,'greedy_direct',False) else 3,dtype=torch.int64,pin_memory=True),torch.cuda.Event(),False)
         buffer,event,pending=self.route_snapshots[m]
         if not pending:
-            buffer.copy_(path.route_counts[:3],non_blocking=True)
+            buffer.copy_(path.route_counts[:buffer.numel()],non_blocking=True)
             event.record()
             self.route_snapshots[m]=(buffer,event,True)
 
@@ -156,10 +238,11 @@ class GreedyProjection:
         rows=hidden_states.shape[0] if hidden_states.ndim else 0
         if hidden_states.ndim != 2 or not hidden_states.is_cuda:
             self.bypass(rows,'hidden state contract');return None
-        path = self.paths.get(rows)
+        path = self.paths.get(self.dispatch.get(rows))
         if path is None:
             self.bypass(rows,'unqualified M');return None
-        if (hidden_states.shape != path.x.shape or hidden_states.dtype != path.x.dtype
+        if (hidden_states.shape[1:] != path.x.shape[1:] or not 0 < rows <= path.m
+                or hidden_states.dtype != path.x.dtype
                 or hidden_states.device != path.x.device):
             self.bypass(rows,'tensor contract');return None
         with torch.cuda.device(hidden_states.device):
@@ -173,18 +256,23 @@ class GreedyProjection:
                 self.scratch is not None and not self.scratch.admits(stream)
             ):
                 self.bypass(rows,'workspace stream');return None
-            path.x.copy_(hidden_states)
+            stage_speculative_input(path.x, hidden_states)
             path.graph.replay()
             key = f"lighthead_speculative_{self.role}_m{path.m}_attempted"
             self.counts[key] = self.counts.get(key,0)+1
             total=f'lighthead_speculative_{self.role}_attempted_rows'
             self.counts[total]=self.counts.get(total,0)+rows
+            if rows != path.m:
+                k=f'lighthead_speculative_{self.role}_padded_m{rows}_q{path.m}'
+                self.counts[k]=self.counts.get(k,0)+1
+                if self.counts[k]==1:
+                    print(f'[LightHead] TP1 speculative {self.role} padded M={rows} Q={path.m}',flush=True)
             if self.counts[key] == 1:
                 print(f"[LightHead] TP1 speculative {self.role} replay M={path.m}", flush=True)
             self._snapshot_route(path)
         if self.role == "target":
-            return path.target_tokens
-        return path.draft_tokens if path.draft_targets is not None else path.y
+            return path.target_tokens[:rows]
+        return (path.draft_tokens if path.draft_targets is not None else path.y)[:rows]
 
     @contextmanager
     def for_sample(self):

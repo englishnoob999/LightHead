@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native"):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -54,8 +54,14 @@ class DynamicServingPath(DynamicCapacityPath):
         self.legacy=True;self.head_only=False
         self.greedy_logits = greedy_logits
         self.greedy_target = greedy_target
-        self.rowwise_target = greedy_target and row_fallback and m > 1
-        if not self.rowwise_target:
+        self.greedy_direct=bool(greedy_direct)
+        self.greedy_seed_mode=greedy_seed_mode
+        if self.greedy_direct and (not greedy_logits or x.dtype!=torch.float16 or not (greedy_target or draft_targets is not None)):
+            raise ValueError('direct greedy requires FP16 token-only target or mapped draft')
+        if greedy_seed_mode!='native' and not self.greedy_direct:
+            raise ValueError('indexed seed is restricted to certified direct greedy')
+        self.rowwise_target = greedy_target and row_fallback and m > 1 and not self.greedy_direct
+        if not self.rowwise_target and not self.greedy_direct:
             self._keys={c:torch.full((m,c),n,device=dev,dtype=torch.int32) for c in self.active_caps}
             self._values={c:torch.full((m,c),-torch.inf,device=dev,dtype=x.dtype) for c in self.active_caps}
         self.compact_memory=bool(compact_memory and not greedy_logits and len(self.active_caps)==1)
@@ -87,11 +93,20 @@ class DynamicServingPath(DynamicCapacityPath):
         if not greedy_logits:
             self.sampler.actual_m=self.active_m
             if self.query_rescue:self.sampler.enable_query_rescue(4,x.dtype)
-        BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph,keep_logits=not greedy_target,logits_buffer=logits,release_warm=self.compact_memory)
+        BatchPath.__init__(self,head,x,'union',caps,{c:m for c in self.active_caps},seed_count,graph,keep_logits=not greedy_target and draft_targets is None,logits_buffer=logits,release_warm=self.compact_memory)
         self.reset_stats()
 
     def execute(self,if_body,warm=False):
         x=self.x;h=self.head;m=self.m;n=self.n;dev=x.device;capmax=self.capmax
+        if self.greedy_direct:
+            from .greedy_direct import execute_greedy_direct
+            # Unlike native union rescore, the direct path carries row-local
+            # stock-logit uncertainty bounds all the way to the token ID.
+            self.state=h.candidates_dynamic(x,self.seed_cap,self.seed_count,
+                rowwise=True,seed_mode=self.greedy_seed_mode)
+            tokens=execute_greedy_direct(self,if_body,self.state)
+            count_greedy_route[(1,)](self.route,self.route_counts,num_warps=1)
+            return tokens
         if self.rowwise_target:
             self.state = h.candidates_dynamic(x, self.seed_cap, self.seed_count, rowwise=True)
             tokens=execute_rowwise_target(self, if_body, self.state)
