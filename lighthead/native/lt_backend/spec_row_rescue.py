@@ -146,7 +146,10 @@ def execute_rowwise_sampling(path,if_body,state):
     path.used_capacity.zero_()
 
     if spec_compact and path.spec_direct:
-        from .stochastic_direct import direct_pack
+        if path.spec_direct_mode=='exact':
+            from .stochastic_direct import direct_pack
+        else:
+            from .direct_rescore import direct_pack_qualified as direct_pack
         from .spec_compact_path import claim_compact
         dc=path.spec_direct_cap
         direct_bad=torch.empty_like(row_bad)

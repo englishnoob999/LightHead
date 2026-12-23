@@ -492,9 +492,10 @@ def install(runtime_config):
                 path_options.update(spec_rowwise=True,spec_rescue_q=q_rescue)
                 from .spec_sampling import compact_enabled
                 use_compact=bool(compatible and compact_enabled(runner))
+                stoch_direct=os.getenv('LIGHTHEAD_SPEC_STOCH_DIRECT','1')
                 path_options.update(spec_compact=use_compact,
-                    spec_direct=use_compact and m>=16 and w.dtype==torch.float16
-                    and os.getenv('LIGHTHEAD_SPEC_STOCH_DIRECT','1')!='0')
+                    spec_direct=use_compact and m>=16 and w.dtype==torch.float16 and stoch_direct!='0',
+                    spec_direct_mode='exact' if stoch_direct=='exact' else 'qualified')
             if greedy_logits:
                 from .greedy_policy import speculative_greedy_mode,speculative_seed_mode
                 greedy_direct=speculative_greedy_mode(role,compatible=compatible and mode=='speed',
@@ -695,8 +696,9 @@ def install(runtime_config):
             plugin.LOADED['lighthead_runtime']['compact_cross_shape_checked_ms']=sorted(paths)
             print(f'[LightHead] compact graph cross-shape checks passed M={sorted(paths)}',flush=True)
         if greedy_logits:
+            padding_failures={}
             spec_dispatch=qualify_tp1_padding(paths, stock_projection, role=role,
-                stock_draft_tokens=stock_draft_tokens, padding=pad_m)
+                stock_draft_tokens=stock_draft_tokens, padding=pad_m, failures=padding_failures)
         torch.cuda.synchronize(w.device)
         if compact:torch.cuda.empty_cache()
         plugin.LOADED['lighthead_runtime']['graph_memory_final']=report_memory(f'TP1 {graph_memory} graph memory final')
@@ -715,7 +717,7 @@ def install(runtime_config):
                 meta_runtime=plugin.LOADED['lighthead_runtime']
                 meta_runtime['speculative_target_sampling_compact_shapes']=compact_ms
                 meta_runtime['speculative_target_sampling_direct_shapes']=stoch_direct_ms
-                print(f'[LightHead] TP1 speculative target_sampling compact qualified M={compact_ms}; stochastic direct M={stoch_direct_ms}',flush=True)
+                print(f'[LightHead] TP1 speculative target_sampling compact qualified M={compact_ms}; stochastic direct M={stoch_direct_ms}; direct mode={("exact" if os.getenv("LIGHTHEAD_SPEC_STOCH_DIRECT")=="exact" else "qualified")}',flush=True)
                 if compact_ms:mode_label+=' (compact rejection enabled)'
             if any(path.rowwise_target for path in paths.values()):
                 mode_label += ' (row fallback enabled)'
@@ -730,6 +732,7 @@ def install(runtime_config):
             meta[f'speculative_{role}_missing_shapes']=sorted(set(cfg['batch_sizes'])-set(paths))
             meta[f'speculative_{role}_signature_fallback_ms']=[m for m in sorted(paths) if qualification[str(m)].get('signature_policy')=='bitwise_fallback']
             meta[f'speculative_{role}_dispatch_m']={str(m):q for m,q in spec_dispatch.items()}
+            meta[f'speculative_{role}_padding_rejections']=padding_failures
             print(f'[LightHead] TP1 speculative {role} padding qualified={[(m,q) for m,q in spec_dispatch.items() if m!=q]}',flush=True)
             meta['ready']=True
             print(f'[LightHead] TP1 speculative {role} ready M={sorted(paths)}{mode_label}; missing={meta[f"speculative_{role}_missing_shapes"]}', flush=True)

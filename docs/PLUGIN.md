@@ -122,10 +122,15 @@ No full-vocabulary logits are materialized for a certified row in the timed
 compact path. Optional shadow mode materializes the actual compact filtered
 support and compares both distributions and sampled output against native.
 
-For M>=16, the FP16 stochastic target also tries row-local directed rescore:
-a candidate is omitted only if its upper bound is strictly below the kth exact
-logit; all potentially surviving FP16 values and cutoff ties must be certified.
-Unresolved rows use the existing Native candidate union before dense rescue.
+For M>=16, the FP16 stochastic target also tries the ordinary direct-fused
+performance rescore: reuse Native seed values and fuse short-list or tiled
+FP32 terminal dot products with packing. Row-local malformed or overflow
+packets fall back to the Native union, and the existing sampling certificate
+checks complete membership and cutoff ties. As with ordinary direct-fused
+performance mode, terminal FP16 rounding is empirically qualified against
+the stock top-k support and native filtered distribution; it is not an
+all-input bitwise proof. Set `LIGHTHEAD_SPEC_STOCH_DIRECT=exact` for outward
+interval equality on all potentially surviving top-k values (more conservative);
 `LIGHTHEAD_SPEC_STOCH_DIRECT=0` disables the direct attempt;
 `LIGHTHEAD_SPEC_COMPACT=0` retains the previous native-rejection route.
 Startup failures retry the previous qualified path and report the reason.

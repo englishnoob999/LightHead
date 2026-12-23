@@ -175,7 +175,16 @@ class SpecSamplingGPU(unittest.TestCase):
         self.assertEqual(p.route_counts[3:].tolist(),[1,1,0,1])
         actual=materialize(p) if compact else p.y
         self.assertTrue(validate_sampling_projection(stock[:2],actual[:2],2,support_only=True))
-        if compact:self.assertTrue(check_results(p,stock))
+        if compact:
+            # The reference must use the real M, not padded Q. Below-cutoff
+            # native rounding differences may be ignored but any changed
+            # retained value or cutoff tie must still fail.
+            self.assertTrue(check_results(p,stock[:2]))
+            reference=stock[:2].clone()
+            reference[0,20]=-5.
+            self.assertTrue(check_results(p,reference))
+            reference[0,20]=9.
+            self.assertFalse(check_results(p,reference))
         self.assertGreater(qualify_rescue_size(lambda z:F.linear(z,w),(x,),2),0)
         other=stock.clone()
         other[0,20]=-5.

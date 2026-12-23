@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified"):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -60,6 +60,8 @@ class DynamicServingPath(DynamicCapacityPath):
         self.spec_rescue_q=int(spec_rescue_q) if self.spec_rowwise else 0
         self.spec_compact=bool(spec_compact and self.spec_rowwise)
         self.spec_direct=bool(spec_direct and self.spec_compact and x.dtype==torch.float16)
+        self.spec_direct_mode=spec_direct_mode
+        if self.spec_direct_mode not in ("qualified","exact"):raise ValueError("unknown speculative direct mode")
         if self.spec_rowwise:
             self.spec_force_rows=torch.zeros(m,device=dev,dtype=torch.bool)
             self.spec_actual_m=torch.full((),m,device=dev,dtype=torch.int32)

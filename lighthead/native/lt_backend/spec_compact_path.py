@@ -31,7 +31,9 @@ def init_compact(path,x):
     # Every captured graph must own the exact tensors it borrowed.
     path.spec_filter_buffers={}
     if path.spec_direct:
-        c=min(512,max(path.active_caps))
+        # Keep the common direct packet small. Large lists use Native rescue.
+        limit=512 if path.spec_direct_mode=="exact" else max(128,path.spec_max_k)
+        c=min(limit,max(path.active_caps))
         path.spec_direct_cap=c
         path.spec_direct_keys=torch.empty((m,c),device=dev,dtype=torch.int32)
         path.spec_direct_raw=torch.empty((m,c),device=dev,dtype=x.dtype)
@@ -231,13 +233,29 @@ def materialize_filtered(path,fallback_filtered):
     return torch.where(path.spec_done[:rows,None],out[:rows],fallback_filtered)
 
 
-def check_results(path,raw):
-    accept,token=native_row_results(raw,path.spec_k,path.spec_p,path.spec_temperature,
-        path.spec_next_draft,path.spec_seeds,path.spec_positions,path.fp64)
+def results_issue(path,raw):
+    """Check the actual-M compact output against actual-M native row results.
+
+    A padded graph may expose Q rows, but native stock must run with M rows
+    and all request/RNG metadata must be sliced consistently to M. The
+    fallback projection is materialized and filtered at M, never at Q.
+    """
     rows=int(path.spec_actual_m.item())
+    if not 0<rows<=path.m or raw.ndim!=2 or raw.shape[0]<rows or raw.shape[1]!=path.n:
+        return 'actual-M raw shape'
+    raw=raw[:rows].contiguous()
+    k,p,temp=(path.spec_k[:rows],path.spec_p[:rows],path.spec_temperature[:rows])
+    draft,seeds,pos=(path.spec_next_draft[:rows],path.spec_seeds[:rows],path.spec_positions[:rows])
+    accept,token=native_row_results(raw,k,p,temp,draft,seeds,pos,path.fp64)
     a=path.spec_accept[:rows];t=path.spec_token[:rows]
-    stock=filter_dense(raw,path.spec_k,path.spec_p,path.spec_temperature)
-    projected=filter_dense(materialize(path),path.spec_k,path.spec_p,path.spec_temperature)
+    stock=filter_dense(raw,k,p,temp)
+    projected=filter_dense(materialize(path)[:rows].contiguous(),k,p,temp)
     actual=materialize_filtered(path,projected)
-    return bool(torch.equal(stock[:rows],actual[:rows]) and torch.equal(a,accept[:rows])
-                and torch.equal(t[~a],token[:rows][~a]))
+    if not torch.equal(stock,actual):return 'compact filtered support or values'
+    if not torch.equal(a,accept):return 'compact accept/reject'
+    if not torch.equal(t[~a],token[~a]):return 'compact correction token'
+    return None
+
+
+def check_results(path,raw):
+    return results_issue(path,raw) is None

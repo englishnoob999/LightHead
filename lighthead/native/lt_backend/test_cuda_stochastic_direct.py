@@ -80,6 +80,35 @@ class DirectPacketTests(unittest.TestCase):
         self.assertEqual(emitted[0].item(),0)
         self.assertEqual(self.keys[0].tolist(),[self.n]*self.n)
 
+    def test_qualified_direct_short_and_long_independent_rows(self):
+        from .direct_rescore import direct_pack_qualified
+        for n in (8,64):
+            with self.subTest(n=n):
+                w=torch.zeros((n,self.d),device=self.dev,dtype=torch.float16)
+                w[:,0]=torch.arange(n,device=self.dev,dtype=torch.float16)
+                stock=torch.nn.functional.linear(self.x,w)
+                self.path.head.w=w
+                self.path.head.n=n
+                terminal=torch.arange(1,n,device=self.dev,dtype=torch.int32).expand(self.m,-1).contiguous()
+                terminal=torch.cat((terminal,torch.full((self.m,1),-1,device=self.dev,dtype=torch.int32)),dim=1)
+                state=dict(seed=self.state['seed'],seed_values=stock[:,:1].float().contiguous(),
+                    terminal_ids=terminal,terminal=torch.full((self.m,),n-1,device=self.dev,dtype=torch.int32),
+                    counts=torch.full((self.m,),n,device=self.dev,dtype=torch.int32),
+                    mask=torch.ones((self.m,n),device=self.dev,dtype=torch.bool),bad=torch.zeros_like(self.bad))
+                state['bad'][1]=1
+                state['terminal'][2]=n # overflow isolated to row 2
+                keys=torch.empty((self.m,n),device=self.dev,dtype=torch.int32)
+                raw=torch.empty((self.m,n),device=self.dev,dtype=torch.float16)
+                emitted=torch.empty_like(self.bad)
+                direct_pack_qualified(self.path,state,lambda pred,body:body() if bool(pred.item()) else None,
+                    keys,raw,self.bad,n,emitted_count=emitted)
+                self.assertEqual(self.bad.tolist(),[0,1,1,0])
+                self.assertEqual(keys[0].tolist(),list(range(n)))
+                self.assertEqual(keys[3].tolist(),list(range(n)))
+                torch.testing.assert_close(raw[[0,3]],stock[[0,3]],rtol=0,atol=0)
+                self.assertTrue(bool((keys[1:3]==n).all()))
+                self.assertTrue(bool(torch.isneginf(raw[1:3]).all()))
+
     def test_noncollapsed_interval_and_force_route(self):
         self.path.head.acc=.1
         self.run_pack()

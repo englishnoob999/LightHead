@@ -111,55 +111,92 @@ def padded_projection_matches(stock_projection, real, padded):
 
 
 def qualify_tp1_padding(paths, stock_projection, *, role, stock_draft_tokens=None,
-                        padding=False):
-    """Check actual-M native bits and both sparse/forced fallback outputs."""
+                        padding=False, failures=None):
+    """Check actual-M support, native filtering and forced/normal graph outputs.
+
+    Finite-k stochastic routing only requires equality of raw retained
+    top-k values (including all cutoff ties) and the installed native
+    filtered result. Do not reject on irrelevant below-cutoff differences.
+    All other projections retain the original dense bitwise precheck.
+    """
     import torch
+    failures={} if failures is None else failures
+
+    def fail(rows,path,reason):
+        failures.setdefault(reason,[]).append((rows,path.m))
+        return False
+
     def probe(rows, path):
         gen = torch.Generator(device=path.x.device).manual_seed(27139 + rows)
+        stochastic=role=='target_sampling'
+        compact=bool(stochastic and getattr(path,'spec_compact',False))
         for scale in (.125, 1.0):
             real = torch.randn((rows, path.x.shape[1]), device=path.x.device,
                                dtype=path.x.dtype, generator=gen) * scale
             stage_speculative_input(path.x, real)
-            if not padded_projection_matches(stock_projection, real, path.x):
-                return False
+            stock=stock_projection(real)
+            if stochastic:
+                from lighthead.native.lt_backend.spec_sampling import topk_equivalent,validate_sampling_projection
+                padded=stock_projection(path.x)[:rows].contiguous()
+                if not topk_equivalent(stock,padded,path.spec_max_k):
+                    return fail(rows,path,'native top-k values or cutoff ties')
+                if not validate_sampling_projection(stock,padded,path.spec_max_k,support_only=True):
+                    return fail(rows,path,'native filtered distribution')
+            elif not padded_projection_matches(stock_projection, real, path.x):
+                return fail(rows,path,'native raw bits')
+            saved_draft=None
             if stock_draft_tokens is not None:
                 expected = stock_draft_tokens(real)
                 output = lambda: path.draft_tokens[:rows]
             elif role == 'target':
-                expected = stock_projection(real).argmax(dim=1, keepdim=True).expand(-1,3)
+                expected = stock.argmax(dim=1, keepdim=True).expand(-1,3)
                 output = lambda: path.target_tokens[:rows]
             else:
-                expected = stock_projection(real).argmax(dim=1)
-                if getattr(path,'spec_compact',False):
-                    from lighthead.native.lt_backend.spec_compact_path import materialize
+                expected = stock.argmax(dim=1)
+                if compact:
+                    from lighthead.native.lt_backend.spec_compact_path import materialize,results_issue
                     output=lambda:materialize(path)[:rows].argmax(dim=1)
+                    # Explicitly exercise acceptance and correction/bonus with
+                    # the same staged synthetic metadata as actual-M reference.
+                    saved_draft=path.spec_next_draft.clone()
+                    path.spec_next_draft[:rows].copy_(expected)
+                    path.spec_next_draft[:rows:3]=-1
+                    path.spec_next_draft[rows:]=-1
                 else:output = lambda: path.y[:rows].argmax(dim=1)
             try:
                 if getattr(path,'spec_rowwise',False):path.spec_actual_m.fill_(rows)
                 path.force.fill_(True)
                 path.graph.replay()
                 if int(path.route.item()) != 0 or not torch.equal(output(), expected):
-                    return False
+                    return fail(rows,path,'forced fallback winner or route')
+                if stochastic:
+                    actual=(materialize(path) if compact else path.y)[:rows].contiguous()
+                    if not validate_sampling_projection(stock,actual,path.spec_max_k,support_only=True):
+                        return fail(rows,path,'forced fallback filtered distribution')
+                    if compact and (issue:=results_issue(path,stock)) is not None:
+                        return fail(rows,path,'forced '+issue)
                 path.force.zero_()
                 path.graph.replay()
                 if not torch.equal(output(), expected):
-                    return False
-                if role=='target_sampling':
-                    from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection
-                    actual=materialize(path)[:rows] if getattr(path,'spec_compact',False) else path.y[:rows]
-                    if not validate_sampling_projection(stock_projection(real),actual,path.spec_max_k,support_only=getattr(path,"spec_rowwise",False)):
-                        return False
-                    if getattr(path,'spec_compact',False):
-                        from lighthead.native.lt_backend.spec_compact_path import check_results
-                        if not check_results(path,stock_projection(path.x)):return False
+                    return fail(rows,path,'normal winner')
+                if stochastic:
+                    actual=(materialize(path) if compact else path.y)[:rows].contiguous()
+                    if not validate_sampling_projection(stock,actual,path.spec_max_k,support_only=True):
+                        return fail(rows,path,'normal filtered distribution')
+                    if compact and (issue:=results_issue(path,stock)) is not None:
+                        return fail(rows,path,'normal '+issue)
             finally:
                 path.force.zero_()
                 if getattr(path,'spec_rowwise',False):path.spec_actual_m.fill_(path.m)
+                if saved_draft is not None:path.spec_next_draft.copy_(saved_draft)
         return True
     plan = qualify_speculative_dispatch(paths, padding=padding, probe=probe)
     if padding:
         for path in paths.values():
             path.reset_stats()
+        if failures:
+            summary={reason:len(shapes) for reason,shapes in failures.items()}
+            print(f'[LightHead] TP1 speculative {role} padding rejected counts={summary}; M:Q by reason={failures}',flush=True)
     return plan
 
 
