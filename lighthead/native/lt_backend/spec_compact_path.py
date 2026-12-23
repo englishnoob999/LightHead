@@ -63,6 +63,14 @@ def init_compact(path,x):
     path.spec_token=torch.full((m,),-1,device=dev,dtype=torch.int64)
     path.spec_certain=torch.zeros(m,device=dev,dtype=torch.bool)
     path.spec_direct_count=torch.zeros(1,device=dev,dtype=torch.int64)
+    path.spec_sampler_rescue_count=torch.zeros_like(path.spec_direct_count)
+    # A complete raw top-k packet is useful even when the top-p or
+    # acceptance certificate fails. Keep it across the union subgraphs.
+    path.spec_candidate_rescue=bool(getattr(path,'spec_candidate_rescue',True))
+    path.spec_packet_available=torch.zeros(m,device=dev,dtype=torch.bool)
+    path.spec_packet_filtered=torch.zeros_like(path.spec_packet_available)
+    path.spec_force_sampler=torch.zeros_like(path.spec_packet_available)
+    path.spec_sampler_rescue_enabled=torch.full((),path.spec_candidate_rescue,device=dev,dtype=torch.bool)
     # Upstream Triton top-k/top-p grows process-global scratch across M.
     # Every captured graph must own the exact tensors it borrowed.
     path.spec_filter_buffers={}
@@ -99,11 +107,20 @@ def stage_extra(path,rows,mapping,draft,pos,local,seeds):
 
 @tr.jit
 def _pack(Keys,Raw,Scaled,KThreshold,PThreshold,TieLimit,Good,PK,PR,PS,Ready,
-          N:tl.constexpr,C:tl.constexpr,B:tl.constexpr,Q:tl.constexpr,QB:tl.constexpr):
+          N:tl.constexpr,C:tl.constexpr,B:tl.constexpr,Q:tl.constexpr,QB:tl.constexpr,
+          Reason=None,Force=None,Available=None,Filtered=None,Enabled=None,ForceSampler=None):
     r=tl.program_id(0)
     good=tl.load(Good+r)
+    usable=good
+    force_sampler=False
+    if Reason is not None:
+        # Reasons 0 and 1 both imply a complete, well-formed head packet;
+        # 1 only rejects the stochastic certificate. Never reuse force,
+        # malformed, or unproven head rows.
+        usable=good|((tl.load(Reason+r)==1)&~tl.load(Force)&tl.load(Enabled))
+        force_sampler=tl.load(ForceSampler+r)&tl.load(Enabled)
     tl.store(Ready+r,False)
-    if good:
+    if usable:
         i=tl.arange(0,B)
         token=tl.load(Keys+r*C+i,i<C,N)
         raw=tl.load(Raw+r*C+i,i<C,-float('inf'))
@@ -125,8 +142,13 @@ def _pack(Keys,Raw,Scaled,KThreshold,PThreshold,TieLimit,Good,PK,PR,PS,Ready,
             # but compute the real stochastic distribution on exactly the
             # selected original IDs for a native exact-K backend.
             chosen=(z>kth)|((z==kth)&(token<=tie_limit))
-            tl.store(PS+r*Q+out,tl.where((z>=pth)&chosen,z,-float('inf')),keep)
-            tl.store(Ready+r,True)
+            tl.store(PS+r*Q+out,tl.where(good&(z>=pth)&chosen,z,-float('inf')),keep)
+            tl.store(Ready+r,good&~force_sampler)
+            if Available is not None:
+                tl.store(Available+r,tl.load(Enabled))
+                # For a forced sampler-rescue qualification, exercise the
+                # native top-k/top-p filter rather than the prefiltered route.
+                tl.store(Filtered+r,good&~force_sampler)
 
 
 def claim_compact(path,keys,raw,cap,done):
@@ -134,7 +156,9 @@ def claim_compact(path,keys,raw,cap,done):
     _pack[(path.m,)](keys,raw,path.spec_scaled[cap],path.spec_k_threshold,
         path.spec_threshold,path.spec_k_tie_limit,path.spec_good,path.spec_packet_keys,path.spec_packet_raw,
         path.spec_packet_scaled,path.spec_packet_good,path.n,cap,tr.next_power_of_2(cap),
-        q,tr.next_power_of_2(q),num_warps=4)
+        q,tr.next_power_of_2(q),Reason=path.spec_reason,Force=path.force,
+        Available=path.spec_packet_available,Filtered=path.spec_packet_filtered,
+        Enabled=path.spec_sampler_rescue_enabled,ForceSampler=path.spec_force_sampler,num_warps=4)
     compact_verify(path.spec_packet_keys,path.spec_packet_scaled,path.spec_next_draft,
         path.spec_seeds,path.spec_positions,path.spec_temperature,path.spec_packet_good,
         path.n,path.fp64,out=(path.spec_accept,path.spec_token,path.spec_certain))
@@ -191,10 +215,14 @@ def retain_filter_workspace(owner,native_filter):
 
 
 def filter_dense(raw,k,p,temp,*,owner=None):
-    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
     z=raw.float()
     mapping=torch.arange(raw.shape[0],device=raw.device,dtype=torch.int32)
     apply_temperature(z,mapping,temp)
+    return filter_scaled(z,k,p,owner=owner)
+
+
+def filter_scaled(z,k,p,*,owner=None):
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
     retain_filter_workspace(owner,apply_top_k_top_p)
     result=apply_top_k_top_p(z,k,p)
     retain_filter_workspace(owner,apply_top_k_top_p)
@@ -208,9 +236,14 @@ def native_row_results(raw,k,p,temp,draft,seeds,pos,fp64,*,owner=None):
     is needed. For a real bonus or placeholder use draft=-1. On rejection the
     native residual draw sees exactly the original seed, position and logits.
     """
-    from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
-    q=raw.shape[0];dev=raw.device
     z=filter_dense(raw,k,p,temp,owner=owner)
+    return native_filtered_row_results(z,temp,draft,seeds,pos,fp64)
+
+
+def native_filtered_row_results(z,temp,draft,seeds,pos,fp64):
+    """Same native reduction and RNG, with already-filtered logits."""
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
+    q=z.shape[0];dev=z.device
     # Avoid a second full-vocab copy where possible; the upstream API expects
     # one row per position even though the dummy bonus result is discarded.
     both=z.repeat_interleave(2,dim=0)

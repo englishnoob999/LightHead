@@ -512,6 +512,7 @@ def install(runtime_config):
                 use_compact=bool(compatible and compact_enabled(runner))
                 stoch_direct=os.getenv('LIGHTHEAD_SPEC_STOCH_DIRECT','1')
                 path_options.update(spec_compact=use_compact,
+                    spec_candidate_rescue=use_compact and os.getenv('LIGHTHEAD_SPEC_CANDIDATE_RESCUE','1')!='0',
                     spec_direct=use_compact and m>=16 and w.dtype==torch.float16 and stoch_direct!='0',
                     spec_direct_mode='exact' if stoch_direct=='exact' else 'qualified')
             if greedy_logits:
@@ -575,6 +576,23 @@ def install(runtime_config):
                             raise SpecSamplingQualificationError(f'LightHead {role} candidate/native-filter mismatch M={m}')
                         if p.spec_compact and not check_results(p,stock):
                             raise SpecSamplingQualificationError(f'LightHead {role} compact rejection mismatch M={m}')
+                        if p.spec_compact and p.spec_candidate_rescue and bool(p.spec_sampler_rescue_enabled.item()):
+                            # Exercise sampler-only rescue with the actual native filter.
+                            # This qualification is independent of the head route: if
+                            # the installed filter rejects sparse packets, disable only
+                            # this optimization and retain the old dense rescue.
+                            p.spec_force_sampler[0]=True
+                            try:
+                                p.graph.replay()
+                                actual=materialize(p)
+                                if (not validate_sampling_projection(stock,actual,p.spec_max_k,support_only=True)
+                                        or not check_results(p,stock)):
+                                    p.spec_sampler_rescue_enabled.zero_()
+                                    print(f'[LightHead] M={m} candidate sampler rescue disabled: native qualification mismatch',flush=True)
+                            finally:p.spec_force_sampler.zero_()
+                            p.graph.replay()
+                            if not check_results(p,stock):
+                                raise SpecSamplingQualificationError(f'LightHead {role} post-rescue qualification mismatch M={m}')
                         if p.spec_rowwise:
                             # Exercise a single intentionally rejected row and
                             # require both its full logits and the other rows'
@@ -594,6 +612,8 @@ def install(runtime_config):
                 try:
                     attempts=[path_options.copy()]
                     if path_options.get('spec_rowwise'):
+                        if path_options.get('spec_candidate_rescue'):
+                            attempts.append(dict(attempts[-1],spec_candidate_rescue=False))
                         if path_options.get('spec_direct'):
                             attempts.append(dict(attempts[-1],spec_direct=False))
                         if path_options.get('spec_compact'):
@@ -735,6 +755,9 @@ def install(runtime_config):
                 meta_runtime=plugin.LOADED['lighthead_runtime']
                 meta_runtime['speculative_target_sampling_compact_shapes']=compact_ms
                 meta_runtime['speculative_target_sampling_direct_shapes']=stoch_direct_ms
+                candidate_ms=[m for m in compact_ms if bool(paths[m].spec_sampler_rescue_enabled.item())]
+                meta_runtime['speculative_target_sampling_candidate_rescue_shapes']=candidate_ms
+                print(f'[LightHead] TP1 speculative target_sampling candidate sampler rescue M={candidate_ms}',flush=True)
                 print(f'[LightHead] TP1 speculative target_sampling compact qualified M={compact_ms}; stochastic direct M={stoch_direct_ms}; direct mode={("exact" if os.getenv("LIGHTHEAD_SPEC_STOCH_DIRECT")=="exact" else "qualified")}',flush=True)
                 if compact_ms:
                     tie_policies={m:paths[m].spec_native_ties for m in compact_ms}

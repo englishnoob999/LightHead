@@ -13,7 +13,7 @@ class SpecGraphTiming:
         import torch
         self.head_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if head_detail else None
         self.events={n:torch.cuda.Event(enable_timing=True,external=True)
-                     for n in ('start','screen','direct','native','dense')}
+                     for n in ('start','screen','direct','native','sampler','dense')}
 
     def mark(self,name):
         self.events[name].record()
@@ -24,7 +24,8 @@ class SpecGraphTiming:
             ('screen_us','start','screen'),
             ('direct_us','screen','direct'),
             ('native_union_us','direct','native'),
-            ('dense_rescue_us','native','dense'),
+            ('sampler_rescue_us','native','sampler'),
+            ('dense_rescue_us','sampler','dense'),
             ('graph_us','start','dense'))}
         if self.head_events is not None:
             for i,name in enumerate(('coarse_us','seed_us','initial_bounds_us','refine_us','validate_us')):

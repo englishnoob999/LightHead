@@ -137,6 +137,8 @@ def execute_rowwise_sampling(path,if_body,state):
     done=inactive
     spec_compact=getattr(path,"spec_compact",False)
     if not spec_compact:path.y.fill_(-torch.inf)
+    else:
+        path.spec_packet_available.zero_()
     ids=torch.empty(capmax,device=device,dtype=torch.int32)
     count=torch.zeros(1,device=device,dtype=torch.int32)
     union_bad=torch.zeros_like(count)
@@ -164,8 +166,8 @@ def execute_rowwise_sampling(path,if_body,state):
         # claims without testing against the aliased, now-mutated inactive mask.
         direct_rows=done.sum(dtype=torch.int64)-(m-path.spec_actual_m)
         path.spec_direct_count.add_(direct_rows)
-        # Completed direct rows do not enter the Native union.
-        row_bad.bitwise_or_(done.to(row_bad.dtype))
+        # Completed or reusable direct packets do not enter the Native union.
+        row_bad.bitwise_or_((done|path.spec_packet_available).to(row_bad.dtype))
 
     timing=getattr(path,"spec_timing",None)
     if timing:timing.mark("direct")
@@ -220,6 +222,10 @@ def execute_rowwise_sampling(path,if_body,state):
         if_body(recover[group],retry)
 
     if timing:timing.mark("native")
+    if spec_compact:
+        from .spec_sampler_rescue import finish_sampler
+        finish_sampler(path,if_body,done)
+    if timing:timing.mark("sampler")
     finish_dense(path,if_body,done,lambda h:F.linear(h,head.w))
     if timing:timing.mark("dense")
     path.spec_done=done

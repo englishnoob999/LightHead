@@ -266,6 +266,7 @@ class GreedyProjection:
                         certified,rescued,full_rows,computed=values[3:7]
                         resolved=f'; graph rows certified={certified} dense_rescue={rescued} full_fallback={full_rows} dense_computed={computed}'
                         if len(values)>7:resolved+=f' direct={values[7]}'
+                        if len(values)>8:resolved+=f' sampler_rescue={values[8]}'
                     else:
                         early,direct,native,dense_rows=values[3:]
                         resolved=f'; graph rows interval={early} direct={direct} native_rescue={native} dense={dense_rows}' 
@@ -283,12 +284,13 @@ class GreedyProjection:
         replay_count=self.counts[f'lighthead_speculative_{self.role}_m{m}_attempted']
         if replay_count!=1 and replay_count%128:return
         if m not in self.route_snapshots:
-            self.route_snapshots[m]=(torch.empty(8 if getattr(path,'spec_compact',False) else 7 if (getattr(path,'greedy_direct',False) or getattr(path,'spec_rowwise',False)) else 3,dtype=torch.int64,pin_memory=True),torch.cuda.Event(),False)
+            self.route_snapshots[m]=(torch.empty(9 if getattr(path,'spec_compact',False) else 7 if (getattr(path,'greedy_direct',False) or getattr(path,'spec_rowwise',False)) else 3,dtype=torch.int64,pin_memory=True),torch.cuda.Event(),False)
         buffer,event,pending=self.route_snapshots[m]
         if not pending:
             if getattr(path,'spec_compact',False):
                 buffer[:7].copy_(path.route_counts[:7],non_blocking=True)
-                buffer[7:].copy_(path.spec_direct_count,non_blocking=True)
+                buffer[7:8].copy_(path.spec_direct_count,non_blocking=True)
+                buffer[8:9].copy_(path.spec_sampler_rescue_count,non_blocking=True)
             else:buffer.copy_(path.route_counts[:buffer.numel()],non_blocking=True)
             event.record()
             self.route_snapshots[m]=(buffer,event,True)

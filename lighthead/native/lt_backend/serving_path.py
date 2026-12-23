@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -59,6 +59,7 @@ class DynamicServingPath(DynamicCapacityPath):
         self.spec_rowwise=bool(self.spec_sampling and spec_rowwise and m>1)
         self.spec_rescue_q=int(spec_rescue_q) if self.spec_rowwise else 0
         self.spec_compact=bool(spec_compact and self.spec_rowwise)
+        self.spec_candidate_rescue=bool(spec_candidate_rescue and self.spec_compact)
         self.spec_direct=bool(spec_direct and self.spec_compact and x.dtype==torch.float16)
         self.spec_direct_mode=spec_direct_mode
         if self.spec_direct_mode not in ("qualified","exact"):raise ValueError("unknown speculative direct mode")
@@ -122,7 +123,9 @@ class DynamicServingPath(DynamicCapacityPath):
 
     def reset_stats(self):
         super().reset_stats()
-        if getattr(self,"spec_compact",False):self.spec_direct_count.zero_()
+        if getattr(self,"spec_compact",False):
+            self.spec_direct_count.zero_()
+            self.spec_sampler_rescue_count.zero_()
 
     def execute(self,if_body,warm=False):
         x=self.x;h=self.head;m=self.m;n=self.n;dev=x.device;capmax=self.capmax

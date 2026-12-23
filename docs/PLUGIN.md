@@ -139,10 +139,16 @@ packet still retains every cutoff tie for qualification and shadow checks.
 For standard one-hot (greedy) draft proposals, one
 compact verifier kernel computes each target row's probability-ratio acceptance
 and residual/bonus draw, then a prefix kernel produces the accepted sequence.
-An acceptance near the FP32 reduction boundary uses native dense rescue;
-the uncertainty margin is conservative empirical rather than a proof of CUDA
-transcendental arithmetic. Dense rescue calls upstream rejection sampling on
-the relevant rows with the original seeds and positions. Unsupported adaptive,
+An acceptance near the FP32 reduction boundary or an inconclusive top-p
+certificate can reuse the already certified raw candidate packet. The
+sampler-only rescue expands up to eight rows at their original vocabulary
+IDs and calls upstream filtering/rejection with the original seeds and
+positions, without recomputing the LM head. Unproven head rows, overflowing
+packets and ambiguous split ties still use dense rescue. The acceptance
+uncertainty margin is conservative empirical rather than a proof of CUDA
+transcendental arithmetic. Set `LIGHTHEAD_SPEC_CANDIDATE_RESCUE=0` to disable
+candidate reuse; the graph counters distinguish `sampler_rescue` from
+`dense_rescue`. Unsupported adaptive,
 block, synthetic, probabilistic-draft, or watermarking modes stay native.
 No full-vocabulary logits are materialized for a certified row in the timed
 compact path. Optional shadow mode materializes the actual compact filtered
@@ -166,8 +172,8 @@ To diagnose GPU time rather than report throughput, set
 `LIGHTHEAD_SPEC_TIMING=1` (optionally `LIGHTHEAD_SPEC_TIMING_EVERY=32`).
 The sampled same-hidden-state A/B probe logs cumulative paired mean microseconds
 for the accelerated target and the native LM head + rejection sampler,
-with captured graph spans for screening, direct candidate rescore, Native union
-and dense rescue. Eligible greedy draft steps are also compared to native.
+with captured graph spans for screening, direct candidate rescore, Native union,
+sampler-only rescue and dense rescue. Eligible greedy draft steps are also compared to native.
 The diagnostic performs extra native work and synchronizes sampled events;
 do not use throughput from this run as a benchmark. Run shadow separately.
 

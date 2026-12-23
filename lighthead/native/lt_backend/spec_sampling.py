@@ -2,7 +2,7 @@
 
 Only raw FP16 logits are returned. The native vLLM sampler retains responsibility
 for temperature, filtering, rejection probabilities and RNG. Inconclusive
-compact top-p (including split ties) takes the original dense head.
+compact top-p may reuse certified raw candidates; unsafe rows take the dense head.
 """
 import torch
 import triton as tr

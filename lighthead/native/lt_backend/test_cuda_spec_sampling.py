@@ -97,6 +97,110 @@ class SpecSamplingGPU(unittest.TestCase):
             # A split top-p cutoff tie may correctly take native fallback.
             self.assertTrue(torch.equal(compact[good],stock[good]))
 
+    def test_candidate_only_native_sampler_rescue(self):
+        from .spec_sampling import init_sampling,certify_support
+        from .spec_compact_path import init_compact,claim_compact,materialize,filter_dense,native_row_results
+        from .spec_sampler_rescue import finish_sampler
+        from lighthead.integration.graph_runtime.conditional import capture_if
+        dev='cuda';m,n,c=4,151936,64
+        gen=torch.Generator(device=dev).manual_seed(759)
+        raw=torch.full((m,n),-20.,device=dev,dtype=torch.float16)
+        keys=torch.stack([torch.randperm(n,device=dev,generator=gen)[:c] for _ in range(m)])
+        # 22 entries tied around K=20 cutoff; all ties must survive packing.
+        vals=torch.cat((torch.linspace(4.,2.,19,device=dev),torch.full((3,),1.9,device=dev),
+                        torch.linspace(1.,-5.,c-22,device=dev))).half().expand(m,c).contiguous()
+        # Non-tied rows must be rescued even on an unrecognized native
+        # cutoff tie policy. The tied row may require a dense projection.
+        vals[1:]=torch.linspace(4.,-5.,c,device=dev).half()
+        raw.scatter_(1,keys,vals)
+        keys=keys.int()
+        p=SimpleNamespace(x=raw[:,:1],m=m,n=n,active_caps=[c],spec_direct=False,fp64=False,
+            force=torch.zeros((),device=dev,dtype=torch.bool),
+            spec_actual_m=torch.full((),m,device=dev,dtype=torch.int32),y=raw.clone())
+        init_sampling(p,p.x,20)
+        init_compact(p,p.x)
+        p.spec_next_draft.copy_(keys[:,0])
+        p.spec_next_draft[1]=-1
+        p.spec_force_sampler[0]=True
+        # Last row simulates malformed head; it must never use candidate rescue.
+        head_good=torch.tensor([True,True,True,False],device=dev)
+        bad=torch.zeros(1,device=dev,dtype=torch.int32)
+        expected=torch.full((m,),c,device=dev,dtype=torch.int32)
+        def execute(if_body):
+            p.spec_packet_available.zero_()
+            p.spec_packet_filtered.zero_()
+            done=torch.zeros(m,device=dev,dtype=torch.bool)
+            certify_support(p,keys,vals,bad,c,head_good=head_good,expected_count=expected)
+            # Model an inconclusive top-p certificate on a known-complete
+            # raw head row, independently of the compact acceptance proof.
+            p.spec_reason[1]=1
+            p.spec_good[1]=False
+            claim_compact(p,keys,vals,c,done)
+            # Simulate rejection-only uncertainty on row 2, when its filter
+            # was certified. The raw native-filter route is used on rows 0/1.
+            done[2]=False
+            finish_sampler(p,if_body,done)
+            p.spec_done=done
+        side=torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):execute(lambda pred,body:body())
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        g=torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):execute(lambda pred,body:capture_if(g,pred,body))
+        for prob in (1.,.95):
+            p.spec_p.fill_(prob)
+            p.spec_sampler_rescue_count.zero_()
+            g.replay()
+            self.assertEqual(p.spec_done.tolist()[1:],[True,True,False])
+            self.assertEqual(p.spec_sampler_rescue_count.item(),2+int(p.spec_done[0]))
+            stock=filter_dense(raw,p.spec_k,p.spec_p,p.spec_temperature)
+            from .spec_compact_path import materialize_filtered
+            actual=materialize_filtered(p,filter_dense(materialize(p),p.spec_k,p.spec_p,p.spec_temperature))
+            self.assertTrue(torch.equal(actual,stock))
+            a,t=native_row_results(raw,p.spec_k,p.spec_p,p.spec_temperature,
+                p.spec_next_draft,p.spec_seeds,p.spec_positions,p.fp64)
+            self.assertTrue(torch.equal(p.spec_accept[p.spec_done],a[p.spec_done]))
+            selected=p.spec_done&~a
+            self.assertTrue(torch.equal(p.spec_token[selected],t[selected]))
+        # Replay with malformed candidate cardinality on a previously
+        # rescued row: stale packets must not claim it.
+        expected[0]=c-1
+        p.spec_sampler_rescue_count.zero_()
+        g.replay()
+        self.assertFalse(bool(p.spec_done[0]))
+        self.assertEqual(p.spec_sampler_rescue_count.item(),2)
+
+    def test_candidate_rescue_rejects_unstable_cutoff_ties(self):
+        from .spec_sampler_rescue import _commit
+        dev='cuda';n=8;c=4
+        ids=torch.zeros(1,device=dev,dtype=torch.long)
+        count=torch.ones((),device=dev,dtype=torch.int32)
+        keys=torch.tensor([[0,1,2,3]],device=dev,dtype=torch.int32)
+        pre=torch.tensor([[4.,3.,3.,1.]],device=dev)
+        filtered=torch.full((1,n),-torch.inf,device=dev)
+        filtered[0,:2]=pre[0,:2]
+        use_cert=torch.zeros(1,device=dev,dtype=torch.bool)
+        k=torch.full((1,),2,device=dev,dtype=torch.int32)
+        packet=torch.empty_like(pre)
+        done=torch.zeros(1,device=dev,dtype=torch.bool)
+        counter=torch.zeros(1,device=dev,dtype=torch.int64)
+        def check(policy,expected):
+            done.zero_();counter.zero_()
+            _commit[(1,)](ids,count,keys,pre,filtered,use_cert,k,packet,done,counter,
+                           n,c,c,policy,num_warps=4)
+            self.assertEqual(bool(done.item()),expected)
+            self.assertEqual(counter.item(),int(expected))
+        check(0,False)  # PyTorch unstable split tie
+        check(2,False)  # unrecognized tie policy
+        check(1,True)   # exact-K, lower original ID wins
+        filtered[0,1]=-torch.inf;filtered[0,2]=3.
+        check(1,False)
+        filtered[0,1]=3.;filtered[0,2]=3.
+        check(0,True)   # no tie split
+        filtered[0,2]=3.01
+        check(0,False)  # a changed retained value is not a certificate
+
     def test_spec_graph_timing_events(self):
         from lighthead.integration.vllm.spec_timing import SpecGraphTiming
         timer=SpecGraphTiming()
@@ -106,6 +210,7 @@ class SpecSamplingGPU(unittest.TestCase):
             x.add_(1);timer.mark('screen')
             x.mul_(2);timer.mark('direct')
             x.add_(1);timer.mark('native')
+            x.add_(1);timer.mark('sampler')
             x.mul_(.5);timer.mark('dense')
         stream=torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -117,7 +222,7 @@ class SpecSamplingGPU(unittest.TestCase):
         graph.replay()
         torch.cuda.synchronize()
         spans=timer.spans()
-        self.assertEqual(set(spans),{'screen_us','direct_us','native_union_us','dense_rescue_us','graph_us'})
+        self.assertEqual(set(spans),{'screen_us','direct_us','native_union_us','sampler_rescue_us','dense_rescue_us','graph_us'})
         self.assertTrue(all(v>=0 for v in spans.values()))
         self.assertAlmostEqual(spans['graph_us'],sum(v for k,v in spans.items() if k!='graph_us'),delta=2.)
 
@@ -232,6 +337,24 @@ class SpecSamplingGPU(unittest.TestCase):
         check([True,False,True,False],False,0,[2,0,2,4])
         check([False]*m,True,0,[0,0,4,4])
         check([False]*m,False,1,[4,0,0,0])
+        if compact:
+            # Deliberately reject only the sampler certificate. The raw
+            # packet must survive both Native union groups, not reread W.
+            p.spec_force_sampler[1]=True
+            p.spec_sampler_rescue_count.zero_()
+            check([False]*m,False,1,[4,0,0,0])
+            self.assertEqual(p.spec_sampler_rescue_count.item(),1)
+            # Mix genuine head fallback and sampler-only fallback.
+            p.spec_sampler_rescue_count.zero_()
+            check([False,False,True,False],False,2,[3,1,0,1])
+            self.assertEqual(p.spec_sampler_rescue_count.item(),1)
+            # Disabling this rescue restores the ordinary compact path.
+            p.spec_sampler_rescue_enabled.zero_()
+            p.spec_sampler_rescue_count.zero_()
+            check([False]*m,False,1,[4,0,0,0])
+            self.assertEqual(p.spec_sampler_rescue_count.item(),0)
+            p.spec_sampler_rescue_enabled.fill_(True)
+            p.spec_force_sampler.zero_()
         p.spec_actual_m.fill_(2)
         p.spec_force_rows.copy_(torch.tensor([False,True,True,True],device=dev))
         p.route_counts.zero_()
