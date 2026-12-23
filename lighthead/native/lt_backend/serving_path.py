@@ -103,6 +103,8 @@ class DynamicServingPath(DynamicCapacityPath):
             init_sampling(self,x,head.sample_k)
             if self.spec_compact:
                 from .spec_compact_path import init_compact
+                # BatchPath finalizes this geometry after compact buffers are allocated.
+                self.n=n
                 init_compact(self,x)
         self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 and not greedy_logits else None
         self.query_rescue=bool(query_rescue and self.compact_memory and not greedy_logits and m>=16 and getattr(head,'softcap',None) is None)

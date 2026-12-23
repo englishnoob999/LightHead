@@ -10,6 +10,18 @@ except ImportError:
 
 @unittest.skipUnless(CUDA,'CUDA required')
 class SpecSamplingGPU(unittest.TestCase):
+    def test_compact_serving_path_constructor(self):
+        from .serving_path import DynamicServingPath
+        x=torch.zeros((2,256),device='cuda',dtype=torch.float16)
+        head=SimpleNamespace(n=128,sample_k=2)
+        p=DynamicServingPath(head,x,[8],2,'qualified','legacy',.95,.6,
+            graph=False,greedy_logits=True,spec_sampling=True,spec_rowwise=True,
+            spec_compact=True,spec_direct=True)
+        self.assertTrue(p.spec_compact)
+        self.assertEqual(p.n,128)
+        self.assertEqual(p.spec_packet_keys.shape,(2,64))
+        self.assertTrue(bool((p.spec_packet_keys==128).all()))
+
     def test_candidate_certificate_and_native_filter(self):
         from .spec_sampling import init_sampling,certify_support,validate_sampling_projection,stage_sampling
         m,n,c=2,128,8
