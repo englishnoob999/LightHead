@@ -69,7 +69,7 @@ def refine_three(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,P2,S2,R2,WN,ZL,ZH,L,U,T,Next
             r=tl.load(Ids+t*N+p).to(tl.int64)
             if (r>=0)&(r<N):
                 idx=t*N+r;stock=mu(mu(hn,tl.load(WN+r)),ACC)
-                zl=tl.load(ZL+idx);zh=tl.load(ZH+idx);l=tl.load(L+idx);u=tl.load(U+idx)
+                zl=tl.load(ZL+idx);zh=tl.load(ZH+idx);l=tl.load(L+idx).to(tl.float32);u=tl.load(U+idx).to(tl.float32)
                 zl,zh,l,u,ok=residual_step(h,a,stock,j,g,r,P0,S0,R0,zl,zh,l,u,D,QG,NG,H.dtype.element_ty)
                 if ~ok:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
                 survive=(u>=threshold)|~ok

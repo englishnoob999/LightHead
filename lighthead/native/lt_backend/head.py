@@ -10,6 +10,7 @@ from lighthead.core.variant.spec import parse_variant
 from lighthead.data.captures.selection import select_seed
 from lighthead.kernels.seed_gather.kernels import seed_gather
 from lighthead.bounds.directed.head import norm
+from lighthead.bounds.storage import candidate_buffers as allocate_candidate_buffers
 from lighthead.bounds.screening.kernels import initial_emit,validate_mask,validate_meta,refine_emit
 from lighthead.core.metadata.metadata import DirectedResidualMetadata
 from lighthead.core.metadata.kernels import group_norm,seed_interval,refine_three
@@ -48,9 +49,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
     def candidate_buffers(self,m,n,dev):
         workspace=getattr(self,'shared_workspace',None)
         if workspace is not None:return workspace.candidate_buffers(m,n)
-        zl=torch.empty((m,n),device=dev,dtype=torch.float32);zh=torch.empty_like(zl);lo=torch.empty_like(zl);hi=torch.empty_like(zl)
-        src=torch.empty((m,n),device=dev,dtype=torch.int32);dst=torch.empty_like(src)
-        return zl,zh,lo,hi,src,dst
+        return allocate_candidate_buffers(m,n,dev,self.w.dtype)
 
     def seed_weights(self,capacity,d,x):
         workspace=getattr(self,'shared_workspace',None)

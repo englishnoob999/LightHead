@@ -22,7 +22,7 @@ def effective_parameters(k,p,temp,max_k=None):
 
 def lower_cutoff(lower,k,max_k):
     """A kth lower endpoint is a certified lower bound on the true kth logit."""
-    return lower.topk(max_k,dim=1,sorted=True).values.gather(1,(k.long()-1).clamp(0,max_k-1)[:,None]).flatten()
+    return lower.topk(max_k,dim=1,sorted=True).values.gather(1,(k.long()-1).clamp(0,max_k-1)[:,None]).flatten().float()
 
 def safe(p,k,top_p,temp,dynamic=False):
     try:

@@ -109,7 +109,7 @@ def refine(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,Bad,N:tl.constexpr,D:tl.constex
             rr=tl.load(R+r*NG+g,g<NG,0);rad=tl.reduce(mu(a,rr),0,au)
             total=au(rad,mu(mu(hn,tl.load(WN+r)),ACC))
             lo=ad(zl,-total).to(H.dtype.element_ty,fp_downcast_rounding="rtne").to(tl.float32);hi=au(zh,total).to(H.dtype.element_ty,fp_downcast_rounding="rtne").to(tl.float32)
-            l=tl.maximum(tl.load(L+idx),lo);u=tl.minimum(tl.load(U+idx),hi)
+            l=tl.maximum(tl.load(L+idx).to(tl.float32),lo);u=tl.minimum(tl.load(U+idx).to(tl.float32),hi)
             ok=finite(zl)&finite(zh)&finite(lo)&finite(hi)&(l<=u)
             if ~ok:tl.atomic_or(Bad,1,sem='relaxed')
             tl.store(ZL+idx,zl);tl.store(ZH+idx,zh);tl.store(L+idx,l);tl.store(U+idx,u)
@@ -117,7 +117,7 @@ def refine(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,Bad,N:tl.constexpr,D:tl.constex
 
 @tr.jit
 def compact(U,SM,T,Ids,Count,Bad,N:tl.constexpr,B:tl.constexpr):
-    t=tl.program_id(1);i=tl.program_id(0)*B+tl.arange(0,B);u=tl.load(U+t*N+i,i<N,0);s=tl.load(SM+t*N+i,i<N,1)
+    t=tl.program_id(1);i=tl.program_id(0)*B+tl.arange(0,B);u=tl.load(U+t*N+i,i<N,0).to(tl.float32);s=tl.load(SM+t*N+i,i<N,1)
     mask=(i<N)&~s&((u>=tl.load(T+t))|~finite(u));v=mask.to(tl.int32);k=tl.sum(v,0);pos=tl.cumsum(v,0)-1
     if k>0:
         base=tl.atomic_add(Count+t,k,sem='relaxed');dst=base+pos

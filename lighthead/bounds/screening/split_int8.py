@@ -35,7 +35,7 @@ def refine_split_int8(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,NextIds,NextCount,Ba
                 rr=tl.load(R+r*NG+g,g<NG,0);rad=tl.reduce(mu(a,rr),0,au)
                 total=au(rad,mu(mu(hn,tl.load(WN+r)),ACC))
                 lo=ad(zl,-total).to(H.dtype.element_ty,fp_downcast_rounding="rtne").to(tl.float32);hi=au(zh,total).to(H.dtype.element_ty,fp_downcast_rounding="rtne").to(tl.float32)
-                l=tl.maximum(tl.load(L+idx),lo);u=tl.minimum(tl.load(U+idx),hi)
+                l=tl.maximum(tl.load(L+idx).to(tl.float32),lo);u=tl.minimum(tl.load(U+idx).to(tl.float32),hi)
                 ok=finite(zl)&finite(zh)&finite(lo)&finite(hi)&(l<=u)
                 if ~ok:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
                 tl.store(ZL+idx,zl);tl.store(ZH+idx,zh);tl.store(L+idx,l);tl.store(U+idx,u)

@@ -1,6 +1,7 @@
 """Progressive quantization and reference seed screening with directed bounds."""
 from types import SimpleNamespace
 import torch
+from lighthead.bounds.storage import candidate_buffers
 import torch.nn.functional as F
 import triton as tr
 from lighthead.data.channel_layout.plan import layout
@@ -67,8 +68,8 @@ class ProgressiveResidualHead(DirectedResidualMetadata):
         t=torch.empty(m,device=dev,dtype=torch.float32);sm=torch.zeros((m,n),device=dev,dtype=torch.bool)
         seed_interval[(m,)](values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),num_warps=4,enable_fp_fusion=False)
         if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
-        zl=torch.empty((m,n),device=dev,dtype=torch.float32);zh=torch.empty_like(zl);lo=torch.empty_like(zl);hi=torch.empty_like(zl)
-        src=torch.empty((m,n),device=dev,dtype=torch.int32);dst=torch.empty_like(src);ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=torch.zeros_like(ct)
+        zl,zh,lo,hi,src,dst=candidate_buffers(m,n,dev,self.w.dtype)
+        ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=torch.zeros_like(ct)
         initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,num_warps=4,enable_fp_fusion=False)
         initial=ct.clone();stages=[]
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))

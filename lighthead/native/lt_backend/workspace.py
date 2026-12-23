@@ -8,6 +8,7 @@ capture with their original contiguous logical shapes and a zero offset.
 """
 import threading
 from lighthead.integration.shape_policy import MAX_TP_SPEC_M
+from lighthead.bounds.storage import CANDIDATE_NAMES,candidate_buffers
 
 
 def resolve_workspace(requested, tp):
@@ -32,7 +33,7 @@ def resolve_graph_memory(requested, tp, execution_mode, *, speculative=False):
 
 
 class SharedWorkspace:
-    NAMES = ('zl', 'zh', 'lo', 'hi', 'src', 'dst')
+    NAMES=CANDIDATE_NAMES
 
     def __init__(self, weight, max_m, max_capacity, lt_bytes, *, dense_scratch=False):
         import torch
@@ -40,9 +41,7 @@ class SharedWorkspace:
         if not 1<=max_m<=MAX_TP_SPEC_M or not 1<=max_capacity<=n or lt_bytes<0:
             raise ValueError('invalid shared workspace geometry')
         self.n,self.d,self.max_m,self.max_capacity=n,d,max_m,max_capacity
-        self.bounds={name:torch.empty((max_m,n),device=weight.device,
-                         dtype=torch.int32 if name in ('src','dst') else torch.float32)
-                     for name in self.NAMES}
+        self.bounds=dict(zip(self.NAMES,candidate_buffers(max_m,n,weight.device,weight.dtype)))
         self.weights=torch.empty((max_capacity,d),device=weight.device,dtype=weight.dtype)
         self.lt=torch.empty(max(1,lt_bytes),device=weight.device,dtype=torch.uint8)
         self.dense={}

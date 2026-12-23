@@ -46,6 +46,12 @@ class DynamicSamplingTests(unittest.TestCase):
         actual=true.topk(128,dim=1).values.gather(1,(k-1)[:,None]).flatten()
         self.assertTrue(bool((t<=actual).all()))
         self.assertTrue(bool(((true<actual[:,None])|(hi>=t[:,None])).all()))
+        for dtype in (torch.float16,torch.bfloat16):
+            native=lo.to(dtype)
+            ref=lower_cutoff(native.float(),k,128)
+            result=lower_cutoff(native,k,128)
+            self.assertEqual(result.dtype,torch.float32)
+            self.assertTrue(torch.equal(result,ref))
     def test_flashinfer_is_not_a_dynamic_guard(self):
         class Sampler:pass
         s=Sampler();s.compute_nans=False;s.return_sampling_mask=False;s.trace_replay_state=None;s.use_flashinfer=True;s.use_xpu_sampler=False

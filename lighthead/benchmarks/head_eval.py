@@ -122,7 +122,7 @@ def main():
             if accuracy:
                 g.replay();ref=F.linear(xx,w)
                 if path is not None:
-                    st=path.state; r.update(initial_candidates_per_row=float(st['initial'].float().mean().item()),final_candidates_per_row=float(st['mask'].sum(1).float().mean().item()),candidate_union=int(st['mask'].any(0).sum().item()),interval_width_mean=float((st['upper']-st['lower']).mean().item()))
+                    st=path.state; r.update(initial_candidates_per_row=float(st['initial'].float().mean().item()),final_candidates_per_row=float(st['mask'].sum(1).float().mean().item()),candidate_union=int(st['mask'].any(0).sum().item()),interval_width_mean=float((st['upper'].float()-st['lower'].float()).mean().item()))
                 if a.suite in ('topk','greedy'):
                     gold_v,gold_i=dense_result(ref,k if a.suite=='topk' else 1)
                     if path is not None:

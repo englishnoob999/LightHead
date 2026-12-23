@@ -68,7 +68,7 @@ def refine_emit(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,NextIds,NextCount,Bad,N:tl
                 rr=tl.load(R+r*NG+g,g<NG,0);rad=tl.reduce(mu(a,rr),0,au)
                 total=au(rad,mu(mu(hn,tl.load(WN+r)),ACC))
                 lo=ad(zl,-total).to(H.dtype.element_ty,fp_downcast_rounding="rtne").to(tl.float32);hi=au(zh,total).to(H.dtype.element_ty,fp_downcast_rounding="rtne").to(tl.float32)
-                l=tl.maximum(tl.load(L+idx),lo);u=tl.minimum(tl.load(U+idx),hi)
+                l=tl.maximum(tl.load(L+idx).to(tl.float32),lo);u=tl.minimum(tl.load(U+idx).to(tl.float32),hi)
                 ok=finite(zl)&finite(zh)&finite(lo)&finite(hi)&(l<=u)
                 if ~ok:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
                 tl.store(ZL+idx,zl);tl.store(ZH+idx,zh);tl.store(L+idx,l);tl.store(U+idx,u)
@@ -111,7 +111,7 @@ def validate_mask(L,U,SM,T,Mask,Counts,Bad,N:tl.constexpr,B:tl.constexpr,ROW_BAD
         live=valid
         if PRUNED:
             live=live&tl.load(Mask+idx,valid,False)
-        l=tl.load(L+idx,live,0);u=tl.load(U+idx,live,0);s=tl.load(SM+idx,live,0).to(tl.int1);th=tl.load(T+t)
+        l=tl.load(L+idx,live,0).to(tl.float32);u=tl.load(U+idx,live,0).to(tl.float32);s=tl.load(SM+idx,live,0).to(tl.int1);th=tl.load(T+t)
         keep=live&((u>=th)|s);tl.store(Mask+idx,keep,valid)
         if tl.sum((live&~(finite(l)&finite(u)&(l<=u))).to(tl.int32),0)>0:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
         c=tl.sum(keep.to(tl.int32),0)
@@ -174,7 +174,7 @@ def reemit_large(U,SM,T,K,Ids,Count,Bad,N:tl.constexpr,S:tl.constexpr,B:tl.const
     if ActualM is not None:row_active=row<tl.load(ActualM)
     if row_active&(k>S):
         i=tl.program_id(0)*B+tl.arange(0,B);p=row*N+i
-        hi=tl.load(U+p,i<N,0.);seed=tl.load(SM+p,i<N,1).to(tl.int1)
+        hi=tl.load(U+p,i<N,0.).to(tl.float32);seed=tl.load(SM+p,i<N,1).to(tl.int1)
         keep=(i<N)&~seed&((hi>=tl.load(T+row))|~finite(hi))
         v=keep.to(tl.int32);nk=tl.sum(v,0);pos=tl.cumsum(v,0)-1
         if nk>0:

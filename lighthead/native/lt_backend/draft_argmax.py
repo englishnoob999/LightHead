@@ -28,8 +28,8 @@ def _certify_draft(Seed, SL, SU, Terminal, Count, Counts, Lower, Upper, Mask, Ba
         key=tl.where(seed,sid,tid)
         valid=active&(key>=0)&(key<N)
         retained=tl.load(Mask+row*N+key,valid,False)
-        lo=tl.where(seed,tl.load(SL+row*S+j,seed,0.),tl.load(Lower+row*N+key,term&valid,0.))
-        hi=tl.where(seed,tl.load(SU+row*S+j,seed,0.),tl.load(Upper+row*N+key,term&valid,0.))
+        lo=tl.where(seed,tl.load(SL+row*S+j,seed,0.),tl.load(Lower+row*N+key,term&valid,0.).to(tl.float32))
+        hi=tl.where(seed,tl.load(SU+row*S+j,seed,0.),tl.load(Upper+row*N+key,term&valid,0.).to(tl.float32))
         if MAPPED:
             mapped=tl.load(Targets+key,valid,2147483647)
         else:

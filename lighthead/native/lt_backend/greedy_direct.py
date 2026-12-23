@@ -80,9 +80,9 @@ def _bound_candidates(H, W, HN, WN, Seed, SeedLo, SeedHi,
             # Their intersection is still conservative; a contradiction fails
             # closed instead of choosing one of the inconsistent bounds.
             old_l = tl.where(seed_slot, tl.load(SeedLo+row*S+slot, active&seed_slot, 0.),
-                             tl.load(OldLo+row*N+key, keep&~seed_slot, 0.))
+                             tl.load(OldLo+row*N+key, keep&~seed_slot, 0.).to(tl.float32))
             old_u = tl.where(seed_slot, tl.load(SeedHi+row*S+slot, active&seed_slot, 0.),
-                             tl.load(OldHi+row*N+key, keep&~seed_slot, 0.))
+                             tl.load(OldHi+row*N+key, keep&~seed_slot, 0.).to(tl.float32))
             good = keep & finite(lo) & finite(hi) & finite(old_l) & finite(old_u)
             lo = tl.maximum(lo, old_l)
             hi = tl.minimum(hi, old_u)

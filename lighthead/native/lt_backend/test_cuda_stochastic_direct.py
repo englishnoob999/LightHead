@@ -45,6 +45,15 @@ class DirectPacketTests(unittest.TestCase):
         self.assertEqual(self.keys.tolist(),[list(range(self.n))]*self.m)
         torch.testing.assert_close(self.raw,torch.nn.functional.linear(self.x,self.w),rtol=0,atol=0)
 
+    def test_exact_direct_native16_interval_input(self):
+        self.run_pack()
+        expected=(self.keys.clone(),self.raw.clone(),self.bad.clone())
+        self.state['lower']=self.state['lower'].half()
+        self.state['upper']=self.state['upper'].half()
+        self.run_pack()
+        for actual,ref in zip((self.keys,self.raw,self.bad),expected):
+            self.assertTrue(torch.equal(actual,ref))
+
     def test_duplicate_overflow_bad_row_and_valid_neighbor(self):
         self.state['terminal_ids'][0,1]=self.state['terminal_ids'][0,0]
         self.state['terminal'][1]=self.n

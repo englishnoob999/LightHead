@@ -58,6 +58,14 @@ Check for `[LightHead] TP1 ready M=...` or
 measure fast-path coverage to establish actual acceleration. See
 [verification and result interpretation](DEVELOPMENT.md#benchmark-results).
 
+### Screening intermediate storage
+
+TP1 and TP2, with or without speculative decoding, share native-16-bit storage
+for the rounded L/U endpoints. These values were already rounded to FP16/BF16
+by the proof kernels; storing and widening them is lossless. ZL/ZH partial
+accumulator bounds, directed arithmetic, thresholds and norms remain FP32.
+Set `LIGHTHEAD_BOUNDS_FP32=1` before startup to compare the old FP32 L/U storage.
+
 ## Performance and strict modes
 
 | Mode | Ordinary TP1 | Ordinary TP2 | Speculative serving |

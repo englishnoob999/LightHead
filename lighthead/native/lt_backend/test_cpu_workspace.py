@@ -15,12 +15,25 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(small.data_ptr(),big.data_ptr())
                 self.assertEqual(small.shape,(1,128));self.assertEqual(big.shape,(64,128))
                 self.assertEqual(small.stride(),(128,1));self.assertTrue(big.is_contiguous())
-                self.assertEqual(small.dtype,torch.int32 if name in ('src','dst') else torch.float32)
+                self.assertEqual(small.dtype,torch.int32 if name in ('src','dst') else dtype if name in ('lo','hi') else torch.float32)
                 ptrs.append(big.data_ptr())
             self.assertEqual(len(set(ptrs)),6)
             self.assertEqual(a.gather(32,32).data_ptr(),a.gather(96,32).data_ptr())
             self.assertTrue(a.gather(32,32).is_contiguous());self.assertEqual(a.gather(32,32).dtype,dtype)
-            self.assertEqual(a.bytes,24*64*128+96*32*2+4096)
+            self.assertEqual(a.bytes,20*64*128+96*32*2+4096)
+    def test_endpoint_storage_ablation(self):
+        from lighthead.bounds.storage import candidate_buffers
+        for dtype in (torch.float16,torch.bfloat16):
+            with patch.dict(os.environ,{'LIGHTHEAD_BOUNDS_FP32':'0'}):
+                private=candidate_buffers(2,128,'cpu',dtype)
+                shared=SharedWorkspace(torch.empty((128,32),dtype=dtype),2,96,4096)
+                self.assertEqual([v.dtype for v in private],[torch.float32,torch.float32,dtype,dtype,torch.int32,torch.int32])
+                self.assertEqual([v.dtype for v in shared.candidate_buffers(2,128)],[v.dtype for v in private])
+            with patch.dict(os.environ,{'LIGHTHEAD_BOUNDS_FP32':'1'}):
+                private=candidate_buffers(2,128,'cpu',dtype)
+                shared=SharedWorkspace(torch.empty((128,32),dtype=dtype),2,96,4096)
+                self.assertEqual([v.dtype for v in private],[torch.float32]*4+[torch.int32]*2)
+                self.assertEqual([v.dtype for v in shared.candidate_buffers(2,128)],[v.dtype for v in private])
     def test_shape_switch(self):
         a=SharedWorkspace(torch.empty((128,32),dtype=torch.float16),64,96,4096)
         a.candidate_buffers(64,128)[0].fill_(7);a.candidate_buffers(1,128)[0].fill_(3)
