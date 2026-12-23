@@ -15,7 +15,7 @@ except ImportError:
 
 @unittest.skipUnless(CUDA,'CUDA required')
 class EndpointStorageGPU(unittest.TestCase):
-    def case(self,dtype,mode,rowwise,fp32,prune=False,sparse=False):
+    def case(self,dtype,mode,rowwise,fp32,prune=False,sparse=False,sparse_store=False):
         from lighthead.bounds.storage import candidate_buffers
         from lighthead.bounds.screening.kernels import initial_emit,refine_emit,validate_mask
         from lighthead.bounds.screening.split_int8 import refine_split_int8,fused_split_int8
@@ -52,11 +52,11 @@ class EndpointStorageGPU(unittest.TestCase):
             fused_split_int8[(2,m)](
                 c,qn,wn,r0,a,hn,h,p,scale,rs[0],zl,zh,lo,hi,sm,t,ct,dst,nc,bad,
                 mask,bad,bad,n,d,qg,g,bits,acc,d,g,64,rowwise,prune,False,
-                ct,False,SEED_MASK_ONLY=sparse,num_warps=4,enable_fp_fusion=False)
+                ct,False,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,num_warps=4,enable_fp_fusion=False)
             src,ct=dst,nc
         else:
             initial_emit[(2,m)](c,qn,wn,r0,a,hn,zl,zh,lo,hi,sm,t,src,ct,
-                bad,n,g,g,acc,64,False,rowwise,mask,prune,SEED_MASK_ONLY=sparse,num_warps=4,enable_fp_fusion=False)
+                bad,n,g,g,acc,64,False,rowwise,mask,prune,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,num_warps=4,enable_fp_fusion=False)
             if mode=='progressive_fused':
                 refine_three[(8,m)](h,a,hn,src,ct,p,scale,rs[0],p,scale,rs[1],
                     p,scale,rs[2],wn,zl,zh,lo,hi,t,dst,nc,
@@ -117,5 +117,90 @@ class EndpointStorageGPU(unittest.TestCase):
                                 if a.dtype==torch.float32:
                                     self.assertTrue(torch.equal(a.contiguous().view(torch.int32),b.contiguous().view(torch.int32)))
                                 else:self.assertTrue(torch.equal(a,b))
+
+    def test_sparse_initial_store_same_survivors(self):
+        # Progressive, separate/fused INT8 and both bad-flag geometries.
+        # Dense audits compare every slot; serving reads only survivors.
+        for dtype in (torch.float16,torch.bfloat16):
+            for mode in ('progressive_fused','progressive_split','int8_split','int8_fused'):
+                if dtype==torch.bfloat16 and mode.startswith('int8'):continue
+                for rowwise in (False,True):
+                    with self.subTest(dtype=dtype,mode=mode,rowwise=rowwise):
+                        ref=self.case(dtype,mode,rowwise,False,sparse=True)
+                        got=self.case(dtype,mode,rowwise,False,sparse=True,sparse_store=True)
+                        mask=ref[4]
+                        self.assertFalse(bool(ref[6].any()))
+                        self.assertTrue(torch.equal(mask,got[4]))
+                        self.assertTrue(bool((~mask).any()))
+                        for a,b in zip(ref[:4],got[:4]):
+                            self.assertTrue(torch.equal(a[mask].contiguous().view(torch.int32),
+                                                        b[mask].contiguous().view(torch.int32)))
+                        # Non-survivor writes really were eliminated.
+                        self.assertTrue(bool(((ref[2]!=got[2])&~mask).any()))
+                        for a,b in zip(ref[5:8],got[5:8]):
+                            self.assertTrue(torch.equal(a,b))
+                        # Dense cutoff is deliberately not used on sparse
+                        # slots. The terminal list itself must be identical.
+                        for a,b in zip(ref[9:],got[9:]):
+                            self.assertTrue(torch.equal(a,b))
+
+    def test_sparse_initial_store_replay_and_large_k(self):
+        from lighthead.bounds.screening.kernels import initial_emit
+        from lighthead.sampling.policy import lower_cutoff
+        m,n,dev=3,128,'cuda'
+        c=torch.linspace(-2,2,n,device=dev,dtype=torch.float16).repeat(m,1)
+        qn=torch.ones(n,device=dev);wn=qn.clone()
+        r=torch.zeros((n,1),device=dev)
+        a=torch.ones((m,1),device=dev);hn=torch.zeros(m,device=dev)
+        sm=torch.zeros((m,n),device=dev,dtype=torch.bool);sm[:,0]=True
+        thresholds=torch.zeros(m,device=dev)
+        k=torch.ones(m,device=dev,dtype=torch.int32)
+        actual=torch.full((),m,device=dev,dtype=torch.int32)
+        def buffers():
+            return (torch.full((m,n),64.,device=dev),torch.full((m,n),64.,device=dev),
+                    torch.full((m,n),64.,device=dev,dtype=c.dtype),
+                    torch.full((m,n),64.,device=dev,dtype=c.dtype),
+                    torch.empty((m,n),device=dev,dtype=torch.int32),
+                    torch.zeros(m,device=dev,dtype=torch.int32),
+                    torch.zeros(1,device=dev,dtype=torch.int32),
+                    torch.empty_like(sm))
+        ref= buffers();got= buffers()
+        def execute():
+            large=(k>1).any()
+            for sparse,buff in ((False,ref),(True,got)):
+                zl,zh,lo,hi,ids,count,bad,mask=buff
+                count.zero_();bad.zero_()
+                initial_emit[(2,m)](c,qn,wn,r,a,hn,zl,zh,lo,hi,sm,thresholds,ids,count,bad,
+                    n,1,1,0.,64,False,Live=mask,SEED_MASK_ONLY=True,
+                    ActualM=actual,PAD_LO=True,SPARSE_STORE=sparse,FullStore=large if sparse else None,
+                    num_warps=4,enable_fp_fusion=False)
+        side=torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):execute()
+        torch.cuda.current_stream().wait_stream(side);torch.cuda.synchronize()
+        graph=torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):execute()
+        for rows,threshold,large in ((3,0.,False),(2,1.,False),(3,-1.,False),
+                                      (3,.5,True),(3,1.5,False)):
+            actual.fill_(rows);thresholds.fill_(threshold);k.fill_(1)
+            if large:
+                k[0:1].fill_(8);thresholds[0:1].fill_(float('inf'))
+            before=[v.clone() for v in got[:4]]
+            graph.replay()
+            live=(ref[3][:rows].float()>=thresholds[:rows,None])|sm[:rows]
+            if large:live.fill_(True)
+            for old,a,b in zip(before,ref[:4],got[:4]):
+                self.assertTrue(torch.equal(a[:rows][live],b[:rows][live]))
+                self.assertTrue(torch.equal(old[:rows][~live],b[:rows][~live]))
+            self.assertTrue(torch.equal(ref[5],got[5]))
+            self.assertTrue(torch.equal(ref[6],got[6]))
+            self.assertTrue(torch.equal(ref[7][:rows],got[7][:rows]))
+            for row in range(rows):
+                count=int(ref[5][row])
+                self.assertTrue(torch.equal(ref[4][row,:count].sort().values,
+                                            got[4][row,:count].sort().values))
+            if large:
+                # The actual dynamic K order statistic reads every slot.
+                self.assertTrue(torch.equal(lower_cutoff(ref[2],k,8),lower_cutoff(got[2],k,8)))
 
 if __name__=='__main__':unittest.main()

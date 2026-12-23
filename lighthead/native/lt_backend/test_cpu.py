@@ -63,6 +63,17 @@ class Test(unittest.TestCase):
         p.lib.hs_import_blob.assert_called_once()
         p.lib.hs_import_blob.return_value=-2
         with self.assertRaisesRegex(RuntimeError,'AlgoCheck'):p.import_descriptor('01234567',130001)
+    def test_sparse_initial_store_gate(self):
+        import os
+        from unittest.mock import patch
+        from lighthead.bounds.storage import sparse_initial_write_enabled
+        with patch.dict(os.environ,{'LIGHTHEAD_INITIAL_BOUNDS_DENSE':'0'}):
+            self.assertTrue(sparse_initial_write_enabled(True,True))
+            self.assertFalse(sparse_initial_write_enabled(False,True))
+            self.assertFalse(sparse_initial_write_enabled(True,False))
+        with patch.dict(os.environ,{'LIGHTHEAD_INITIAL_BOUNDS_DENSE':'1'}):
+            self.assertFalse(sparse_initial_write_enabled(True,True))
+
     def test_native_candidate_bound_contract(self):
         # Newer split, BF16, softcap and active-row paths deliberately differ
         # from the pre-Native implementation. Preserve the directed stages,

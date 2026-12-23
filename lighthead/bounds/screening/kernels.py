@@ -4,7 +4,7 @@ import triton.language as tl
 from lighthead.bounds.directed.kernels import inverse_cell,au, ad, mu, md, finite
 
 @tr.jit
-def initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,SM,T,Ids,Count,Bad,N:tl.constexpr,NG:tl.constexpr,G:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,DIRECT:tl.constexpr,ROW_BAD:tl.constexpr=False,Live=None,PRUNE:tl.constexpr=False,STORE_CENTER:tl.constexpr=True,ActualM=None,PAD_LO:tl.constexpr=False,SEED_MASK_ONLY:tl.constexpr=False):
+def initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,SM,T,Ids,Count,Bad,N:tl.constexpr,NG:tl.constexpr,G:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,DIRECT:tl.constexpr,ROW_BAD:tl.constexpr=False,Live=None,PRUNE:tl.constexpr=False,STORE_CENTER:tl.constexpr=True,ActualM=None,PAD_LO:tl.constexpr=False,SEED_MASK_ONLY:tl.constexpr=False,SPARSE_STORE:tl.constexpr=False,FullStore=None):
     t=tl.program_id(1); i=tl.program_id(0)*B+tl.arange(0,B); g=tl.arange(0,G); p=t*N+i
     row_active=True
     if ActualM is not None:row_active=t<tl.load(ActualM)
@@ -36,9 +36,19 @@ def initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,SM,T,Ids,Count,Bad,N:tl.constexpr,NG:t
             tl.store(Live+p,seed,i<N)
         elif PRUNE:
             tl.store(Live+p,live,i<N)
+        # The sparse validator and refinement consume the seed/terminal
+        # lists, not discarded dense slots. Preserve every emitted row's
+        # exact original intervals (including inconclusive lanes) and seeds.
+        # Large-K re-emission needs the full lower/upper order statistic:
+        # when requested, write exactly the old dense buffers for all rows.
+        store_live=live
+        if SPARSE_STORE and SEED_MASK_ONLY:
+            store_live=(i<N)&(keep|seed)
+            if FullStore is not None:
+                store_live=store_live|((i<N)&tl.load(FullStore))
         if STORE_CENTER:
-            tl.store(ZL+p,zl,live);tl.store(ZH+p,zh,live)
-        tl.store(L+p,lo,live);tl.store(U+p,hi,live)
+            tl.store(ZL+p,zl,store_live);tl.store(ZH+p,zh,store_live)
+        tl.store(L+p,lo,store_live);tl.store(U+p,hi,store_live)
         v=keep.to(tl.int32);nk=tl.sum(v,0);pos=tl.cumsum(v,0)-1
         if nk>0:
             base=tl.atomic_add(Count+t,nk,sem='relaxed');dst=base+pos

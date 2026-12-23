@@ -77,6 +77,12 @@ Counts of unique insertions are checked against the existing seed/list
 accounting. Malformed rows retain the original Stock fallback. Dynamic large-K
 screening rebuilds its list when the cutoff changes. Snapshots/full audit retain
 the independent dense scan; set `LIGHTHEAD_SCREEN_MASK_SCAN=1` to compare.
+With sparse validation enabled, live TP1/TP2 serving (ordinary and
+speculative) also stores initial bounds only for seeds and emitted
+candidates. Arithmetic, thresholds and candidate lists are unchanged.
+Large-K re-emission and dense diagnostic/audit paths retain complete
+interval stores. Set `LIGHTHEAD_INITIAL_BOUNDS_DENSE=1` to compare only
+this optimization against the previous dense-store path.
 
 
 ## Performance and strict modes

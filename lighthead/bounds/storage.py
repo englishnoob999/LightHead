@@ -22,3 +22,11 @@ def candidate_buffers(m,n,device,native_dtype):
     bound=endpoint_dtype(native_dtype)
     dtypes=(torch.float32,torch.float32,bound,bound,torch.int32,torch.int32)
     return tuple(torch.empty((m,n),device=device,dtype=dtype) for dtype in dtypes)
+
+
+def sparse_initial_write_enabled(sparse_mask, serving):
+    """Only serving paths with the terminal-list validator may leave dead
+    vocabulary slots unwritten. Full audits and research callers keep the
+    original dense interval tensors; opt out for performance A/B runs.
+    """
+    return bool(sparse_mask and serving and os.getenv('LIGHTHEAD_INITIAL_BOUNDS_DENSE','0')!='1')

@@ -48,7 +48,7 @@ def refine_split_int8(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,NextIds,NextCount,Ba
             else:tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
 
 @tr.jit
-def _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,TILE:tl.constexpr,ROW_BAD:tl.constexpr,PRUNE:tl.constexpr,SNAP:tl.constexpr,SEED_MASK_ONLY:tl.constexpr=False):
+def _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,TILE:tl.constexpr,ROW_BAD:tl.constexpr,PRUNE:tl.constexpr,SNAP:tl.constexpr,SEED_MASK_ONLY:tl.constexpr=False,SPARSE_STORE:tl.constexpr=False):
     i=tile*TILE+tl.arange(0,TILE)
     g=tl.arange(0,G);j=tl.arange(0,B);idx=t*N+i
     c=tl.load(C+idx,i<N,0).to(tl.float32)
@@ -81,8 +81,12 @@ def _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,
         tl.store(Live+idx,seed,i<N)
     elif PRUNE:
         tl.store(Live+idx,live,i<N)
-    # Non-survivors need no refinement; write their final bounds once.
+    # With terminal-list validation, discarded nonseeds never need
+    # an interval in global memory. The fused refinement still writes
+    # each emitted candidate's final interval exactly as before.
     done=live&~keep
+    if SPARSE_STORE and SEED_MASK_ONLY:
+        done=done&seed
     tl.store(ZL+idx,zl,done);tl.store(ZH+idx,zh,done)
     tl.store(L+idx,l,done);tl.store(U+idx,u,done)
     if nk>0:
@@ -118,7 +122,7 @@ def _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,
 
 
 @tr.jit
-def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,TILE:tl.constexpr,ROW_BAD:tl.constexpr,PRUNE:tl.constexpr,SNAP:tl.constexpr,Work,PERSISTENT:tl.constexpr,ActualM=None,SEED_MASK_ONLY:tl.constexpr=False):
+def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,TILE:tl.constexpr,ROW_BAD:tl.constexpr,PRUNE:tl.constexpr,SNAP:tl.constexpr,Work,PERSISTENT:tl.constexpr,ActualM=None,SEED_MASK_ONLY:tl.constexpr=False,SPARSE_STORE:tl.constexpr=False):
     # Each tile belongs to exactly one CTA. Persistent mode uses a per-row
     # ticket counter; no block waits for any other block or uses a grid barrier.
     t=tl.program_id(1)
@@ -128,7 +132,7 @@ def fused_split_int8(C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Ba
         if PERSISTENT:
             tile=tl.atomic_add(Work+t,1,sem='relaxed')
             while tile<tl.cdiv(N,TILE):
-                _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N,D,QG,NG,BITS,ACC,B,G,TILE,ROW_BAD,PRUNE,SNAP,SEED_MASK_ONLY)
+                _fused_tile(tile,t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N,D,QG,NG,BITS,ACC,B,G,TILE,ROW_BAD,PRUNE,SNAP,SEED_MASK_ONLY,SPARSE_STORE)
                 tile=tl.atomic_add(Work+t,1,sem='relaxed')
         else:
-            _fused_tile(tl.program_id(0),t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N,D,QG,NG,BITS,ACC,B,G,TILE,ROW_BAD,PRUNE,SNAP,SEED_MASK_ONLY)
+            _fused_tile(tl.program_id(0),t,C,QN,WN,R0,A,HN,H,P,S,R,ZL,ZH,L,U,SM,T,Initial,Ids,Count,Bad,Live,MidL,MidU,N,D,QG,NG,BITS,ACC,B,G,TILE,ROW_BAD,PRUNE,SNAP,SEED_MASK_ONLY,SPARSE_STORE)
