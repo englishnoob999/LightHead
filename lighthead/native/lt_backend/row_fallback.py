@@ -40,8 +40,8 @@ def _plan_rows(Count, RowCounts, RowBad, UnionBad, Force, Enabled, Flags,
                 group = 1
             tl.store(Groups + row, group)
     else:
-        row = tl.arange(0, BLOCK)
-        tl.store(Groups + row, -1, row < M)
+        lanes = tl.arange(0, BLOCK)
+        tl.store(Groups + lanes, -1, lanes < M)
     tl.store(Recover, first > 0)
     tl.store(Recover + 1, second > 0)
 
