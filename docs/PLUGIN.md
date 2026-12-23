@@ -96,12 +96,20 @@ same-input checks, use [same-state verification](DEVELOPMENT.md#correctness-diag
 ## Speculative decoding (experimental)
 
 Use vLLM's regular `--speculative-config` with standard rejection sampling.
-LightHead can accelerate the target LM head for an all-greedy
-verification batch (`temperature: 0`) that has no logits processing, grammar
-mask, or requested logprobs. The head certificate preserves all maximum-logit
-ties. On TP1 the target passes winner IDs directly to greedy verification and
-uses vLLM's sampled/rejected bookkeeping. Other batches use the original target
-projection. `LIGHTHEAD_BATCH_SIZES` counts **logits rows** for target verification,
+On TP1 FP16, LightHead's default speculative target route supports stochastic
+verification with positive temperature and finite top-k (up to 20 by default),
+including top-p. The sparse head retains every possible top-k logit and uses a
+compact cutoff certificate; ambiguous rows trigger the original dense head.
+The original vLLM rejection sampler receives full-width raw candidate logits
+at their original token IDs, with certified excluded logits masked out. It
+still performs temperature, top-k/top-p filtering, acceptance, residual draws,
+and sampled/rejected bookkeeping. Greedy EAGLE draft generation is independent.
+This does not yet fuse the native rejection sampler into LightHead.
+
+For the previous optimized all-greedy target route, set
+`LIGHTHEAD_SPEC_TARGET_SAMPLING=greedy`. Unsupported processors, grammar masks,
+logprob requests, probabilistic draft caches, or unbounded top-k use stock.
+TP>=2 speculative targets retain the existing greedy-only support. `LIGHTHEAD_BATCH_SIZES` counts **logits rows** for target verification,
 including rows from prefill requests in the same step. For example, two requests
 with four drafts each need an M=10 path. Eligible greedy steps before the first
 draft is available can also use the target path. Performance mode can dispatch
@@ -112,7 +120,7 @@ native bitwise projection and greedy replay probes. This is empirical
 cross-shape qualification, not a guarantee of identical GEMM order for all
 inputs. Failed mappings use stock. Set `LIGHTHEAD_SPEC_PAD_M=0` to disable.
 
-In TP1 FP16 performance mode, the default token-only route first certifies the
+With `LIGHTHEAD_SPEC_TARGET_SAMPLING=greedy`, the TP1 FP16 token-only route first certifies the
 argmax from the existing directed intervals. Ambiguous rows receive indexed
 dot products with outward bounds; this does not assume a direct dot rounds
 identically to the stock GEMM. Remaining valid rows can use a Native-qualified
@@ -180,7 +188,13 @@ For GPU validation, compare generated token IDs and vLLM draft acceptance
 metrics for the same prompts with LightHead off, with its target path enabled,
 and with both paths enabled. Keep the vLLM graph mode fixed for that comparison.
 Use `temperature: 0` and `chat_template_kwargs: {"enable_thinking": false}`
-with this checkpoint. Check the `[LightHead] TP1 speculative target replay` and `draft replay` logs to confirm live execution. Per-shape sparse/partial/dense graph counts and bypass reasons distinguish accelerated work from stock execution. A replay may still use the full
+for the greedy-target ablation. For the default stochastic target use
+`temperature: 0.6, top_k: 20, top_p: 0.95` and leave the draft method greedy.
+Check `[LightHead] TP1 speculative target_sampling replay` and `draft replay`
+logs to confirm live execution. Enable `LIGHTHEAD_SPEC_TARGET_SHADOW=1` for an
+untimed same-hidden-state check of filtered distributions, accepted tokens,
+and accepted/rejected counts. A shadow mismatch uses the native result.
+Do not enable shadow during throughput measurements. Per-shape sparse/partial/dense graph counts and bypass reasons distinguish accelerated work from stock execution. A replay may still use the full
 projection when the certificate fails. Direct-path logs also break down graph
 rows (including padding) into interval-only, direct, Native rescue and dense
 resolution. Verify the new direct and padded routes on the actual GPU;
@@ -197,6 +211,9 @@ acceptance length alone does not establish token-by-token agreement.
 | `LIGHTHEAD_EXPERIMENTAL_BF16` | 1 in ordinary performance mode | Set 0 to disable experimental BF16; strict requires opt-in |
 | `LIGHTHEAD_PRESERVE_MATMUL_PRECISION` | 0 | Preserve BF16 reduction settings and bypass incompatible heads |
 | `LIGHTHEAD_SPEC_DRAFT` | unset | Enable supported TP1 greedy draft heads |
+| `LIGHTHEAD_SPEC_TARGET_SAMPLING` | stochastic | TP1 target: finite stochastic sampling or legacy greedy-only |
+| `LIGHTHEAD_SPEC_TARGET_TOP_K` | min(20, seed count) | Maximum supported finite top-k for stochastic target |
+| `LIGHTHEAD_SPEC_TARGET_SHADOW` | 0 | Untimed native distribution and rejection-output comparison |
 | `LIGHTHEAD_SPEC_TARGET_MODE` / `LIGHTHEAD_SPEC_DRAFT_MODE` | auto | TP1 greedy route: auto, direct, or native |
 | `LIGHTHEAD_SPEC_DRAFT_SEED` | rowwise | Indexed draft seed projection (native, rowwise, rowwise_splitk) |
 | `LIGHTHEAD_SPEC_DRAFT_SEED_COUNT` | min(8, configured seed count) | Seed count for TP1 direct mapped draft |

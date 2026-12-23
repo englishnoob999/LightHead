@@ -202,10 +202,15 @@ def install(runtime_config):
             target_reason='unsupported sampler '+class_name(runner.sampler)
         if target_reason is None:target_reason=speculative_api_issue()
         if target_reason is None:
+            from .spec_sampling import target_sampling_enabled,target_sampling_k
+            target_role='target_sampling' if compatible and target_sampling_enabled() else 'target'
+            target_cfg=dict(cfg)
+            if target_role=='target_sampling':
+                target_cfg['spec_sampling_k']=target_sampling_k(cfg['seed_count'])
             state['verification'] = prepare(
-                runner, dict(cfg), runner.model, runner.model_config,
+                runner, target_cfg, runner.model, runner.model_config,
                 runner.model_state.compute_sample_logits, runner.sampler.use_fp64_gumbel,
-                role='target',
+                role=target_role,
             )
             if state['verification'] is None:spec_reject('target',plugin.LOADED['lighthead_runtime'].get('startup_rejection','Native qualification did not produce a target path'))
         else:spec_reject('target',target_reason)
@@ -315,8 +320,12 @@ def install(runtime_config):
 
     def prepare(runner, cfg, model, mc, stock_projection, fp64, *, role=None, draft_targets=None, stock_draft_tokens=None):
         greedy_logits = role is not None
+        spec_sampling=role=='target_sampling'
         row_fallback = role == 'target' and row_fallback_enabled()
         opt = dict(k=1, p=1.0, temperature=1.0) if greedy_logits else cfg['sampler']
+        if spec_sampling:
+            opt=dict(k=cfg['spec_sampling_k'],p=.95,temperature=.6)
+            check_native(strict=False)
         if greedy_logits:
             cfg['sampler'] = opt
         hf = mc.hf_config
@@ -470,7 +479,7 @@ def install(runtime_config):
             path_options = dict(
                 dynamic=True, greedy_logits=greedy_logits, draft_targets=draft_targets,
                 stock_draft_tokens=stock_draft_tokens, greedy_target=role == 'target',
-                row_fallback=row_fallback,
+                row_fallback=row_fallback,spec_sampling=spec_sampling,
             ) if dynamic else {}
             if pad_m and not greedy_logits:
                 path_options['padding']=True
@@ -494,6 +503,9 @@ def install(runtime_config):
             def capture_path(options):
                 return make_path(dispatch_mode,h,x,caps,cfg['seed_count'],cfg['policy'],'legacy',opt['p'],opt['temperature'],fp64,enabled=enabled,**options)
 
+            class SpecSamplingQualificationError(RuntimeError):
+                pass
+
             def check_greedy_path(p):
                 # Probe each graph against the actual stock consumer, not a
                 # rounded indexed dot. Test both normal and forced fallback.
@@ -512,20 +524,39 @@ def install(runtime_config):
                         p.x.copy_(probe);p.graph.replay()
                         if int(p.route.item())!=0 or not torch.equal(output(),expected):
                             raise RuntimeError(f'LightHead {role} forced fallback failed M={m}')
-                        if role=='draft' and not mapped_draft and not torch.equal(p.y.view(torch.int16),projection(probe,w).view(torch.int16)):
+                        if (spec_sampling or (role=='draft' and not mapped_draft)) and not torch.equal(p.y.view(torch.int16),projection(probe,w).view(torch.int16)):
                             raise RuntimeError(f'LightHead {role} forced logits fallback failed M={m}')
                     finally:
                         p.force.zero_()
                     p.graph.replay()
                     if not torch.equal(output(),expected):
                         raise RuntimeError(f'LightHead {role} greedy projection mismatch M={m}')
+                    if spec_sampling:
+                        from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection
+                        if not validate_sampling_projection(stock_projection(probe),p.y,p.spec_max_k):
+                            raise SpecSamplingQualificationError(f'LightHead {role} candidate/native-filter mismatch M={m}')
 
             if greedy_logits:
                 p=None
                 try:
                     p=capture_path(path_options)
                     check_greedy_path(p)
+                except SpecSamplingQualificationError as exc:
+                    print(f'[LightHead] M={m} Stock only: {exc}',flush=True)
+                    p=None
+                    torch.cuda.synchronize(w.device)
+                    h._native_by_m.pop(m).close()
+                    missing.append(m);continue
                 except Exception as exc:
+                    if spec_sampling:
+                        # A graph/compiler incompatibility may disable this shape,
+                        # not the draft or server. Fatal CUDA faults still propagate
+                        # through synchronization before the shape is discarded.
+                        print(f'[LightHead] TP1 speculative target_sampling M={m} unavailable: {exc}',flush=True)
+                        p=None
+                        torch.cuda.synchronize(w.device)
+                        h._native_by_m.pop(m).close()
+                        missing.append(m);continue
                     if not path_options.get('greedy_direct'):
                         raise
                     # A rejected optimization must not disable a previously
@@ -620,6 +651,7 @@ def install(runtime_config):
         if isinstance(getattr(runner,'model_memory_usage',None),(int,float)):runner.model_memory_usage+=extra
         if greedy_logits:
             mode_label = ' (greedy token output)' if role == 'target' else ''
+            if spec_sampling:mode_label=f' (stochastic target, top-k<={opt["k"]}, native rejection)'
             if any(path.rowwise_target for path in paths.values()):
                 mode_label += ' (row fallback enabled)'
             meta=plugin.LOADED['lighthead_runtime']
@@ -637,7 +669,9 @@ def install(runtime_config):
             meta['ready']=True
             print(f'[LightHead] TP1 speculative {role} ready M={sorted(paths)}{mode_label}; missing={meta[f"speculative_{role}_missing_shapes"]}', flush=True)
             flush()
-            return GreedyProjection(paths, scratch, counts, role, dispatch=spec_dispatch)
+            result=GreedyProjection(paths, scratch, counts, role, dispatch=spec_dispatch)
+            result.sampling_k=opt['k'] if spec_sampling else None
+            return result
         state['softcap']=softcap;state['raw_projection']=raw_projection
         plugin.LOADED['lighthead_runtime']['softcap']=softcap.cap if softcap is not None else None
         plugin.LOADED['lighthead_runtime']['tp1_rescore_mode']=cfg.get('tp1_rescore_mode','native')
@@ -676,12 +710,22 @@ def install(runtime_config):
         s=self.sampler;bucket=state['dispatch'].get(m);p=state['paths'].get(bucket)
         verification = state['verification']
         if verification is not None:
-            reason=verification_issue(self,s,ib,grammar_output,m,verification.paths,dispatch=verification.dispatch)
+            sampling_k=verification.sampling_k
+            reason=verification_issue(self,s,ib,grammar_output,m,verification.paths,
+                                      dispatch=verification.dispatch,sampling_k=sampling_k)
             if reason is None:
-                tokens = verification.project(hidden_states[ib.logits_indices])
-                if tokens is not None:
-                    result = sample_target(tokens, ib, s, self.rejection_sampler.num_speculative_steps)
-                    return result, result.num_sampled, result.num_rejected
+                if sampling_k is not None:
+                    from .spec_sampling import native_verify
+                    st=s.sampling_states
+                    sample_hidden=hidden_states[ib.logits_indices]
+                    logits=verification.project(sample_hidden,
+                        sampling=(ib.expanded_idx_mapping,st.top_k.gpu,st.top_p.gpu,st.temperature.gpu))
+                    if logits is not None:return native_verify(self,logits,ib,sample_hidden,counts)
+                else:
+                    tokens = verification.project(hidden_states[ib.logits_indices])
+                    if tokens is not None:
+                        result = sample_target(tokens, ib, s, self.rejection_sampler.num_speculative_steps)
+                        return result, result.num_sampled, result.num_rejected
             else:verification.bypass(m,reason)
             return old_runner(self, hidden_states, ib, grammar_output)
         if cfg.get('speculative_runtime'):

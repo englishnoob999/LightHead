@@ -140,6 +140,10 @@ def qualify_tp1_padding(paths, stock_projection, *, role, stock_draft_tokens=Non
                 path.graph.replay()
                 if not torch.equal(output(), expected):
                     return False
+                if role=='target_sampling':
+                    from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection
+                    if not validate_sampling_projection(stock_projection(real),path.y[:rows],path.spec_max_k):
+                        return False
             finally:
                 path.force.zero_()
         return True
@@ -150,7 +154,7 @@ def qualify_tp1_padding(paths, stock_projection, *, role, stock_draft_tokens=Non
     return plan
 
 
-def verification_issue(runner,sampler,batch,grammar_output,rows,paths,*,target_vocab=None,dispatch=None):
+def verification_issue(runner,sampler,batch,grammar_output,rows,paths,*,target_vocab=None,dispatch=None,sampling_k=None):
     if batch.num_reqs==0:return 'empty batch'
     bucket=rows if dispatch is None else dispatch.get(rows)
     if bucket not in paths:return 'unqualified M'
@@ -165,11 +169,14 @@ def verification_issue(runner,sampler,batch,grammar_output,rows,paths,*,target_v
             return 'draft cache vocabulary'
     indices=batch.idx_mapping_np
     if len(indices)!=batch.num_reqs or any(int(i)<0 for i in indices):return 'request index mapping'
+    if sampler.get_logprobs_dims(indices) is not None:return 'logprobs requested'
+    if sampling_k is not None:
+        from .spec_sampling import stochastic_request_issue
+        return stochastic_request_issue(runner,sampler,batch,sampling_k)
     states=sampler.sampling_states
     if batch.num_draft_tokens==0:
         if (states.top_p.np[indices]!=1.0).any() or (states.top_k.np[indices]!=states.vocab_size).any():return 'ordinary top-k/top-p'
     if sampler.needs_logits_processing[indices].any() or sampler.may_mask_logits[indices].any():return 'logits processing or mask'
-    if sampler.get_logprobs_dims(indices) is not None:return 'logprobs requested'
     if not (states.temperature.np[indices]==0.0).all():return 'non-greedy target'
     return None
 
@@ -232,7 +239,7 @@ class GreedyProjection:
             event.record()
             self.route_snapshots[m]=(buffer,event,True)
 
-    def project(self, hidden_states):
+    def project(self, hidden_states, *, sampling=None):
         import torch
 
         rows=hidden_states.shape[0] if hidden_states.ndim else 0
@@ -257,6 +264,11 @@ class GreedyProjection:
             ):
                 self.bypass(rows,'workspace stream');return None
             stage_speculative_input(path.x, hidden_states)
+            if getattr(path,'spec_sampling',False):
+                if sampling is None:
+                    self.bypass(rows,'missing stochastic request metadata');return None
+                from lighthead.native.lt_backend.spec_sampling import stage_sampling
+                stage_sampling(path,rows,*sampling)
             path.graph.replay()
             key = f"lighthead_speculative_{self.role}_m{path.m}_attempted"
             self.counts[key] = self.counts.get(key,0)+1

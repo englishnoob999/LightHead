@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native"):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -53,6 +53,9 @@ class DynamicServingPath(DynamicCapacityPath):
         self.capmax=max(self.active_caps);m=x.shape[0];n=head.n;dev=x.device
         self.legacy=True;self.head_only=False
         self.greedy_logits = greedy_logits
+        self.spec_sampling=bool(spec_sampling)
+        if self.spec_sampling and (not greedy_logits or greedy_target or draft_targets is not None):
+            raise ValueError('stochastic verification requires candidate logits output')
         self.greedy_target = greedy_target
         self.greedy_direct=bool(greedy_direct)
         self.greedy_seed_mode=greedy_seed_mode
@@ -88,6 +91,9 @@ class DynamicServingPath(DynamicCapacityPath):
             self.sampler.materialize=lambda keys:self._materializers[self.audit_capacity()](keys)
         self.enabled=torch.ones(len(self.active_caps),device=dev,dtype=torch.bool)
         self.init_stats(x,caps,padding)
+        if self.spec_sampling:
+            from .spec_sampling import init_sampling
+            init_sampling(self,x,head.sample_k)
         self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 and not greedy_logits else None
         self.query_rescue=bool(query_rescue and self.compact_memory and not greedy_logits and m>=16 and getattr(head,'softcap',None) is None)
         if not greedy_logits:
@@ -160,7 +166,12 @@ class DynamicServingPath(DynamicCapacityPath):
                         )
                         return
                     if self.greedy_logits:
-                        # Candidate screening retains every possible maximum, including ties.
+                        # Token-only draft or stochastic target support. For
+                        # stochastic verification the compact top-p certificate
+                        # fails closed before handing raw logits to vLLM.
+                        if self.spec_sampling:
+                            from .spec_sampling import certify_support
+                            certify_support(self,keys,valsout,bad,c)
                         self.y.fill_(-torch.inf)
                         sk.scatter[(tr.cdiv(c,128),m)](keys,valsout,self.y,n,c,128,num_warps=4)
                         return
