@@ -1,5 +1,7 @@
 # LightHead benchmarks (L40S / DGX Spark)
 
+For the paired HTTP serving comparison against the native Triton sampler, see [serving benchmark instructions](SERVING_BENCHMARKS.md). The historical offline results remain below.
+
 Snapshot: 2026-12-23 JST. Source: 64 measured platform/model/TP/concurrency combinations (44 L40S, 20 DGX Spark). This is a working record, not yet a publication claim.
 
 ## Hardware and experiment settings

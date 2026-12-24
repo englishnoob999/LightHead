@@ -23,6 +23,9 @@ def public_enabled():
 
 def register():
     if os.getenv('USE_LIGHTHEAD') == '0':
+        if os.getenv('LIGHTHEAD_QRITA_WITNESS_DIR'):
+            from lighthead.research.qrita_serving import register as witness_register
+            witness_register()
         return
     if any(os.getenv(k) for k in ('LIGHTHEAD_PLUGIN_CONFIG', 'LIGHTHEAD_RUNTIME_CONFIG', 'LIGHTHEAD_TP_CONFIG', 'LIGHTHEAD_TRACE_FILE')):
         raise RuntimeError('Legacy LightHead profiles were removed; use USE_LIGHTHEAD=1 with vllm serve or scripts/benchmark_speed.py')

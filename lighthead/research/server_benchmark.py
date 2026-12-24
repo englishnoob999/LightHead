@@ -1,0 +1,354 @@
+"""Controlled vLLM HTTP throughput comparison, independent of offline audits."""
+import argparse
+import contextlib
+import importlib.metadata
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import time
+from urllib.request import urlopen
+
+from lighthead.utils.common import csvwrite, read, sha, write
+
+MODES = ("stock", "lighthead")
+CANDIDATE_GRAPHS = (1,2,3,4,5,6,7,8,16,24,32,40,48,56,64)
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--model", required=True)
+    p.add_argument("--revision", help="Optional pinned checkpoint revision (metadata remains separate from model name)")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--devices", default="0", help="CUDA_VISIBLE_DEVICES for this pair")
+    p.add_argument("--tp", type=int, choices=(1,2), default=1)
+    p.add_argument("--dtype", choices=("half","bfloat16","auto"), default="half")
+    p.add_argument("--base-bits", type=int, choices=(5,6,7), default=5)
+    p.add_argument("--kv-cache-gib", type=float, default=8)
+    p.add_argument("--gpu-memory-utilization", type=float, default=.9)
+    p.add_argument("--concurrency", type=int, nargs="+", default=[1,16,32,64])
+    p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--num-prompts", type=int, default=128)
+    p.add_argument("--output-len", type=int, default=256)
+    p.add_argument("--input-dataset", type=Path, default=Path("spec_bench.jsonl"))
+    p.add_argument("--max-model-len", type=int, default=8192)
+    p.add_argument("--max-num-batched-tokens", type=int, default=32768)
+    p.add_argument("--temperature", type=float, default=.6)
+    p.add_argument("--top-k", type=int, default=20)
+    p.add_argument("--top-p", type=float, default=.95)
+    p.add_argument("--seed", type=int, default=1270000)
+    p.add_argument("--warmups", type=int, default=8)
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--startup-timeout", type=float, default=3600)
+    p.add_argument("--platform", default="", help="Optional human-readable GPU platform")
+    p.add_argument("--vocab-size", type=int, help="Override config vocabulary size for dispatch witness")
+    p.add_argument("--skip-witness", action="store_true",
+                   help="Measure stock without claiming Qrita dispatch (unverified stock label)")
+    p.add_argument("--stock-last", action="store_true", help="Reverse the order of the timed arms")
+    return p
+
+
+def validate(a):
+    if len(a.devices.split(",")) != a.tp:
+        raise ValueError("--devices must list exactly TP visible GPUs")
+    if not a.concurrency or len(set(a.concurrency)) != len(a.concurrency) or not all(1<=c<=64 for c in a.concurrency):
+        raise ValueError("concurrency must contain distinct values from 1 to 64")
+    if min(a.repeats,a.num_prompts,a.output_len,a.max_model_len,a.max_num_batched_tokens,a.top_k,a.startup_timeout) <= 0:
+        raise ValueError("positive run settings required")
+    if a.num_prompts < max(a.concurrency) or a.warmups < 0 or not 0<a.top_p<1 or not 0<a.temperature<float("inf"):
+        raise ValueError("need at least C prompts, nonnegative warmups, finite positive temperature and active top-p")
+    if not 0<a.gpu_memory_utilization<=1 or not math.isfinite(a.kv_cache_gib) or a.kv_cache_gib<=0:
+        raise ValueError("invalid memory budget")
+    if not a.input_dataset.is_file():
+        raise ValueError(f"dataset missing: {a.input_dataset} (run scripts/prepare_bench.py or recreate compose)")
+    if a.vocab_size is not None and a.vocab_size<1:
+        raise ValueError("positive vocabulary size required")
+
+
+def server_command(a):
+    m=max(a.concurrency)
+    sizes=sorted(set([x for x in CANDIDATE_GRAPHS if x<=m]+a.concurrency))
+    # Request sizes are shared by both arms. vLLM may pad intermediate
+    # request counts to the next capture size.
+    compile_config=json.dumps(dict(cudagraph_mode="FULL_AND_PIECEWISE",
+        decode_cudagraph_capture_request_sizes=sizes),separators=(",",":"))
+    args=["vllm","serve",a.model,"--host","127.0.0.1","--port",str(a.port),
+          "--dtype",a.dtype,"--tensor-parallel-size",str(a.tp),
+          "--linear-backend","auto","--language-model-only",
+          "--max-model-len",str(a.max_model_len),"--max-num-seqs",str(m),
+          "--max-num-batched-tokens",str(a.max_num_batched_tokens),
+          "--gpu-memory-utilization",str(a.gpu_memory_utilization),
+          "--kv-cache-memory-bytes",str(int(a.kv_cache_gib*1024**3)),
+          "--generation-config","vllm","--no-enable-prefix-caching",
+          "--async-scheduling","--compilation-config",compile_config]
+    if a.revision:args+=["--revision",a.revision]
+    return args
+
+
+def server_env(a, mode, witness_dir=None, base=None):
+    # Clean only LightHead runtime overrides and known diagnostic/precision
+    # flags, not cache paths, HF credentials, CUDA installation or network.
+    env=dict(os.environ if base is None else base)
+    keep={"LIGHTHEAD_CACHE_DIR"}
+    for k in tuple(env):
+        if (k.startswith("LIGHTHEAD_") and k not in keep) or k.startswith("HS") or k in (
+            "USE_LIGHTHEAD","VLLM_PLUGINS","VLLM_BATCH_INVARIANT",
+            "VLLM_HUMMING_INPUT_QUANT_CONFIG","CUBLAS_WORKSPACE_CONFIG",
+            "VLLM_MARLIN_USE_ATOMIC_ADD"):
+            env.pop(k,None)
+    env.update(CUDA_VISIBLE_DEVICES=a.devices,VLLM_ENABLE_V1_MULTIPROCESSING="0",
+               VLLM_USE_FLASHINFER_SAMPLER="0",
+               USE_LIGHTHEAD="1" if mode=="lighthead" else "0",
+               VLLM_PLUGINS="lighthead" if mode=="lighthead" or witness_dir else "")
+    if mode=="lighthead":
+        env.update(LIGHTHEAD_MAX_M=str(max(a.concurrency)),LIGHTHEAD_PROGRESSIVE_BASE_BITS=str(a.base_bits),
+                   LIGHTHEAD_TOP_K=str(a.top_k),LIGHTHEAD_TOP_P=str(a.top_p),
+                   LIGHTHEAD_TEMPERATURE=str(a.temperature))
+        if a.tp==2:
+            env.update(LIGHTHEAD_TP2_QUERY_FALLBACK="1",LIGHTHEAD_TP2_QUERY_MODE="direct_fused_global")
+    if witness_dir:
+        env["LIGHTHEAD_QRITA_WITNESS_DIR"]=str(witness_dir)
+    return env
+
+
+def client_command(a,c,*,witness=False):
+    # Use the same proven CLI flags and dataset for both timing arms.
+    return ["vllm","bench","serve","--backend","openai-chat",
+            "--host","127.0.0.1","--port",str(a.port),
+            "--endpoint","/v1/chat/completions","--dataset-name","spec_bench",
+            "--dataset-path",str(a.input_dataset.resolve()),
+            "--spec-bench-output-len",str(min(a.output_len,16) if witness else a.output_len),
+            "--num-prompts",str(c if witness else a.num_prompts),
+            "--max-concurrency",str(c),"--request-rate","inf",
+            "--temperature",str(a.temperature),"--top-k",str(a.top_k),
+            "--top-p",str(a.top_p),"--seed",str(a.seed),
+            "--num-warmups",str(1 if witness else a.warmups),
+            "--extra-body",'{"chat_template_kwargs":{"enable_thinking":false}}']
+
+
+def parse_log(text,expected):
+    def value(label, integer=False, required=True):
+        matches=re.findall(r"^"+re.escape(label)+r":\s*([0-9]+(?:\.[0-9]+)?)\s*$",text,re.M)
+        if not matches:
+            if required:raise ValueError(f"missing {label} in benchmark output")
+            return None
+        return int(matches[-1]) if integer else float(matches[-1])
+    ok=value("Successful requests",True); failed=value("Failed requests",True)
+    if ok!=expected or failed:
+        raise ValueError(f"benchmark requests failed/incomplete: {ok}/{expected}, failures={failed}")
+    tok=value("Output token throughput (tok/s)")
+    if not math.isfinite(tok) or tok<=0:raise ValueError("invalid measured throughput")
+    return dict(successful_requests=ok,failed_requests=failed,output_tok_s=tok,
+                output_tokens=value("Total generated tokens",True,False),
+                input_tokens=value("Total input tokens",True,False),
+                duration_s=value("Benchmark duration (s)",False,False),
+                mean_ttft_ms=value("Mean TTFT (ms)",False,False),
+                p99_ttft_ms=value("P99 TTFT (ms)",False,False),
+                mean_tpot_ms=value("Mean TPOT (ms)",False,False),
+                p99_tpot_ms=value("P99 TPOT (ms)",False,False))
+
+
+def run_client(a,c,log,*,witness=False):
+    cmd=client_command(a,c,witness=witness)
+    with Path(log).open("w") as f:
+        result=subprocess.run(cmd,env=server_env(a,"stock"),stdout=f,stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise RuntimeError(f"client failed ({result.returncode}); see {log}")
+    return parse_log(Path(log).read_text(errors="replace"),c if witness else a.num_prompts)
+
+
+def wait_ready(proc,a,log):
+    deadline=time.monotonic()+a.startup_timeout
+    while time.monotonic()<deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"server exited ({proc.returncode}); see {log}")
+        try:
+            with urlopen(f"http://127.0.0.1:{a.port}/health",timeout=2) as r:
+                if r.status==200:return
+        except (OSError,TimeoutError):
+            pass
+        time.sleep(2)
+    raise TimeoutError(f"server startup timed out; see {log}")
+
+
+def stop_server(proc):
+    # The subprocess is the leader of its own session; never kill an
+    # unrelated vLLM instance or the invoking shell.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid,signal.SIGTERM)
+    try:proc.wait(timeout=45)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):os.killpg(proc.pid,signal.SIGKILL)
+        proc.wait()
+    # Workers can outlive the launcher; allow a short grace period.
+    deadline=time.monotonic()+5
+    while time.monotonic()<deadline:
+        try:os.killpg(proc.pid,0)
+        except ProcessLookupError:return
+        time.sleep(.2)
+    with contextlib.suppress(ProcessLookupError):os.killpg(proc.pid,signal.SIGKILL)
+
+
+@contextlib.contextmanager
+def server(a,mode,log,*,witness_dir=None):
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        try:s.bind(("127.0.0.1",a.port))
+        except OSError as exc:raise RuntimeError(f"port {a.port} is occupied; stop your previous server or choose --port") from exc
+    with Path(log).open("w") as f:
+        proc=subprocess.Popen(server_command(a),env=server_env(a,mode,witness_dir),
+                              stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
+        try:
+            wait_ready(proc,a,log)
+            yield
+        finally:stop_server(proc)
+
+
+def checkpoint_metadata(a):
+    """Read only the config, pin HF revision without replacing the model ID."""
+    from lighthead.integration.vllm.contract import text_config
+    path=Path(a.model)/"config.json"
+    if not path.is_file():
+        from huggingface_hub import hf_hub_download
+        path=Path(hf_hub_download(a.model,"config.json",revision=a.revision))
+        # Standard HF cache layout: snapshots/<immutable revision>/config.json.
+        if path.parent.parent.name=="snapshots":
+            a.revision=path.parent.name
+    return dict(vocab_size=a.vocab_size or int(text_config(read(path),performance=True)["vocab_size"]),
+                config_sha256=sha(path))
+
+
+def witness_evidence(root,vocab,cs):
+    workers=[]
+    for p in sorted(Path(root).glob("worker_*.json")):
+        z=read(p)
+        z["dispatches"]=[d for d in z["dispatches"]
+                         if len(d.get("shape",[]))==2 and d["shape"][1]==vocab]
+        if z["dispatches"]:workers.append(z)
+    seen={str(c):any(d["phase"]==f"probe_c{c}" or (d["captured"] and d["shape"][0]==c)
+                     for w in workers for d in w["dispatches"]) for c in cs}
+    # An attribution-free vendor kernel is not identified as Qrita merely
+    # because it is a Triton implementation.
+    if not workers:label="stock_unverified"
+    elif all(w.get("qrita_source_marker") for w in workers):label="qrita"
+    else:label="native_triton_top_k_top_p"
+    return dict(sampler=label,full_vocab_dispatch_confirmed=bool(workers),
+                vocab_size=vocab,per_c_witness=seen,workers=workers,
+                witness_not_in_timed_arms=True)
+
+
+def ready_shapes(log,tp):
+    if tp==1:
+        matches=re.findall(r"\[LightHead\] TP1 ready M=\[([^\]]*)\]",log)
+        return sorted(int(x) for x in matches[-1].split(",") if x.strip()) if matches else []
+    matches=re.findall(r"\[LightHead\] TP2 rank=(\d+) ready M=\[([^\]]*)\]",log)
+    by_rank={int(rank):set(int(x) for x in shapes.split(",") if x.strip())
+             for rank,shapes in matches}
+    return sorted(set.intersection(*by_rank.values())) if len(by_rank)==tp else []
+
+
+def summary(rows,a,evidence,shapes):
+    result=[]
+    for c in a.concurrency:
+        d={mode:[r["output_tok_s"] for r in rows if r["mode"]==mode and r["c"]==c] for mode in MODES}
+        if not all(d.values()):continue
+        s,l=(statistics.median(d[mode]) for mode in MODES)
+        result.append(dict(model=a.model,platform=a.platform,tp=a.tp,c=c,stock_sampler=evidence["sampler"] if evidence["per_c_witness"].get(str(c),False) else "stock_unverified",
+                           stock_dispatch_witnessed=evidence["per_c_witness"].get(str(c),False),
+                           lighthead_qualified_shapes=";".join(map(str,shapes)),
+                           stock_tok_s=s,lighthead_tok_s=l,gain_pct=100*(l/s-1),
+                           stock_repeats=len(d["stock"]),lighthead_repeats=len(d["lighthead"]),
+                           stock_min=min(d["stock"]),stock_max=max(d["stock"]),
+                           lighthead_min=min(d["lighthead"]),lighthead_max=max(d["lighthead"])))
+    return result
+
+
+def version(package):
+    try:return importlib.metadata.version(package)
+    except importlib.metadata.PackageNotFoundError:return None
+
+
+def capture_command(args):
+    try:return subprocess.run(args,capture_output=True,text=True,timeout=15,check=True).stdout.strip()
+    except (OSError,subprocess.SubprocessError):return None
+
+
+def run(a):
+    validate(a)
+    if not shutil.which("vllm"):raise RuntimeError("vllm executable not found")
+    root=a.out.resolve();root.mkdir(parents=True,exist_ok=False)
+    checkpoint=checkpoint_metadata(a)
+    settings=vars(a).copy();settings["out"]=str(root);settings["input_dataset"]=str(a.input_dataset.resolve())
+    common=server_command(a)
+    keys=("CUDA_VISIBLE_DEVICES","VLLM_ENABLE_V1_MULTIPROCESSING","VLLM_USE_V2_MODEL_RUNNER",
+          "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
+          "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
+          "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
+          "LIGHTHEAD_TP2_QUERY_MODE")
+    envs={mode:{k:e[k] for k in keys if k in e}
+          for mode in MODES for e in [server_env(a,mode)]}
+    manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
+                  timed_server_environment=envs,
+                  vllm_version=version("vllm"),torch_version=version("torch"),
+                  git_revision=capture_command(["git","rev-parse","HEAD"]),
+                  gpu_info=capture_command(["nvidia-smi"]),
+                  gpu_topology=capture_command(["nvidia-smi","topo","-m"]),
+                  dataset_sha256=sha(a.input_dataset),
+                  stock_sampler="stock_unverified",timed_witness=False)
+    write(root/"manifest.json",manifest)
+    evidence=dict(sampler="stock_unverified",per_c_witness={},full_vocab_dispatch_confirmed=False,
+                  witness_not_in_timed_arms=True)
+    if not a.skip_witness:
+        proof=root/"witness";proof.mkdir()
+        (proof/"phase.txt").write_text("startup")
+        v=checkpoint["vocab_size"]
+        print(f"[serving] untimed sampler witness, vocabulary={v}",flush=True)
+        with server(a,"stock",proof/"server.log",witness_dir=proof):
+            for c in a.concurrency:
+                (proof/"phase.txt").write_text(f"probe_c{c}")
+                run_client(a,c,proof/f"c{c}.log",witness=True)
+        evidence=witness_evidence(proof,v,a.concurrency)
+    write(root/"qrita_evidence.json",evidence)
+    manifest["stock_sampler"]=evidence["sampler"]
+    manifest["full_vocab_dispatch_confirmed"]=evidence["full_vocab_dispatch_confirmed"]
+    write(root/"manifest.json",manifest)
+    print("[serving] stock sampler:",evidence["sampler"],"per-C witness:",evidence["per_c_witness"],flush=True)
+    if not evidence["full_vocab_dispatch_confirmed"]:
+        print("[serving] WARNING: no native Triton dispatch evidence; results are unverified Stock, not Qrita.",flush=True)
+    rows=[];shapes=[]
+    for mode in reversed(MODES) if a.stock_last else MODES:
+        folder=root/mode;folder.mkdir()
+        print(f"[serving] starting timed {mode}",flush=True)
+        with server(a,mode,folder/"server.log"):
+            if mode=="lighthead":
+                shapes=ready_shapes((folder/"server.log").read_text(errors="replace"),a.tp)
+                if not shapes:print("[serving] WARNING: no LightHead ready shapes found; check server.log",flush=True)
+            for repeat in range(1,a.repeats+1):
+                for c in a.concurrency:
+                    r=run_client(a,c,folder/f"c{c}_r{repeat}.log")
+                    rows.append(dict(model=a.model,platform=a.platform,tp=a.tp,mode=mode,c=c,repeat=repeat,**r))
+                    csvwrite(root/"speed.csv",rows)
+                    print(f"[serving] {mode} C={c} repeat={repeat}: {r['output_tok_s']:.2f} tok/s",flush=True)
+        csvwrite(root/"summary.csv",summary(rows,a,evidence,shapes))
+    result=summary(rows,a,evidence,shapes)
+    manifest.update(complete=True,lighthead_qualified_shapes=shapes)
+    write(root/"manifest.json",manifest)
+    print(f"Stock sampler: {evidence['sampler']} (per-C evidence in summary.csv)")
+    print(f"{'C':>4} {'Stock tok/s':>14} {'LightHead tok/s':>17} {'Gain':>10}",flush=True)
+    for r in result:print(f"{r['c']:4d} {r['stock_tok_s']:14.2f} {r['lighthead_tok_s']:17.2f} {r['gain_pct']:+9.2f}%")
+    return root
+
+
+def main(argv=None):
+    a=parser().parse_args(argv)
+    try:run(a)
+    except (OSError,RuntimeError,ValueError) as exc:
+        print(f"[serving] {exc}",flush=True)
+        return 1
+    return 0

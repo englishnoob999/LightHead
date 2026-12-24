@@ -16,17 +16,9 @@ from lighthead.utils.common import read, write
 class DispatchWitness:
     def __init__(self, ops, torch):
         self.torch = torch
-        # Older releases import the Triton function directly. Newer releases
-        # call it through the topk_topp_triton module. Patch the actual dispatch
-        # binding (not a potentially stale re-export), and prove real use below.
-        dispatch = getattr(ops, 'apply_top_k_top_p', None)
-        names = getattr(getattr(dispatch, '__code__', None), 'co_names', ())
-        nested = getattr(ops, 'topk_topp_triton', None)
-        self.ops = nested if nested is not None and ('topk_topp_triton' in names or
-            not callable(getattr(ops, 'apply_top_k_top_p_triton', None))) else ops
-        self.original = getattr(self.ops, 'apply_top_k_top_p_triton', None)
-        if not getattr(ops, 'HAS_TRITON', False) or not callable(self.original):
-            raise RuntimeError('vLLM Qrita Triton implementation not found')
+        # Share binding selection with the untimed HTTP server witness.
+        from .qrita_serving import binding
+        self.ops, self.original = binding(ops)
         source = inspect.getsourcefile(self.original)
         if source is None:
             raise RuntimeError('vLLM Qrita Triton source unavailable')
