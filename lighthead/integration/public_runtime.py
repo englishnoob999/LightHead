@@ -229,7 +229,7 @@ def prime_native(root,key,lib,w,shapes,seed_count,probes,budget,algos,*,seed_req
     return qualify_isolated(root,lib,w,missing,seed_count,probes,budget,algos,allow_signature_fallback=allow_signature_fallback)
 
 
-def native_startup(root,key,lib,w,m,caps,seed_count,probes,stock,budget,algos,final,prepared=None,*,scratch=None,seed_required=None,allow_signature_fallback=False):
+def native_startup(root,key,lib,w,m,caps,seed_count,probes,stock,budget,algos,final,prepared=None,*,scratch=None,seed_required=None,allow_signature_fallback=False,optional_caps=()):
     """Cold and warm paths both restore; profiling is always out of process.
 
     Cache records are committed only after the actual serving projection and
@@ -238,11 +238,19 @@ def native_startup(root,key,lib,w,m,caps,seed_count,probes,stock,budget,algos,fi
     from lighthead.native.lt_backend.native import restore
     from .native_qualify_worker import qualify_isolated
     from lighthead.integration.graph_runtime.dispatch_cache import atomic_json
+    optional=set(optional_caps)
+    if final in optional:raise ValueError('final Native capacity cannot be optional')
+    restore_options=({'scratch':scratch} if scratch is not None else {})
+    if optional:restore_options['optional_caps']=optional
+    def restored_caps(backend,qualified):
+        # A failed optional live check is excluded from dispatch. Base seed
+        # and final descriptors still have their original strict contract.
+        return [c for c in qualified if c not in optional or c in backend.plans]
     path,q,native=_native_entry(root,key,m,caps,seed_count,final,seed_required,allow_signature_fallback=allow_signature_fallback)
     if q is not None:
         try:
-            b,checks=restore(lib,w,m,native,q,seed_count,probes,stock,budget,algos,verify_stock=True,allow_signature_fallback=allow_signature_fallback,**({'scratch':scratch} if scratch is not None else {}))
-            return b,q,native,True,checks
+            b,checks=restore(lib,w,m,native,q,seed_count,probes,stock,budget,algos,verify_stock=True,allow_signature_fallback=allow_signature_fallback,**restore_options)
+            return b,q,restored_caps(b,native),True,checks
         except RuntimeError as e:
             if not recoverable_native(e):raise
             print(f'[LightHead] M={m} Native cache requalification: {e}',flush=True);path.unlink(missing_ok=True)
@@ -254,14 +262,14 @@ def native_startup(root,key,lib,w,m,caps,seed_count,probes,stock,budget,algos,fi
     native=_native_caps(q,m,caps,seed_count,final,seed_required,allow_signature_fallback=allow_signature_fallback)
     if not native:return None,q,[],False,[]
     try:
-        b,checks=restore(lib,w,m,native,q,seed_count,probes,stock,budget,algos,verify_stock=True,allow_signature_fallback=allow_signature_fallback,**({'scratch':scratch} if scratch is not None else {}))
+        b,checks=restore(lib,w,m,native,q,seed_count,probes,stock,budget,algos,verify_stock=True,allow_signature_fallback=allow_signature_fallback,**restore_options)
     except RuntimeError as e:
         if not recoverable_native(e):raise
         print(f'[LightHead] M={m} Stock only: isolated Native recheck failed: {e}',flush=True)
         return None,q,[],False,[]
     try:
         atomic_json(path,dict(schema='startup-native-v2',key=native_key(key,m,caps),qualification=q))
-        return b,q,native,False,checks
+        return b,q,restored_caps(b,native),False,checks
     except BaseException:
         b.close();raise
 

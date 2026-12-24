@@ -1,8 +1,8 @@
-"""Ordinary stochastic TP1: exact row-local packets + unresolved Native union.
+"""Ordinary stochastic TP1: direct certificates + unresolved Native union.
 
-A successful direct row has every possible top-k logit's certified stock
-FP16 bits, including all cutoff ties. A rejected row uses the existing
-qualified Native geometry; the union does not include the direct rows.
+A successful direct row has a certified final token (or exact packet in the
+legacy experiment). A rejected row uses qualified same-M Native geometry;
+the smallest qualified column capacity is selected for the unresolved union.
 The ordinary compact sampler retains its own certificate and Stock fallback.
 """
 import torch
@@ -28,27 +28,42 @@ def _install(Keys, Raw, RowBad, OutKeys, OutValues,
 
 
 @tr.jit
-def _merge_native(Ids,Count,V,Mask,Pending,Expected,Keys,Values,Bad,
-                  N:tl.constexpr,C:tl.constexpr,B:tl.constexpr):
+def _plan_native(Count,Bad,Needs,Flags,Chosen,Ready,CAPS:tl.constexpr):
+    count=tl.load(Count)
+    valid=tl.load(Needs)&(tl.load(Bad)==0)&(count>0)
+    chosen=tl.full((),0,tl.int32)
+    for i in tl.static_range(len(CAPS)):
+        take=valid&(chosen==0)&(count<=CAPS[i])
+        tl.store(Flags+i,take)
+        chosen=tl.where(take,CAPS[i],chosen)
+    tl.store(Chosen,chosen)
+    tl.store(Ready,chosen>0)
+
+
+@tr.jit
+def _merge_native(Ids,Count,V,Mask,Pending,Expected,Keys,Values,Bad,Flag,
+                  N:tl.constexpr,C:tl.constexpr,VC:tl.constexpr,B:tl.constexpr):
     r=tl.program_id(0)
-    if tl.load(Pending+r):
+    # During eager warmup every child runs. In capture/replay only the
+    # selected child writes a packet; no unselected small shape may set Bad.
+    if tl.load(Flag)&tl.load(Pending+r):
         i=tl.arange(0,B)
         count=tl.load(Count)
-        active=(i<C)&(i<count)&(count>0)&(count<=C)
+        active=(i<VC)&(i<count)&(count>0)&(count<=VC)
         key=tl.load(Ids+i,active,N).to(tl.int64)
         valid=active&(key>=0)&(key<N)
         keep=valid&tl.load(Mask+r*N+key,valid,False)
-        value=tl.load(V+r*C+i,keep,-float('inf')).to(tl.float32)
+        value=tl.load(V+r*VC+i,keep,-float('inf')).to(tl.float32)
         good=keep&(tl.abs(value)<float('inf'))
         if (tl.sum(good.to(tl.int32),0)!=tl.load(Expected+r))| (tl.sum((active&~valid).to(tl.int32),0)!=0):
             tl.atomic_or(Bad,1,sem='relaxed')
-        tl.store(Keys+r*C+i,tl.where(good,key,N),i<C)
-        tl.store(Values+r*C+i,tl.where(good,value,-float('inf')),i<C)
+        tl.store(Keys+r*C+i,tl.where(good,key,N),i<VC)
+        tl.store(Values+r*C+i,tl.where(good,value,-float('inf')),i<VC)
 
 
 @tr.jit
 def _account(DirectBad,Active,Good,Stats,ActualM,M:tl.constexpr,B:tl.constexpr,
-             STRIDE:tl.constexpr,DrawRoute=None):
+             STRIDE:tl.constexpr,DrawRoute=None,Chosen=None,FINAL:tl.constexpr=0):
     r=tl.arange(0,B)
     active=tl.load(Active+r,r<M,False)
     direct=tl.load(DirectBad+r,r<M,1)==0
@@ -60,6 +75,15 @@ def _account(DirectBad,Active,Good,Stats,ActualM,M:tl.constexpr,B:tl.constexpr,
             used=(route==0)|(route==1)|(route==5)
         tl.atomic_add(Stats+offset+7,tl.sum((active&direct&used).to(tl.int64),0),sem='relaxed')
         tl.atomic_add(Stats+offset+8,tl.sum((active&~direct).to(tl.int64),0),sem='relaxed')
+    if Chosen is not None:
+        cap=tl.load(Chosen)
+        small=(cap>0)&(cap<FINAL)
+        full=cap==FINAL
+        tl.atomic_add(Stats+offset+9,small.to(tl.int64),sem='relaxed')
+        tl.atomic_add(Stats+offset+10,full.to(tl.int64),sem='relaxed')
+        tl.atomic_add(Stats+offset+11,tl.sum((active&~direct&small).to(tl.int64),0),sem='relaxed')
+        tl.atomic_add(Stats+offset+12,cap.to(tl.int64),sem='relaxed')
+        tl.atomic_add(Stats+offset+13,((cap==0)&tl.load(Good)).to(tl.int64),sem='relaxed')
 
 
 def execute_exact_direct(path,state,bad,if_body):
@@ -85,6 +109,7 @@ def execute_exact_direct(path,state,bad,if_body):
     from .seed_policy import resolve_seed_mode
     directed=resolve_seed_mode(getattr(h,'performance_seed_mode','native'),m)=='directed'
     token_only=getattr(path,'direct_token',False)
+    timing=getattr(path,'ordinary_timing',None)
     if token_only:
         from .stochastic_token import direct_tokens
         done,tokens=direct_tokens(path,rows,if_body,dc,reuse_seed_bounds=directed)
@@ -101,6 +126,7 @@ def execute_exact_direct(path,state,bad,if_body):
                     emitted_count=emitted,top_k=path.sampler.K,reuse_seed_bounds=directed)
         _install[(m,)](direct_keys,direct_values,direct_bad,keys,values,n,c,dc,
                        tr.next_power_of_2(c),num_warps=4)
+    if timing:timing.mark('direct')
     pending=active&(direct_bad!=0)
     eligible=(bad[0]==0)&~path.force&path.enabled[0]
     needs_rescue=pending.any()&eligible
@@ -115,25 +141,40 @@ def execute_exact_direct(path,state,bad,if_body):
             groups=torch.where(pending,0,-1).to(torch.int32)
             union_compact[(tr.cdiv(n,vb),)](state['mask'],ui,uc,union_bad,n,m,rb,c,vb,
                  groups,0,path.active_m,num_warps=4)
+    if timing:timing.mark('union_start')
     if_body(needs_rescue,union)
-    rescue_ok=needs_rescue&(uc[0]>0)&(uc[0]<=c)&(union_bad[0]==0)
-    def native():
-        # Preserve original M and the independently qualified Native descriptor.
-        v=h.native_linear(x,path.gather(ui,uc,c,union_bad))
-        _merge_native[(m,)](ui,uc,v,state['mask'],pending,expected,keys,values,union_bad,
-                            n,c,tr.next_power_of_2(c),num_warps=4)
-    if_body(rescue_ok,native)
+    if timing:timing.mark('union')
+    caps=getattr(path,'direct_rescue_caps',(c,)) if token_only else (c,)
+    flags=torch.empty(len(caps),device=dev,dtype=torch.bool)
+    chosen=torch.empty((),device=dev,dtype=torch.int32)
+    rescue_ok=torch.empty((),device=dev,dtype=torch.bool)
+    _plan_native[(1,)](uc,union_bad,needs_rescue,flags,chosen,rescue_ok,caps,num_warps=1)
+
+    def native(cap,flag):
+        # Never change the capture M. Native uses the same opaque stock
+        # descriptor, verified for this smaller candidate-column capacity.
+        v=h.native_linear(x,path.gather(ui,uc,cap,union_bad))
+        _merge_native[(m,)](ui,uc,v,state['mask'],pending,expected,keys,values,union_bad,flag,
+                            n,c,cap,tr.next_power_of_2(cap),num_warps=4)
+    if timing:timing.mark('small_start')
+    for i,cap in enumerate(caps[:-1]):
+        flag=flags[i]
+        if_body(flag,lambda cap=cap,flag=flag:native(cap,flag))
+    if timing:timing.mark('small_native');timing.mark('native_start')
+    if_body(flags[-1],lambda:native(c,flags[-1]))
+    if timing:timing.mark('native')
     good=eligible&(~needs_rescue|(rescue_ok&(union_bad[0]==0)))
     if hasattr(path,'stats_buffer'):
         if token_only:
             # Final direct-use accounting waits for sampler rescue/fallback.
-            path.direct_stats=(direct_bad,active,good)
+            path.direct_stats=(direct_bad,active,good,chosen)
         else:
             _account[(1,)](direct_bad,active,good,path.stats_buffer,path.stats_m,m,
                            tr.next_power_of_2(m),path.stats_width,num_warps=1)
     path.route.copy_(good.to(torch.int32))
     path.used_capacity[0].copy_(torch.where(good,c,0))
     path.packed_ids=ui
+    path.rescue_capacity=chosen
     if token_only:
         # An invalid union forces the original Stock batch, including any
         # previously certified row. Never treat a stale certificate as live.
@@ -142,11 +183,16 @@ def execute_exact_direct(path,state,bad,if_body):
         path.packed_count=uc
     else:
         path.packed_count=torch.maximum(uc,emitted.max().reshape(1))
+    if timing:
+        direct_done=(direct_bad==0)&active&good
+        timing.bind(union=needs_rescue,native=rescue_ok,pending=pending,
+                    small_native=(chosen>0)&(chosen<c),full_native=flags[-1],
+                    rescue_capacity=chosen,direct_done=direct_done)
     return path.packed_count
 
 
 def account_token_routes(path):
     """Count only certified tokens actually returned, not later Stock draws."""
-    direct_bad,active,good=path.direct_stats
+    direct_bad,active,good,chosen=path.direct_stats
     _account[(1,)](direct_bad,active,good,path.stats_buffer,path.stats_m,path.m,
-                   tr.next_power_of_2(path.m),path.stats_width,path.sampler.route,num_warps=1)
+                   tr.next_power_of_2(path.m),path.stats_width,path.sampler.route,chosen,path.capmax,num_warps=1)

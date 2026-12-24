@@ -49,7 +49,7 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
 
 
 class DynamicCapacityPath(ProgressiveSamplingPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False,direct_exact=False,direct_token=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False):
         self.policy=policy;self.layout=layout
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
@@ -57,6 +57,16 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         self.direct_fused=bool(direct_fused)
         self.direct_token=bool(direct_token)
         self.direct_exact=bool(direct_exact or direct_token)
+        self.direct_rescue_caps=tuple(direct_rescue_caps or (max(self.active_caps),))
+        if (self.direct_rescue_caps!=tuple(sorted(set(self.direct_rescue_caps)))
+                or self.direct_rescue_caps[-1]!=max(self.active_caps)
+                or not set(self.direct_rescue_caps)<=set(caps)
+                or (len(self.direct_rescue_caps)>1 and not self.direct_token)):
+            raise ValueError('direct rescue requires sorted freshly qualified capacities ending at final cap')
+        self.ordinary_timing=None
+        if ordinary_timing and self.direct_exact:
+            from lighthead.integration.vllm.ordinary_timing import OrdinaryGraphTiming
+            self.ordinary_timing=OrdinaryGraphTiming()
         if self.direct_exact and (self.direct_fused or len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16 or getattr(head,'softcap',None) is not None):
             raise ValueError('exact direct requires one qualified FP16 ordinary capacity without softcap')
         if self.direct_fused and (len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16):
@@ -95,7 +105,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         self.reset_stats()
 
     def init_stats(self,x,caps,padding):
-        self.stats_route_slots=9 if self.direct_exact else 7
+        self.stats_route_slots=14 if self.direct_token else 9 if self.direct_exact else 7
         self.stats_width=self.stats_route_slots+2*(len(caps)+1)+2
         self.stats_cap_slots=len(caps)+1
         m=x.shape[0]
@@ -138,6 +148,8 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         x=self.x;h=self.head;m=self.m;n=self.n;dev=x.device;capmax=self.capmax;samp=self.sampler
         profile=self.profile_timer
         if profile:profile.mark('graph_start')
+        timing=self.ordinary_timing
+        if timing:timing.mark('start')
         softcap=getattr(h,'softcap',None)
         def full_linear(x,w):
             return F.linear(x,w)
@@ -157,6 +169,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         if self.prune_bounds:candidate_options['prune_bounds']=True
         if self.direct_fused:candidate_options['seed_mode']='native'
         s=h.candidates(x,self.seed_cap,self.seed_count,**candidate_options)
+        if timing:timing.mark('screen')
         self.state=s;bad=s['bad'].clone();self.bad=bad
         self.route.zero_();self.used_capacity.zero_();samp.route.zero_();samp.reason.fill_(3)
         if self.direct_exact:
@@ -204,6 +217,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
             self.route.zero_();self.used_capacity.zero_()
         flag=torch.empty((),device=dev,dtype=torch.bool);fallback_flag[(1,)](self.route,bad,flag,num_warps=1);if_body(flag,fallback)
         if profile:profile.mark('dense_head_end')
+        if timing:timing.mark('head_fallback')
         head_good=self.route==1
         if len(self.active_caps)==1:
             c=self.active_caps[0]
@@ -218,10 +232,12 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
             else:
                 samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,transform_full=softcap.transform,profile=profile,compact_dense=self.compact_memory,query=query)
             samp.restore_direct_tokens()
+            if timing:timing.mark('sampler')
             if self.direct_token:
                 from .ordinary_direct import account_token_routes
                 account_token_routes(self)
             self.account_route(samp,uc)
+            if timing:timing.mark('end')
             if profile:profile.mark('graph_end')
             return samp.token
         candidate=head_good&(samp.reason==1).any()&(samp.reason!=4).all()

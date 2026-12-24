@@ -65,6 +65,23 @@ Compare `LIGHTHEAD_TP1_RESCORE_MODE=native` with the default token certificate
 using the same serving workload, and inspect `exact_direct_token_rows` and
 `exact_native_union_rows` rather than inferring coverage from shape startup.
 
+The next L40S C32 measurement certified 19,602 rows and rescued 725
+(96.43% direct); throughput did not materially increase. Row-level
+certification does not imply the whole step avoids the old large-capacity
+GEMM. If every row failed independently with probability 3.57%, at M32
+about 69% of steps would still need some rescue. Instead of changing M
+(and risking accumulation-order differences), probe smaller candidate
+column capacities against the original M-row stock projection, then select
+the smallest freshly qualified bucket that fits the pending union.
+A failed optional qualification leaves mandatory seed/final capacities
+unchanged. Compare the default to `LIGHTHEAD_TP1_SMALL_NATIVE=0`.
+
+The opt-in `LIGHTHEAD_ORDINARY_TIMING=1` profile reports all-replay and
+active-only conditional means, by actual M, captured M and sampler route.
+Inspect `ordinary timing` log rows or the `ordinary_timing` array in
+serving diagnostics JSON. No timing events or synchronization are added to
+normal uninstrumented serving.
+
 ## GPU stage profiling
 
 Use the existing `--tp-profile` switch with TP1. It is diagnostic only: CUDA

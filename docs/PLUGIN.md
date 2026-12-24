@@ -83,6 +83,25 @@ Set `LIGHTHEAD_TP1_RESCORE_MODE=native` to disable the direct attempt, or
 eligible shapes, including small M. Ordinary diagnostic output lists
 `direct_token_ms`, `exact_direct_token_rows` and `exact_native_union_rows`;
 the old packet experiment retains `exact_direct_head_rows`.
+
+Ordinary token-only rescue also probes smaller Native column capacities
+(64/128/256) at startup. It selects the smallest freshly qualified capacity
+that covers the unresolved candidate union. The original M and the opaque
+stock algorithm are unchanged; this is not a different small-M GEMM. Failure
+to qualify a smaller capacity or capture its branch retains the full-capacity
+rescue. Set `LIGHTHEAD_TP1_SMALL_NATIVE=0` for a matched full-capacity ablation.
+The ready log lists `Native rescue capacities`. Diagnostic counters
+`exact_native_small_steps`, `exact_native_full_steps`,
+`exact_native_no_rescue_steps`, `exact_native_small_rows` and
+`exact_native_capacity_sum` report actual physical capacity selection.
+
+For a separate serving profile, start with `LIGHTHEAD_ORDINARY_TIMING=1`
+and optionally `LIGHTHEAD_ORDINARY_TIMING_EVERY=16`. Root CUDA Graph events
+measure screen, direct certificate, unresolved union, small/large Native
+rescue, sampler and total graph time. They include conditional dispatch
+overhead; active-only rescue means are also reported. The profiler synchronizes
+only sampled replays; do not treat this diagnostic run as production throughput.
+When disabled, it allocates no timing events and performs no host waits.
 For TP1 performance mode, `LIGHTHEAD_SEED_MODE=auto` uses row-local outward
 seed dot intervals at M>=8 instead of constructing a cross-query seed GEMM.
 The seed cutoff is a kth lower interval bound, not an approximate score.

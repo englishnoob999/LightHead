@@ -310,6 +310,7 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
         result['direct_fused_ms']=metas[0].get('direct_fused_ms',[])
         result['direct_exact_ms']=metas[0].get('direct_exact_ms',[])
         result['direct_token_ms']=metas[0].get('direct_token_ms',[])
+        result['direct_rescue_caps']=metas[0].get('direct_rescue_caps',{})
         result['seed_modes']=metas[0].get('seed_modes',{})
     result['pruned_bounds_ms']=metas[0].get('pruned_bounds_ms',[])
     result['workspace_shared_active']=all(bool(z.get('shared_workspace')) for z in metas)

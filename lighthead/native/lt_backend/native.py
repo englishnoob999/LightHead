@@ -189,7 +189,7 @@ def qualify(lib,w,m,caps,seed_count,count,stock_fn,budget,algos,*,allow_signatur
         raise
 
 
-def restore(lib,w,m,caps,q,seed_count,count,stock_fn,budget,algos,*,verify_stock=False,scratch=None,allow_signature_fallback=False):
+def restore(lib,w,m,caps,q,seed_count,count,stock_fn,budget,algos,*,verify_stock=False,scratch=None,allow_signature_fallback=False,optional_caps=()):
     # NVIDIA supports serializing the complete opaque descriptor with the same
     # cuBLAS version. The trusted cache also binds software, GPU and weights.
     # No heuristic search or profiler in cached startup. Recheck all required
@@ -216,7 +216,12 @@ def restore(lib,w,m,caps,q,seed_count,count,stock_fn,budget,algos,*,verify_stock
         old={r['capacity']:r for r in q['records']};results=[]
         for c in caps:
             r=test_cap(b,w,c,rng,ids,xs,refs,seed_count)
-            if not r['qualified'] or r['workspace']!=old[c]['workspace']:raise RuntimeError(f'cached Lt recheck failed cap={c}')
+            if not r['qualified'] or r['workspace']!=old[c]['workspace']:
+                if c in optional_caps:
+                    if c in b.plans:b.drop(c)
+                    print(f'[LightHead] M={m} optional Native rescue cap={c} failed fresh bit checks; retaining base capacities',flush=True)
+                    continue
+                raise RuntimeError(f'cached Lt recheck failed cap={c}')
             results.append({k:r[k] for k in ('capacity','eager_bits_bad','graph_bits_bad','conditional_bits_bad','tested_values','workspace')})
         print(f'[native restore] M={m} serialized Lt descriptor restored; fresh bit checks passed',flush=True)
         return b,results

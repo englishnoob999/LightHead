@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0,direct_exact=False,direct_token=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -50,6 +50,16 @@ class DynamicServingPath(DynamicCapacityPath):
         self.direct_fused=bool(direct_fused)
         self.direct_token=bool(direct_token)
         self.direct_exact=bool(direct_exact or direct_token)
+        self.direct_rescue_caps=tuple(direct_rescue_caps or (max(self.active_caps),))
+        if (self.direct_rescue_caps!=tuple(sorted(set(self.direct_rescue_caps)))
+                or self.direct_rescue_caps[-1]!=max(self.active_caps)
+                or not set(self.direct_rescue_caps)<=set(caps)
+                or (len(self.direct_rescue_caps)>1 and not self.direct_token)):
+            raise ValueError('direct rescue requires sorted freshly qualified capacities ending at final cap')
+        self.ordinary_timing=None
+        if ordinary_timing and self.direct_exact:
+            from lighthead.integration.vllm.ordinary_timing import OrdinaryGraphTiming
+            self.ordinary_timing=OrdinaryGraphTiming()
         if self.direct_exact and (greedy_logits or self.direct_fused or len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16 or getattr(head,'softcap',None) is not None):
             raise ValueError('exact direct requires one qualified FP16 ordinary capacity without softcap')
         if self.direct_fused and (len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16 or greedy_logits):
@@ -166,6 +176,8 @@ class DynamicServingPath(DynamicCapacityPath):
             count_greedy_route[(1,)](self.route,self.route_counts,num_warps=1)
             return logits
         samp = None if self.greedy_logits else self.sampler
+        timing=self.ordinary_timing
+        if timing:timing.mark('start')
         # Greedy paths use the fixed K=1 on the head and need no large-K branch.
         runtime_k = None if self.greedy_logits else samp.K
         full_linear=F.linear
@@ -173,6 +185,7 @@ class DynamicServingPath(DynamicCapacityPath):
         # The original seed GEMM has its own independently qualified shape.
         # Final capacity may be smaller than M*seed_count when rows overlap.
         s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,runtime_k=runtime_k,max_k=capmax,if_body=if_body,actual_m=self.active_m,seed_mode='native' if self.direct_fused else None);self.state=s;bad=s['bad'].clone();self.bad=bad
+        if timing:timing.mark('screen')
         self.route.zero_();self.used_capacity.zero_()
         if samp is not None:
             samp.route.zero_();samp.reason.fill_(3)
@@ -246,6 +259,7 @@ class DynamicServingPath(DynamicCapacityPath):
             if self.draft_targets is not None:return self.draft_tokens
             if self.greedy_target:return self.target_tokens
             return self.y
+        if timing:timing.mark('head_fallback')
         head_good=self.route==1
         if len(self.active_caps)==1:
             c=self.active_caps[0]
@@ -262,8 +276,10 @@ class DynamicServingPath(DynamicCapacityPath):
         candidate_keys = self._keys[self.capmax] if len(self.active_caps) == 1 else None
         samp.finish_dynamic(head_good,full_fallback,if_body,keys=candidate_keys,query=(x,lambda rows:full_linear(rows,h.w)) if self.query_rescue else None)
         samp.restore_direct_tokens()
+        if timing:timing.mark('sampler')
         if self.direct_token:
             from .ordinary_direct import account_token_routes
             account_token_routes(self)
         self.account_route(samp,uc)
+        if timing:timing.mark('end')
         return samp.token

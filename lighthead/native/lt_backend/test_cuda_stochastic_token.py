@@ -76,6 +76,7 @@ class StochasticTokenGPU(unittest.TestCase):
         from lighthead.sampling.sampler import BatchSampler
         run,path,state,bad,ref=OrdinaryDirectGPU().fixture()
         path.direct_token=True
+        path.direct_rescue_caps=(64,192,256)
         path.sampler=BatchSampler(path.m,path.n,path.capmax,path.x.device,2,.95,.6,
                                  dynamic=True,dtype=path.x.dtype)
         samp=path.sampler
@@ -93,6 +94,7 @@ class StochasticTokenGPU(unittest.TestCase):
         execute(eager)
         self.assertEqual(samp.direct_done.tolist(),[True,False,True,True])
         self.assertEqual(int(path.packed_count.item()),144)
+        self.assertEqual(int(path.rescue_capacity.item()),192)
         got=samp.token.clone()
         samp.native(ref)
         self.assertTrue(torch.equal(got,samp.token))
@@ -115,9 +117,22 @@ class StochasticTokenGPU(unittest.TestCase):
         with torch.cuda.stream(side):execute(lambda pred,body:body())
         torch.cuda.current_stream().wait_stream(side);torch.cuda.synchronize()
         with torch.cuda.graph(g):execute(lambda pred,body:capture_if(g,pred,body))
-        for actual,forced in ((4,False),(2,False),(2,True),(4,False)):
+        # Keep one uncertain row, independently vary its union cardinality.
+        # A wide seed interval forces a Native retry even when it fits the
+        # direct candidate capacity. The native values still match Stock.
+        state['seed_lower'][1].fill_(-20000.)
+        state['seed_upper'][1].fill_(20000.)
+        for actual,forced,count,cap in ((4,False,4,64),(2,False,140,192),
+                                        (2,True,4,0),(4,False,200,256),
+                                        (1,False,4,0),(4,False,4,64)):
             path.active_m.fill_(actual);path.force.fill_(forced)
+            state['terminal'][1].fill_(count)
+            state['terminal_ids'][1,:count].copy_(torch.arange(count,device='cuda',dtype=torch.int32))
+            state['mask'][1].zero_()
+            state['mask'][1,:count].fill_(True)
+            state['mask'][1].scatter_(0,state['seed'][1],True)
             g.replay()
+            self.assertEqual(int(path.rescue_capacity.item()),cap)
             got=samp.token[:actual].clone()
             samp.native(ref)
             self.assertTrue(torch.equal(got,samp.token[:actual]))

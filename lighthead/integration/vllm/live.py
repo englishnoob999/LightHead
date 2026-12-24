@@ -42,6 +42,7 @@ def route_metric(i,p=None):
     # distinct row counters; both retain the same route=5 step accounting.
     if i==7:return 'exact_direct_token_rows' if getattr(p,'direct_token',False) else 'exact_direct_head_rows'
     if i==8:return 'exact_native_union_rows'
+    if 9<=i<=13:return ('exact_native_small_steps','exact_native_full_steps','exact_native_small_rows','exact_native_capacity_sum','exact_native_no_rescue_steps')[i-9]
     if i==6:
         sampler=getattr(p,'sampler',None)
         return 'query_candidate_rows' if getattr(sampler,'candidate_query_rescue',False) else 'query_dense_rows'
@@ -132,6 +133,12 @@ def install(runtime_config):
     if issue:raise RuntimeError(f'LightHead incompatible vLLM {vllm.__version__}: {issue}')
     if not dynamic:configure_reference_sampler()
     state=dict(runner=None,paths={},dispatch={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic,allow_mixed=mixed_prefill),snapshots=None)
+    ordinary_profiler=None
+    if mode=='speed' and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_ORDINARY_TIMING')=='1':
+        if profile or full_audit:
+            raise ValueError('run ordinary timing independently of fixed diagnostic profile/full audit')
+        from .ordinary_timing import OrdinaryTiming
+        ordinary_profiler=OrdinaryTiming(os.getenv('LIGHTHEAD_ORDINARY_TIMING_EVERY','32'))
     spec_profiler=None
     if cfg.get('speculative_runtime') and mode=='speed' and os.getenv('LIGHTHEAD_SPEC_TIMING')=='1':
         if os.getenv('LIGHTHEAD_SPEC_TARGET_SHADOW')=='1':
@@ -146,6 +153,8 @@ def install(runtime_config):
     prev_flush=plugin.flush
     def flush():
         if state['snapshots'] is not None:state['snapshots'].poll(counts)
+        if ordinary_profiler is not None:
+            plugin.LOADED['lighthead_runtime']['ordinary_timing']=ordinary_profiler.summary()
         prev_flush()
     plugin.flush=flush
     @torch.inference_mode()
@@ -155,6 +164,7 @@ def install(runtime_config):
             if counts.get('lighthead_runtime_bad',0):raise RuntimeError('cannot reset failed audit')
             counts.clear();plugin.STEPS=0
             if profile:state['profile_samples'].reset()
+            if ordinary_profiler is not None:ordinary_profiler.reset()
             for p in state['paths'].values():p.reset_stats()
             torch.cuda.synchronize()
         elif mode=='speed':
@@ -167,6 +177,8 @@ def install(runtime_config):
                     counts[f'lighthead_runtime_m{m}_cap{c}_fast']=fast[i].item()
                 counts[f'lighthead_runtime_m{m}_candidate_sum']=candidate_sum.item();counts[f'lighthead_runtime_m{m}_candidate_max']=candidate_max.item()
         if profile:plugin.LOADED['lighthead_runtime']['profile']=state['profile_samples'].summary()
+        if ordinary_profiler is not None:
+            plugin.LOADED['lighthead_runtime']['ordinary_timing']=ordinary_profiler.summary()
         prev_flush()
         return dict(mode=mode,scope='timed_waves')
     _flush_worker=flush_rpc
@@ -438,6 +450,18 @@ def install(runtime_config):
         key['fp64_gumbel']=bool(fp64)
         key['precision_env']={k:os.getenv(k) for k in ('CUBLAS_WORKSPACE_CONFIG','VLLM_MARLIN_USE_ATOMIC_ADD','VLLM_BATCH_INVARIANT','VLLM_USE_FLASHINFER_SAMPLER','LIGHTHEAD_FORCE_PYTORCH_SAMPLER','NVIDIA_TF32_OVERRIDE')}
         startup_shapes={m:capacities(m,cfg['seed_count'],opt['k'],1,speculative=greedy_logits) for m in cfg['batch_sizes']}
+        # Optional smaller-N descriptors use the *same* captured M and stock
+        # opaque algorithm. A failed optional probe never removes a base cap.
+        from lighthead.native.lt_backend.small_native_policy import enabled as small_native_enabled, optional_capacities, rescue_capacities
+        from lighthead.integration.defaults import exact_direct_shape
+        use_small=small_native_enabled() and mode=='speed' and not full_audit and not candidate_oracle and not greedy_logits and role is None and rescore_mode!='direct_exact'
+        optional_by_m={}
+        if use_small:
+            for m,(base,final) in tuple(startup_shapes.items()):
+                if exact_direct_shape(rescore_mode,m,fp16=w.dtype==torch.float16,softcap=softcap is not None):
+                    extra=optional_capacities(m,base,final,opt['k'])
+                    optional_by_m[m]=extra
+                    startup_shapes[m]=(sorted(set(base).union(extra)),final)
         report_memory(f'Native qualification start M={sorted(startup_shapes)}')
         # The strict-first transfer protocol is shared by Native TP1 paths.
         # Keep numerical checks and fresh greedy startup checks unchanged.
@@ -483,7 +507,7 @@ def install(runtime_config):
         for m in cfg['batch_sizes']:
             memory_start=report_memory(f'M={m} Native restore start')
             requested,final=startup_shapes[m]
-            backend,q,caps,hit,fresh=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],raw_projection,budget,algos,final,prepared=prepared,scratch=scratch,allow_signature_fallback=signature_fallback)
+            backend,q,caps,hit,fresh=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],raw_projection,budget,algos,final,prepared=prepared,scratch=scratch,allow_signature_fallback=signature_fallback,optional_caps=optional_by_m.get(m,()))
             if not caps:missing.append(m);continue
             qualification[str(m)]=q;checks[str(m)]=fresh
             (hits if hit else profiled).append(m)
@@ -522,6 +546,9 @@ def install(runtime_config):
                     fp16=w.dtype==torch.float16,softcap=softcap is not None,signature_fallback=q.get('signature_policy')=='bitwise_fallback'):
                 path_options['direct_exact']=True
                 path_options['direct_token']=rescore_mode!='direct_exact'
+                if path_options['direct_token']:
+                    path_options['direct_rescue_caps']=rescue_capacities(caps,final,opt['k'],enabled=use_small)
+                if ordinary_profiler is not None:path_options['ordinary_timing']=True
             if spec_sampling and m>1 and os.getenv('LIGHTHEAD_SPEC_TARGET_ROW_RESCUE','1')!='0':
                 from lighthead.native.lt_backend.spec_row_rescue import qualify_rescue_size
                 q_rescue=qualify_rescue_size(lambda t:projection(t,w),
@@ -706,8 +733,7 @@ def install(runtime_config):
                     p=capture_path(path_options)
                     check_greedy_path(p)
             else:
-                try:
-                    p=capture_path(path_options)
+                def check_direct_path(p):
                     if path_options.get('direct_exact'):
                         from lighthead.native.lt_backend.spec_sampling import topk_equivalent
                         ids=torch.arange(m,device=w.device,dtype=torch.int64)
@@ -724,6 +750,15 @@ def install(runtime_config):
                             p.sampler.native(ref)
                             if not torch.equal(actual,p.sampler.token):
                                 raise RuntimeError('exact direct token differs from native reference')
+                try:
+                    try:
+                        p=capture_path(path_options);check_direct_path(p)
+                    except Exception as exc:
+                        if len(path_options.get('direct_rescue_caps',()))<=1:raise
+                        print(f'[LightHead] TP1 M={m} small Native unavailable: {exc}; retaining full-cap rescue',flush=True)
+                        p=None;torch.cuda.synchronize(w.device)
+                        path_options['direct_rescue_caps']=(final,)
+                        p=capture_path(path_options);check_direct_path(p)
                 except Exception as exc:
                     if not path_options.get('direct_exact'):raise
                     print(f'[LightHead] TP1 M={m} exact direct unavailable: {exc}; trying Native union',flush=True)
@@ -731,6 +766,8 @@ def install(runtime_config):
                     torch.cuda.synchronize(w.device)
                     path_options.pop('direct_exact')
                     path_options.pop('direct_token',None)
+                    path_options.pop('direct_rescue_caps',None)
+                    path_options.pop('ordinary_timing',None)
                     p=capture_path(path_options)
             enabled_by_m[str(m)]=enabled
             dispatch_by_m[str(m)]=dict(mode=dispatch_mode,planned=planned,enabled=enabled,conditional_nodes=node_count(dispatch_mode,enabled))
@@ -865,6 +902,8 @@ def install(runtime_config):
         plugin.LOADED['lighthead_runtime']['direct_fused_ms']=[m for m,p in paths.items() if getattr(p,'direct_fused',False)]
         plugin.LOADED['lighthead_runtime']['direct_exact_ms']=[m for m,p in paths.items() if getattr(p,'direct_exact',False)]
         plugin.LOADED['lighthead_runtime']['direct_token_ms']=[m for m,p in paths.items() if getattr(p,'direct_token',False)]
+        plugin.LOADED['lighthead_runtime']['direct_rescue_caps']={str(m):list(p.direct_rescue_caps) for m,p in paths.items() if getattr(p,'direct_token',False)}
+        print(f"[LightHead] TP1 Native rescue capacities={plugin.LOADED['lighthead_runtime']['direct_rescue_caps']}",flush=True)
         plugin.LOADED['lighthead_runtime']['seed_modes']={str(m):resolve_seed_mode(h.performance_seed_mode,m) for m in paths}
         print(f"[LightHead] TP1 exact direct M={plugin.LOADED['lighthead_runtime']['direct_exact_ms']}; token certificate M={plugin.LOADED['lighthead_runtime']['direct_token_ms']}; seed modes={plugin.LOADED['lighthead_runtime']['seed_modes']}",flush=True)
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
@@ -962,6 +1001,8 @@ def install(runtime_config):
         else:stage_inputs[(bucket,)](h,inds,seeds,mapping,positions,p.x,p.sampler.seeds,p.sampler.pos,p.d,tr.next_power_of_2(p.d),m,stats_m,num_warps=4)
         if profile:p.profile_timer.staged()
         p.graph.replay()
+        if ordinary_profiler is not None:
+            ordinary_profiler.observe(p,m)
         counts[f'lighthead_runtime_m{m}_attempted']+=1
         if mixed:counts[f'lighthead_runtime_m{m}_mixed_prefill_attempted']+=1
         if bucket!=m:
