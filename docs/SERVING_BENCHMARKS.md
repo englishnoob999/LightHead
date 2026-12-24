@@ -51,6 +51,26 @@ pinned HF revision is resolved from the config when possible, without
 replacing the original model name in the reports. Local model paths remain
 supported. Optional flags are shown by `--help`.
 
+### LightHead-only retest
+
+To ablate the coarse precision without repeating the unchanged Stock arm,
+reuse the completed run with the same server, device, checkpoint and workload:
+
+```bash
+python scripts/benchmark_serving.py \
+  --model InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
+  --devices 0 --tp 1 --dtype half --base-bits 7 \
+  --kv-cache-gib 8 --gpu-memory-utilization 0.9 \
+  --platform L40S --reuse-stock runs/server_l40s/qwen35_9b_tp1 \
+  --out runs/server_l40s_int7/qwen35_9b_tp1
+```
+
+This skips both Stock startup and its untimed witness, copies the existing
+Stock measurements and dispatch evidence, and records their provenance in
+the new manifest. A changed workload, checkpoint, native sampler environment,
+or server configuration requires a fresh Stock run. Use a new output directory.
+For final controlled comparisons, prefer freshly measured pairs.
+
 ## Measurement matrix
 
 Use the same helper for each checkpoint and device configuration. GPU memory

@@ -131,5 +131,26 @@ class ServerBenchmarkTests(unittest.TestCase):
             self.assertEqual(rows[0]['stock_repeats'],'3')
             self.assertEqual(rows[0]['lighthead_repeats'],'3')
 
+            # The existing Stock arm and its evidence survive a bit-width
+            # change without any Stock (including the witness) process.
+            a.reuse_stock=root
+            a.out=Path(d)/'int7'
+            a.base_bits=7
+            calls.clear()
+            with patch.object(b,'server',server),patch.object(b,'run_client',client),patch.object(b,'capture_command',return_value='fake'),patch.object(b.shutil,'which',return_value='vllm'),patch.object(b,'checkpoint_metadata',return_value={'vocab_size':100}):
+                new=b.run(a)
+                a.out=Path(d)/'mismatch'
+                a.temperature=.7
+                with self.assertRaisesRegex(ValueError,'temperature'):
+                    b.run(a)
+                self.assertFalse(a.out.exists())
+            self.assertEqual(calls,[('lighthead',False)])
+            self.assertFalse((new/'stock').exists())
+            self.assertFalse((new/'witness').exists())
+            self.assertEqual(b.read(new/'manifest.json')['stock_reused_from'],str(root))
+            self.assertEqual(b.read(new/'qrita_evidence.json'),b.read(root/'qrita_evidence.json'))
+            self.assertEqual((new/'summary.csv').read_text(),(root/'summary.csv').read_text())
+
+
 
 if __name__=='__main__':unittest.main()

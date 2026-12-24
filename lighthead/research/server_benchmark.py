@@ -1,6 +1,7 @@
 """Controlled vLLM HTTP throughput comparison, independent of offline audits."""
 import argparse
 import contextlib
+import csv
 import importlib.metadata
 import json
 import math
@@ -50,6 +51,7 @@ def parser():
     p.add_argument("--vocab-size", type=int, help="Override config vocabulary size for dispatch witness")
     p.add_argument("--skip-witness", action="store_true",
                    help="Measure stock without claiming Qrita dispatch (unverified stock label)")
+    p.add_argument("--reuse-stock", type=Path, help="Reuse completed benchmark Stock rows and witness; measure only LightHead")
     p.add_argument("--stock-last", action="store_true", help="Reverse the order of the timed arms")
     return p
 
@@ -279,12 +281,59 @@ def capture_command(args):
     except (OSError,subprocess.SubprocessError):return None
 
 
+def reuse_stock(source, manifest, a):
+    """Reuse only matching, complete measured Stock data, never a new witness."""
+    source=Path(source).resolve()
+    old=read(source/"manifest.json")
+    if not old.get("complete"):
+        raise ValueError("reused Stock run must have a complete manifest")
+    # Bit-width, repeat count, output directory, and measurement order may
+    # change. Model, serving configuration, workload, device and sampler may not.
+    for key in ("server_command","checkpoint","dataset_sha256","vllm_version","torch_version"):
+        if old.get(key)!=manifest.get(key):
+            raise ValueError(f"reused Stock configuration differs: {key}")
+    for key in ("model","platform","devices","tp","dtype","concurrency","num_prompts",
+                "output_len","temperature","top_k","top_p","seed","warmups"):
+        if old["settings"].get(key)!=manifest["settings"].get(key):
+            raise ValueError(f"reused Stock setting differs: {key}")
+    if old["timed_server_environment"]["stock"]!=manifest["timed_server_environment"]["stock"]:
+        raise ValueError("reused Stock sampler environment differs")
+    # Topology is stable on the same host, unlike dynamic nvidia-smi utilization.
+    if old.get("gpu_topology") and manifest.get("gpu_topology") and old["gpu_topology"]!=manifest["gpu_topology"]:
+        raise ValueError("reused Stock GPU topology differs")
+    evidence=read(source/"qrita_evidence.json")
+    rows=[];seen=set()
+    with (source/"speed.csv").open(newline="") as f:
+        for row in csv.DictReader(f):
+            if row["mode"]!="stock":continue
+            for key in ("tp","c","repeat","successful_requests","failed_requests","output_tokens","input_tokens"):
+                if key in row:row[key]=int(row[key]) if row[key] else None
+            for key in ("output_tok_s","duration_s","mean_ttft_ms","p99_ttft_ms","mean_tpot_ms","p99_tpot_ms"):
+                if key in row:row[key]=float(row[key]) if row[key] else None
+            ident=(row["c"],row["repeat"])
+            if (ident in seen or row["c"] not in a.concurrency or row["repeat"]<1 or
+                row["model"]!=a.model or row["platform"]!=a.platform or row["tp"]!=a.tp or
+                row["successful_requests"]!=a.num_prompts or row["failed_requests"]!=0 or
+                row["output_tok_s"] is None or not math.isfinite(row["output_tok_s"]) or row["output_tok_s"]<=0):
+                raise ValueError("invalid reused Stock measurement")
+            seen.add(ident);rows.append(row)
+    counts=[sum(r["c"]==c for r in rows) for c in a.concurrency]
+    expected=old.get("stock_reused_repeats",old["settings"]["repeats"])
+    if not counts or any(n!=expected for n in counts):
+        raise ValueError("reused Stock measurements are incomplete")
+    if any({r["repeat"] for r in rows if r["c"]==c}!=set(range(1,counts[0]+1)) for c in a.concurrency):
+        raise ValueError("reused Stock repeat sequence is incomplete")
+    return rows,evidence
+
+
 def run(a):
     validate(a)
     if not shutil.which("vllm"):raise RuntimeError("vllm executable not found")
-    root=a.out.resolve();root.mkdir(parents=True,exist_ok=False)
+    root=a.out.resolve()
+    if root.exists():raise FileExistsError(f"output directory already exists: {root}")
     checkpoint=checkpoint_metadata(a)
     settings=vars(a).copy();settings["out"]=str(root);settings["input_dataset"]=str(a.input_dataset.resolve())
+    settings["reuse_stock"]=str(a.reuse_stock.resolve()) if a.reuse_stock else None
     common=server_command(a)
     keys=("CUDA_VISIBLE_DEVICES","VLLM_ENABLE_V1_MULTIPROCESSING","VLLM_USE_V2_MODEL_RUNNER",
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
@@ -301,10 +350,18 @@ def run(a):
                   gpu_topology=capture_command(["nvidia-smi","topo","-m"]),
                   dataset_sha256=sha(a.input_dataset),
                   stock_sampler="stock_unverified",timed_witness=False)
-    write(root/"manifest.json",manifest)
+    rows=[];shapes=[]
     evidence=dict(sampler="stock_unverified",per_c_witness={},full_vocab_dispatch_confirmed=False,
                   witness_not_in_timed_arms=True)
-    if not a.skip_witness:
+    if a.reuse_stock:
+        rows,evidence=reuse_stock(a.reuse_stock,manifest,a)
+        manifest["stock_reused_from"]=str(a.reuse_stock.resolve())
+        manifest["stock_reused_repeats"]=len(rows)//len(a.concurrency)
+        print(f"[serving] reusing {len(rows)} Stock measurements from {a.reuse_stock}; timing LightHead only",flush=True)
+    root.mkdir(parents=True,exist_ok=False)
+    write(root/"manifest.json",manifest)
+    if rows:csvwrite(root/"speed.csv",rows)
+    if not a.reuse_stock and not a.skip_witness:
         proof=root/"witness";proof.mkdir()
         (proof/"phase.txt").write_text("startup")
         v=checkpoint["vocab_size"]
@@ -321,8 +378,8 @@ def run(a):
     print("[serving] stock sampler:",evidence["sampler"],"per-C witness:",evidence["per_c_witness"],flush=True)
     if not evidence["full_vocab_dispatch_confirmed"]:
         print("[serving] WARNING: no native Triton dispatch evidence; results are unverified Stock, not Qrita.",flush=True)
-    rows=[];shapes=[]
-    for mode in reversed(MODES) if a.stock_last else MODES:
+    modes=("lighthead",) if a.reuse_stock else (tuple(reversed(MODES)) if a.stock_last else MODES)
+    for mode in modes:
         folder=root/mode;folder.mkdir()
         print(f"[serving] starting timed {mode}",flush=True)
         with server(a,mode,folder/"server.log"):
