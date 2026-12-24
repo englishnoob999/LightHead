@@ -37,6 +37,8 @@ def parser():
     p.add_argument("--repeats", type=int, default=1)
     p.add_argument("--draft-model", help="Enable EAGLE3 using this compatible draft checkpoint")
     p.add_argument("--num-speculative-tokens", type=int, default=3)
+    p.add_argument("--spec-shadow", action="store_true",
+                   help="Untimed LightHead-only same-state speculative target audit, not a throughput benchmark")
     p.add_argument("--num-prompts", type=int, default=128)
     p.add_argument("--output-len", type=int, default=256)
     p.add_argument("--input-dataset", type=Path, default=Path("spec_bench.jsonl"))
@@ -71,6 +73,8 @@ def validate(a):
         raise ValueError("invalid memory budget")
     if not a.input_dataset.is_file():
         raise ValueError(f"dataset missing: {a.input_dataset} (run scripts/prepare_bench.py or recreate compose)")
+    if a.spec_shadow and (not a.draft_model or a.reuse_stock):
+        raise ValueError("--spec-shadow needs --draft-model and does not reuse Stock")
     if a.draft_model:
         if a.num_speculative_tokens<1:
             raise ValueError("positive speculative token count required")
@@ -134,6 +138,7 @@ def server_env(a, mode, witness_dir=None, base=None):
         if a.draft_model:
             env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 else "0",
                        LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
+            if a.spec_shadow:env["LIGHTHEAD_SPEC_TARGET_SHADOW"]="1"
         elif a.tp==2:
             # Global threshold is a diagnostic-only mode. Use live serving mode.
             env.update(LIGHTHEAD_TP2_QUERY_FALLBACK="1",LIGHTHEAD_TP2_QUERY_MODE="direct_fused")
@@ -276,13 +281,12 @@ def speculative_evidence(log,tp):
         matches=re.findall(r"\[LightHead\] TP2 speculative "+role+r" rank=(\d+) ready M=\[([^\]]*)\]",log)
         by_rank={int(rank):set(int(x) for x in shapes.split(",") if x.strip()) for rank,shapes in matches}
         return sorted(set.intersection(*by_rank.values())) if len(by_rank)==tp else []
-    target_role="target_sampling" if tp==1 else "target"
+    target_role="target_sampling"
     target_shapes=role_shapes(target_role)
     draft_shapes=role_shapes("draft")
     target_replay=bool(re.search(r"\[LightHead\] TP"+str(tp)+r" speculative "+target_role+r" (?:replay|accelerated) M=",log))
     draft_replay=bool(re.search(r"\[LightHead\] TP1 speculative draft replay M=",log))
-    status=("unsupported_tp2_stochastic" if tp==2 else
-            "target_and_draft_replay" if target_replay and draft_replay else
+    status=("target_and_draft_replay" if target_replay and draft_replay else
             "target_replay_only" if target_replay else
             "draft_replay_only" if draft_replay else "no_spec_replay_observed")
     return dict(target_shapes=target_shapes,draft_shapes=draft_shapes,target_replay=target_replay,
@@ -387,7 +391,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
@@ -400,7 +404,7 @@ def run(a):
                   stock_sampler="stock_unverified",timed_witness=False)
     rows=[];shapes=[];spec_evidence=None
     if a.draft_model and a.tp==2:
-        print("[serving] WARNING: TP2 stochastic speculative acceleration is unsupported; native/bypass comparison only.",flush=True)
+        print("[serving] TP2 EAGLE3: stochastic target acceleration, native draft head; verify replay evidence.",flush=True)
     evidence=dict(sampler="stock_unverified",per_c_witness={},full_vocab_dispatch_confirmed=False,
                   witness_not_in_timed_arms=True)
     if a.reuse_stock:
@@ -410,6 +414,28 @@ def run(a):
         print(f"[serving] reusing {len(rows)} Stock measurements from {a.reuse_stock}; timing LightHead only",flush=True)
     root.mkdir(parents=True,exist_ok=False)
     write(root/"manifest.json",manifest)
+    if a.spec_shadow:
+        manifest["diagnostic"]="spec_shadow"
+        write(root/"manifest.json",manifest)
+        folder=root/"lighthead";folder.mkdir()
+        print("[serving] untimed speculative same-state audit; no throughput comparison",flush=True)
+        with server(a,"lighthead",folder/"server.log"):
+            for repeat in range(1,a.repeats+1):
+                for c in a.concurrency:
+                    run_client(a,c,folder/f"c{c}_r{repeat}.log")
+        log=(folder/"server.log").read_text(errors="replace")
+        events=re.findall(r"speculative target_sampling shadow checked=(\d+) mismatch=(\d+)(?: rows=(\d+))?",log)
+        outcome=dict(checked_steps=max((int(x[0]) for x in events),default=0),
+                     checked_rows=max((int(x[2] or 0) for x in events),default=0),
+                     mismatched_steps=max((int(x[1]) for x in events),default=0),
+                     speculative_evidence=speculative_evidence(log,a.tp))
+        outcome["passed"]=outcome["checked_steps"]>0 and outcome["mismatched_steps"]==0
+        write(root/"shadow_accuracy.json",outcome)
+        manifest.update(complete=True,shadow_accuracy=outcome)
+        write(root/"manifest.json",manifest)
+        print("[serving] shadow audit:",json.dumps(outcome),flush=True)
+        if not outcome["passed"]:raise RuntimeError("speculative same-state shadow did not pass; see shadow_accuracy.json")
+        return root
     if rows:csvwrite(root/"speed.csv",rows)
     if not a.reuse_stock and not a.skip_witness:
         proof=root/"witness";proof.mkdir()

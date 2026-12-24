@@ -1,4 +1,4 @@
-"""TP2 collective-graph serving and distributed greedy speculative targets."""
+"""TP2 collective-graph serving and distributed greedy and stochastic speculative targets."""
 import functools,inspect,json,os
 from pathlib import Path
 from collections import Counter
@@ -59,6 +59,8 @@ def install(runtime_config):
     from .path import LocalPath
     from .sampler import DeferredSampler
     from .speculative import DistributedGreedyProjection,merge_winners,shard_range,target_capacities,target_supported,qualify_distributed_padding
+    from .speculative_sampling import DistributedStochasticProjection,merge_candidates,qualify_distributed_padding_sampling
+    from lighthead.integration.vllm.spec_sampling import target_sampling_enabled,target_sampling_k,native_verify
     cfg=runtime_config
     if not cfg.get('public_startup') or cfg.get('strategy')!=STRATEGY:
         raise ValueError('TP2 requires public full-gather collective graph configuration')
@@ -150,6 +152,7 @@ def install(runtime_config):
         spec=getattr(self,'speculative_config',None)
         has_spec=spec is not None or getattr(self,'speculator',None) is not None
         spec_target=dynamic and target_supported(self,spec,RejectionSampler)
+        spec_k=(target_sampling_k(cfg['seed_count']) if spec_target and tp==2 and target_sampling_enabled() else None)
         def model_contract():
             if (has_spec or tp>2) and self.model_config.hf_config.model_type in GEMMA4_TYPES+QWEN4_TYPES:
                 raise RuntimeError('Gemma4/Qwen3.8/Qwen4 sharded acceleration requires ordinary TP2 sampling')
@@ -221,13 +224,13 @@ def install(runtime_config):
         if getattr(lp,'soft_cap',None) is not None:
             from lighthead.integration.vllm.softcap import Softcap16
             softcap=Softcap16(lp.soft_cap,w.device,w.dtype)
-        if not spec_target:
+        if not spec_target or spec_k is not None:
             # Identical compact arithmetic and fixed packet shape are required
             # for independently derived fallback decisions. Check once, outside
             # the timed decode path; no rank-specific native sampler is used.
             import hashlib,triton
             props=torch.cuda.get_device_properties(w.device)
-            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],mixed_prefill=mixed_prefill,padding=pad_m,skip_padding_rows=skip_padding_rows,query_fallback=query_fallback,query_mode=query_mode,seed_mode=seed_mode,query_shadow=query_shadow,dtype=str(w.dtype),softcap=softcap.cap if softcap is not None else None,variant=cfg['variant'])
+            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,speculative_k=spec_k,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],mixed_prefill=mixed_prefill,padding=pad_m,skip_padding_rows=skip_padding_rows,query_fallback=query_fallback,query_mode=query_mode,seed_mode=seed_mode,query_shadow=query_shadow,dtype=str(w.dtype),softcap=softcap.cap if softcap is not None else None,variant=cfg['variant'])
             signature=hashlib.sha256(json.dumps(contract,sort_keys=True).encode()).digest()
             local=torch.tensor(list(signature),device=w.device,dtype=torch.uint8)
             peers=[torch.empty_like(local) for _ in range(2)]
@@ -237,19 +240,20 @@ def install(runtime_config):
             state['sync_contract']=contract
         before=torch.cuda.memory_allocated(w.device);reserved=torch.cuda.memory_reserved(w.device)
         from lighthead.integration.public_runtime import asset_for,final_norm,tp2_capacities,native_startup,prime_native
-        startup_shapes=(target_capacities(cfg,n-(tp-1)*stride) if spec_target
+        startup_shapes=(target_capacities(cfg,n-(tp-1)*stride,sampling_k=spec_k) if spec_target
                         else {m:tp2_capacities(m,cfg) for m in ms})
         if not startup_shapes:
             state['disabled']=True;print(f'[LightHead] TP{tp} Stock only: no LM-head shape fits every shard',flush=True);return result
         shape_ms=list(startup_shapes)
         real_w=w[:s] if s!=stride else w
         if not cfg.get('tp2_assets_override'):
-            wh=digest(w);file,asset=asset_for(real_w,final_norm(model,hf,performance=compatible),digest(real_w) if s!=stride else wh,cfg['asset_cache']);r=dict(weight=wh,sha256=sha(file))
+            wh=digest(w);real_wh=digest(real_w) if s!=stride else wh
+            file,asset=asset_for(real_w,final_norm(model,hf,performance=compatible),real_wh,cfg['asset_cache']);r=dict(weight=wh,sha256=sha(file))
         else:
             assets=Path(cfg['tp2_assets_override']);man=json.loads((assets/'manifest.json').read_text());r=man['assets'][str(rank)];file=assets/r['file'];wh=digest(w)
             if not man.get('complete') or man['n']!=n or man['d']!=d or r['weight']!=wh or r['sha256']!=sha(file):raise RuntimeError('rank-specific asset mismatch')
-            asset=torch.load(file,map_location='cpu',weights_only=True)
-        if not asset.get('data_free') or any(asset['meta'].get(k)!=v for k,v in dict(n=s,k=d,vocab=s,sha256_fp16=wh).items()):raise RuntimeError('rank metadata mismatch')
+            asset=torch.load(file,map_location='cpu',weights_only=True);real_wh=wh
+        if not asset.get('data_free') or any(asset['meta'].get(k)!=v for k,v in dict(n=s,k=d,vocab=s,sha256_fp16=real_wh).items()):raise RuntimeError('rank metadata mismatch')
         stock=lambda x:old_apply(lp,lm,x,None)
         z=torch.zeros((1,d),device=w.device,dtype=w.dtype);stock(z);torch.cuda.synchronize(w.device)
         projection=F.linear
@@ -259,7 +263,7 @@ def install(runtime_config):
         key=fingerprint(w,wh,fixed,old_sample,old_runner);key['lt_version']=int(lib.lib.hs_version());key['rank']=rank;key['fp64_gumbel']=bool(self.sampler.use_fp64_gumbel);key['dispatch_env']={k:v for k,v in os.environ.items() if k.startswith(('CUBLAS_','TORCH_CUBLAS_','PYTORCH_CUDA_','NVIDIA_TF32_','VLLM_MARLIN_'))};key['tp']=tp;key['asset_sha256']=r['sha256'];key['projection_sha']=sha(inspect.getsourcefile(old_apply));key['quant_method_sha']=sha(inspect.getsourcefile(type(lm.quant_method)));key['model_state_sha']=sha(inspect.getsourcefile(type(self.model_state).compute_sample_logits));key['tensor_parallel_sources']={p.name:sha(p) for p in Path(__file__).parent.glob('*.py')};key['precision']={'tf32':torch.backends.cuda.matmul.allow_tf32,'fp16_reduced':torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,'fp16_accum':getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',None),'bf16_reduced':torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction}
         key['tensor_layout']=dict(shape=list(w.shape),stride=list(w.stride()),dtype=str(w.dtype))
         if softcap is not None:key['softcap']=dict(cap=softcap.cap,source=sha(inspect.getsourcefile(type(lp))),adapter=sha(inspect.getsourcefile(type(softcap))))
-        if spec_target:key['vocab_shard']=[start,end,stride]
+        if spec_target:key['vocab_shard']=[start,end,stride];key['spec_sampling_k']=spec_k
         # Canonical JSON normalizes any tuples before evidence comparison.
         if not spec_target:key['collective_graph_contract']=dict(nccl=str(torch.cuda.nccl.version()),backend='dedicated_nccl_group',environment={k:v for k,v in os.environ.items() if k.startswith(('NCCL_','TORCH_NCCL_'))})
         signature_fallback=bool(compatible and mode=='speed')
@@ -294,7 +298,7 @@ def install(runtime_config):
         if agree(head_problem is None,w.device)!=tp:
             state['disabled']=True;state['meta']['startup_rejection']=head_problem or 'peer head metadata rejected'
             print(f'[LightHead] TP{tp} Stock only: {state["meta"]["startup_rejection"]}',flush=True);save();return result
-        h.sample_k=1 if spec_target else opt['k'];h.softcap=softcap;h.configure_initial_norms(not cfg.get('dev_full_audit',False))
+        h.sample_k=(spec_k or 1) if spec_target else opt['k'];h.softcap=softcap;h.configure_initial_norms(not cfg.get('dev_full_audit',False))
         print(f'[LightHead] TP{tp} INT8 norm screening metadata ready={h.norm_int8_metadata is not None} FP32 sparse restore={h.norm_int8_recheck}',flush=True)
         grid=None if spec_target else capacity_grid(s,h.sample_k,cfg['seed_count'],max(shape_ms),limit=2048)
         paths={};shapes={};samplers={}
@@ -368,16 +372,37 @@ def install(runtime_config):
                 # New large shapes require the directed FP16 interval check
                 # for retained logits in addition to the Native descriptor test.
                 policy='interval' if seed_rows is not None else cfg['policy']
-                path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
-                               policy,rank=rank,dynamic=True,greedy_vocab_start=start,
-                               seed_rows=seed_rows)
-                path.force.fill_(rank==0)
-                try:
-                    forced=merge_winners(tensor_model_parallel_all_gather(path.run(test),dim=-1),n,stride,tp)
-                finally:
-                    path.force.zero_()
-                greedy=merge_winners(tensor_model_parallel_all_gather(path.run(test),dim=-1),n,stride,tp)
-                correct=forced is None and (greedy is None or torch.equal(greedy,reference.argmax(dim=1)))
+                if spec_k is not None:
+                    from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection
+                    path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
+                                   policy,rank=rank,dynamic=True,seed_rows=seed_rows,
+                                   spec_vocab_start=start,spec_vocab=n)
+                    path.force.fill_(rank==0)
+                    try:
+                        forced=merge_candidates(tensor_model_parallel_all_gather(path.run(test),dim=-1),
+                                                n,stride,tp,spec_k,path.spec_wire_cap)
+                    finally:path.force.zero_()
+                    sparse=merge_candidates(tensor_model_parallel_all_gather(path.run(test),dim=-1),
+                                            n,stride,tp,spec_k,path.spec_wire_cap)
+                    correct=forced is None and (sparse is None or validate_sampling_projection(reference,sparse,spec_k,support_only=True))
+                    # Exercise a different distribution as well; a failed
+                    # packet intentionally takes the identical native path.
+                    probe=torch.randn(x.shape,device=w.device,dtype=w.dtype,generator=gen)
+                    ref2=self.model_state.compute_sample_logits(probe)
+                    sparse2=merge_candidates(tensor_model_parallel_all_gather(path.run(probe),dim=-1),
+                                             n,stride,tp,spec_k,path.spec_wire_cap)
+                    correct=correct and (sparse2 is None or validate_sampling_projection(ref2,sparse2,spec_k,support_only=True))
+                else:
+                    path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
+                                   policy,rank=rank,dynamic=True,greedy_vocab_start=start,
+                                   seed_rows=seed_rows)
+                    path.force.fill_(rank==0)
+                    try:
+                        forced=merge_winners(tensor_model_parallel_all_gather(path.run(test),dim=-1),n,stride,tp)
+                    finally:
+                        path.force.zero_()
+                    greedy=merge_winners(tensor_model_parallel_all_gather(path.run(test),dim=-1),n,stride,tp)
+                    correct=forced is None and (greedy is None or torch.equal(greedy,reference.argmax(dim=1)))
                 if agree(correct,w.device)!=tp:
                     b.close();missing.append(m);continue
                 path.stats.zero_();paths[m]=path
@@ -400,16 +425,24 @@ def install(runtime_config):
         if not paths:
             state['disabled']=True;state['meta']['startup_rejection']='no common Native-qualified shape';print(f'[LightHead] TP{tp} Stock only: no common Native-qualified shape',flush=True);save();return result
         if spec_target:
-            spec_dispatch=qualify_distributed_padding(paths,stock,self.model_state.compute_sample_logits,
-                tensor_model_parallel_all_gather,agree,n,stride,tp,padding=pad_m)
-            verification=DistributedGreedyProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,n,stride,tp,self.speculator,dispatch=spec_dispatch)
+            if spec_k is not None:
+                spec_dispatch=qualify_distributed_padding_sampling(paths,stock,self.model_state.compute_sample_logits,
+                    tensor_model_parallel_all_gather,agree,n,stride,tp,spec_k,padding=pad_m)
+                verification=DistributedStochasticProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,
+                    n,stride,tp,self.speculator,spec_k,dispatch=spec_dispatch)
+                role='target_sampling'
+            else:
+                spec_dispatch=qualify_distributed_padding(paths,stock,self.model_state.compute_sample_logits,
+                    tensor_model_parallel_all_gather,agree,n,stride,tp,padding=pad_m)
+                verification=DistributedGreedyProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,n,stride,tp,self.speculator,dispatch=spec_dispatch)
+                role='target' 
             state.update(verification=verification,paths=paths)
             torch.cuda.synchronize(w.device)
             extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
             if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra
-            state['meta'].update(ready=True,additional_bytes=extra,speculative_target_shapes=sorted(paths),speculative_target_dispatch_m={str(m):q for m,q in spec_dispatch.items()})
-            print(f'[LightHead] TP{tp} speculative target rank={rank} padding qualified={[(m,q) for m,q in spec_dispatch.items() if m!=q]}',flush=True)
-            print(f'[LightHead] TP{tp} speculative target rank={rank} ready M={sorted(paths)}',flush=True)
+            state['meta'].update(ready=True,additional_bytes=extra,speculative_target_shapes=sorted(paths),speculative_target_dispatch_m={str(m):q for m,q in spec_dispatch.items()},speculative_target_sampling_k=spec_k)
+            print(f'[LightHead] TP{tp} speculative {role} rank={rank} padding qualified={[(m,q) for m,q in spec_dispatch.items() if m!=q]}',flush=True)
+            print(f'[LightHead] TP{tp} speculative {role} rank={rank} ready M={sorted(paths)}',flush=True)
             return result
         # Exhaustive binary16 order check on the full global sampler width.
         temp_cases=qualify_temperature(opt['temperature'],n,w.device,dtype=w.dtype)
@@ -454,8 +487,21 @@ def install(runtime_config):
         if mixed:state['counts'][f'mixed_prefill_seen_m{m}']+=1
         verification=state['verification']
         if verification is not None:
-            reason=verification_issue(self,self.sampler,ib,grammar_output,m,verification.paths,target_vocab=verification.vocab,dispatch=verification.dispatch)
-            if reason is None:
+            sampling_k=getattr(verification,'sampling_k',None)
+            reason=verification_issue(self,self.sampler,ib,grammar_output,m,verification.paths,target_vocab=verification.vocab,
+                                      dispatch=verification.dispatch,sampling_k=sampling_k)
+            if sampling_k is not None:
+                # Every rank with a common dispatch bucket sends its packet,
+                # including locally ineligible ranks (sentinel). Never send a
+                # peer into a different collective when processor state differs.
+                if reason is not None and state['rank']==0:
+                    log_spec_bypass(state['counts'],'target_sampling',m,reason,prefix=f"TP{state['meta']['tp']}")
+                if m in verification.dispatch:
+                    sample_hidden=hidden_states[ib.logits_indices] if reason is None else None
+                    logits=verification.project(sample_hidden,rows=m)
+                    if logits is not None:
+                        return native_verify(self,logits,ib,sample_hidden,state['counts'],shadow_agree=agree)
+            elif reason is None:
                 tokens = verification.project(hidden_states[ib.logits_indices])
                 if tokens is not None:
                     result = sample_target(tokens,ib,self.sampler,self.rejection_sampler.num_speculative_steps)

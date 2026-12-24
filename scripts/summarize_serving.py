@@ -39,14 +39,17 @@ def main():
             status=z.get("acceleration_status","")
             if status=="unsupported_tp2_stochastic":mark+="‡"
             elif z.get("decoding")=="eagle3":
-                if status!="target_and_draft_replay":mark+="†"
+                expected="target_replay_only" if int(z["tp"])==2 else "target_and_draft_replay"
+                if status!=expected:mark+="†"
             elif not z["lighthead_qualified_shapes"]:mark+="†"
             cells.append(f"{stock:.2f} → **{lh:.2f}** ({gain:+.2f}%){mark}")
         decoding=("EAGLE3 ("+r["num_speculative_tokens"]+") / "+r["draft_model"] if r.get("decoding")=="eagle3" else "Plain")
+        if r.get("decoding")=="eagle3" and int(r["tp"])==2:decoding+=" (native draft)"
         print(f"| {r['platform']} | {r['model']} | {r['tp']} | {decoding} | {sampler} | "+" | ".join(cells)+" |")
     print("\n\\* Stock native Triton dispatch not established for this concurrency.")
-    print("† Ordinary startup qualification or both speculative replay paths not observed; inspect the server log.")
-    print("‡ TP2 stochastic speculative acceleration unsupported; native/bypass data, not a LightHead gain.")
+    print("† Ordinary startup qualification or expected speculative replay paths not observed; inspect the server log.")
+    if any(z.get("acceleration_status")=="unsupported_tp2_stochastic" for rows in runs for z in rows):
+        print("‡ Legacy run: TP2 stochastic speculative acceleration was unsupported; native/bypass data.")
 
 
 if __name__=="__main__":main()

@@ -9,16 +9,20 @@ from .wire import encode_local
 from .speculative_wire import encode_union_winners
 
 class LocalPath(BatchPath):
-    def __init__(self,head,x,native,cap,seed_count,stock,policy='qualified',rank=0,packet_width=None,graph=True,dynamic=False,greedy_vocab_start=None,seed_rows=None):
+    def __init__(self,head,x,native,cap,seed_count,stock,policy='qualified',rank=0,packet_width=None,graph=True,dynamic=False,greedy_vocab_start=None,seed_rows=None,spec_vocab_start=None,spec_vocab=None):
         self.cap=cap;self.stock=stock;self.policy=policy;self.rank=rank;self.dynamic=dynamic
         self.greedy_vocab_start=greedy_vocab_start
         self.seed_rows=seed_rows
-        self.runtime_k=torch.full((x.shape[0],),head.sample_k,device=x.device,dtype=torch.int32) if dynamic and greedy_vocab_start is None else None
+        self.spec_vocab_start=spec_vocab_start;self.spec_vocab=spec_vocab
+        self.spec_wire_cap=min(cap,max(64,2*head.sample_k)) if spec_vocab_start is not None else None
+        if spec_vocab_start is not None and (greedy_vocab_start is not None or not dynamic or spec_vocab is None):
+            raise ValueError('invalid speculative stochastic wire mode')
+        self.runtime_k=torch.full((x.shape[0],),head.sample_k,device=x.device,dtype=torch.int32) if dynamic and greedy_vocab_start is None and spec_vocab_start is None else None
         self.packet_cap=cap if packet_width is None else packet_width
         if not 1<=self.packet_cap<=cap:raise ValueError('invalid wire capacity')
         self.stats=torch.zeros(3,device=x.device,dtype=torch.int64)
         super().__init__(head,x,'union',native,{cap:x.shape[0]},seed_count,graph=graph,
-                         keep_logits=greedy_vocab_start is None,seed_rows=seed_rows)
+                         keep_logits=greedy_vocab_start is None and spec_vocab_start is None,seed_rows=seed_rows)
         self.stats.zero_()
     def execute(self,if_body,warm=False):
         h,x,m,n,c=self.head,self.x,self.m,self.n,self.cap
@@ -26,7 +30,7 @@ class LocalPath(BatchPath):
             s=h.candidates_dynamic(
                 x,self.seed_cap,self.seed_count,
                 runtime_k=self.runtime_k,max_k=c,if_body=if_body,seed_rows=self.seed_rows,
-                prune_bounds=self.greedy_vocab_start is not None,
+                prune_bounds=self.greedy_vocab_start is not None or self.spec_vocab_start is not None,
             )
         else:
             s=h.candidates(x,self.seed_cap,self.seed_count)
@@ -57,7 +61,11 @@ class LocalPath(BatchPath):
         self.route.copy_(good.to(torch.int32));self.used_capacity[0].copy_(good.to(torch.int32)*c)
         # A failure sends only a status and sentinel slots; the distributed caller
         # performs the original full projection on BOTH ranks outside this graph.
-        if self.greedy_vocab_start is None:
+        if self.spec_vocab_start is not None:
+            from .speculative_sampling import pack_candidates
+            self.y=pack_candidates(self.keys,self.values,self.route,n,self.spec_vocab_start,
+                                   self.spec_vocab,h.sample_k,self.spec_wire_cap)
+        elif self.greedy_vocab_start is None:
             self.y=encode_local(self.keys,self.values,self.route,n,self.rank,dtype=x.dtype)
         self.stats[0].add_(1);self.stats[1].add_(self.route.to(torch.int64));self.stats[2].add_(ct.reshape(()).to(torch.int64))
         return self.y

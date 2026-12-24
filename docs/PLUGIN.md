@@ -279,7 +279,9 @@ do not use throughput from this run as a benchmark. Run shadow separately.
 For the previous optimized all-greedy target route, set
 `LIGHTHEAD_SPEC_TARGET_SAMPLING=greedy`. Unsupported processors, grammar masks,
 logprob requests, probabilistic draft caches, or unbounded top-k use stock.
-TP>=2 speculative targets retain the existing greedy-only support. `LIGHTHEAD_BATCH_SIZES` counts **logits rows** for target verification,
+TP2 also supports experimental FP16 finite-top-k stochastic targets, using
+the default `LIGHTHEAD_SPEC_TARGET_SAMPLING=stochastic`. Larger TP retains the
+greedy-only route. `LIGHTHEAD_BATCH_SIZES` counts **logits rows** for target verification,
 including rows from prefill requests in the same step. For example, two requests
 with four drafts each need an M=10 path. Eligible greedy steps before the first
 draft is available can also use the target path. Performance mode can dispatch
@@ -322,16 +324,28 @@ also available for a smoke test. With full vLLM draft graph replay, vLLM runs
 the original draft projection inside its graph.
 
 For TP=2 or higher, use `--dtype half --tensor-parallel-size N` with a target
-and draft combination that vLLM supports at the chosen TP size. LightHead
-accelerates the greedy target head with standard rejection sampling, fixed
-draft allocation, and vLLM's default unsharded sampler. Each rank sends its
-best certified token per logits row. Physical vocabulary padding is excluded
-from the candidates. If any shard fails the certificate, all ranks use the
-original projection. Successful steps verify the exchanged token IDs directly.
-The draft head uses vLLM. Look for
-`[LightHead] TP<N> speculative target accelerated` on the first successful live
-step. `LIGHTHEAD_BATCH_SIZES` still counts target logits rows. The standard
-LightHead sampling path for serving without speculation supports TP1 and TP2.
+and draft combination that vLLM supports at the chosen TP size, standard
+rejection sampling and vLLM's unsharded sampler. For TP2 stochastic
+verification each rank certifies its local top-K support, including all tied
+values at the cutoff. A global top-K value must be in its local top-K support.
+Ranks exchange bounded original-vocabulary-ID/FP16-value packets, then
+scatter into sparse-filled logits of the original vocabulary shape and call
+the unmodified native stochastic rejection sampler. No approximate rejection
+probabilities or new RNG are used. Packet overflow, malformed candidates, or
+any rank's failed certificate triggers a common full native fallback. The
+initial implementation uses a batch-wide fallback and native full-width
+filtering/rejection, not TP1's fused compact rejection kernel. Native FP16
+rescore and padded M equivalence are empirically startup-qualified;
+`LIGHTHEAD_SPEC_TARGET_SHADOW=1` checks actual filtered distributions,
+accepted/rejected counts and sampled tokens against the same-state native
+reference, with a shared TP2 fallback vote on mismatch.
+
+The greedy-only target mode (`LIGHTHEAD_SPEC_TARGET_SAMPLING=greedy`) exchanges
+one best certified token per logits row. Physical vocabulary padding is
+excluded in both modes. The TP2 draft head remains native. Look for
+`[LightHead] TP2 speculative target_sampling accelerated` for stochastic target
+execution, or `[LightHead] TP<N> speculative target accelerated` for greedy.
+`LIGHTHEAD_BATCH_SIZES` still counts target logits rows.
 
 To try larger TP speculative target shapes, set `LIGHTHEAD_MAX_M=512` and
 optionally `LIGHTHEAD_BATCH_SIZES=128,256,512`. Each seed GEMM retains the original
@@ -381,7 +395,7 @@ acceptance length alone does not establish token-by-token agreement.
 | `LIGHTHEAD_EXPERIMENTAL_BF16` | 1 in ordinary performance mode | Set 0 to disable experimental BF16; strict requires opt-in |
 | `LIGHTHEAD_PRESERVE_MATMUL_PRECISION` | 0 | Preserve BF16 reduction settings and bypass incompatible heads |
 | `LIGHTHEAD_SPEC_DRAFT` | unset | Enable supported TP1 greedy draft heads |
-| `LIGHTHEAD_SPEC_TARGET_SAMPLING` | stochastic | TP1 target: finite stochastic sampling or legacy greedy-only |
+| `LIGHTHEAD_SPEC_TARGET_SAMPLING` | stochastic | TP1/TP2 target: finite stochastic sampling or legacy greedy-only |
 | `LIGHTHEAD_SPEC_TARGET_TOP_K` | min(20, seed count) | Maximum supported finite top-k for stochastic target |
 | `LIGHTHEAD_SPEC_TARGET_SHADOW` | 0 | Untimed native distribution and rejection-output comparison |
 | `LIGHTHEAD_SPEC_TARGET_MODE` / `LIGHTHEAD_SPEC_DRAFT_MODE` | auto | TP1 greedy route: auto, direct, or native |

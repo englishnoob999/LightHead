@@ -17,7 +17,7 @@ def shard_range(vocab, padded_shard, tp, rank):
     return start, min(start + padded_shard, vocab)
 
 
-def target_capacities(config, min_shard):
+def target_capacities(config, min_shard, sampling_k=None):
     from lighthead.integration.public_runtime import tp2_capacities
     from lighthead.native.lt_backend.gate import geometry
 
@@ -30,7 +30,7 @@ def target_capacities(config, min_shard):
             continue
         if rows * seeds > min_shard:
             continue
-        grid = geometry(min_shard, 1, seeds, rows, limit=4096, speculative=True)
+        grid = geometry(min_shard, sampling_k or 1, seeds, rows, limit=4096, speculative=True)
         _, hint = tp2_capacities(rows, config, speculative=True)
         seed = next(cap for cap in grid if cap >= rows * seeds)
         final = next((cap for cap in grid if cap >= hint), grid[-1])

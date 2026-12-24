@@ -98,7 +98,12 @@ class ServerBenchmarkTests(unittest.TestCase):
         self.assertEqual(e['target_shapes'],[16,32,64,128])
         self.assertEqual(e['draft_shapes'],[1,8,16,32])
         self.assertEqual(b.speculative_evidence(log.split('\n[LightHead] TP1 speculative draft replay')[0],1)['status'],'no_spec_replay_observed')
-        self.assertEqual(b.speculative_evidence('',2)['status'],'unsupported_tp2_stochastic')
+        self.assertEqual(b.speculative_evidence('',2)['status'],'no_spec_replay_observed')
+        log2=('[LightHead] TP2 speculative target_sampling rank=0 ready M=[16, 32, 64, 128]\n'
+              '[LightHead] TP2 speculative target_sampling rank=1 ready M=[16, 32, 64, 128]\n'
+              '[LightHead] TP2 speculative target_sampling accelerated M=128; rows=128/128')
+        self.assertEqual(b.speculative_evidence(log2,2)['status'],'target_replay_only')
+        self.assertEqual(b.speculative_evidence(log2,2)['target_shapes'],[16,32,64,128])
 
     def test_parse_and_missing_failures(self):
         self.assertEqual(b.parse_log(LOG,128)['output_tok_s'],1576.76)
@@ -213,6 +218,25 @@ class ServerBenchmarkTests(unittest.TestCase):
             with (spec_root/'summary.csv').open() as f:rows=list(csv.DictReader(f))
             self.assertEqual(rows[0]['decoding'],'eagle3')
             self.assertEqual(rows[0]['acceleration_status'],'target_and_draft_replay')
+
+            a.spec_shadow=True
+            a.out=Path(d)/'shadow'
+            calls.clear()
+            @contextlib.contextmanager
+            def shadow_server(arg,mode,log,*,witness_dir=None):
+                self.assertEqual(b.server_env(arg,mode,base={})['LIGHTHEAD_SPEC_TARGET_SHADOW'],'1')
+                with spec_server(arg,mode,log,witness_dir=witness_dir):
+                    with Path(log).open('a') as f:
+                        f.write('\n[LightHead] speculative target_sampling shadow checked=8 mismatch=0 rows=256 distribution=True tokens=True consensus=True\n')
+                    yield
+            with patch.object(b,'server',shadow_server),patch.object(b,'run_client',client),patch.object(b,'capture_command',return_value='fake'),patch.object(b.shutil,'which',return_value='vllm'),patch.object(b,'checkpoint_metadata',return_value={'vocab_size':100}):
+                shadow_root=b.run(a)
+            self.assertEqual(calls,[('lighthead',False)])
+            self.assertFalse((shadow_root/'summary.csv').exists())
+            outcome=b.read(shadow_root/'shadow_accuracy.json')
+            self.assertTrue(outcome['passed'])
+            self.assertEqual(outcome['checked_rows'],256)
+
 
 
 

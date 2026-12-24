@@ -98,7 +98,7 @@ def stochastic_verification_issue(runner,sampler,batch,grammar_output,rows,paths
         dispatch=dispatch,sampling_k=max_k)
 
 
-def native_verify(runner,logits,batch,hidden=None,counts=None):
+def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=None):
     # Compact one-hot verifier reuses native RNG; legacy paths call native directly.
     reject=runner.rejection_sampler
     compact=isinstance(logits,CompactTargetOutput)
@@ -130,12 +130,17 @@ def native_verify(runner,logits,batch,hidden=None,counts=None):
         live=torch.arange(width,device=stock.device)[None,:]<reference.num_sampled[:,None]
         same_tokens=(same_counts and bool((reference.num_sampled<=width).all().item())
                      and torch.equal(result.sampled_token_ids[:,:width][live],reference.sampled_token_ids[:,:width][live]))
+        matched=same_distribution and same_tokens
+        if shadow_agree is not None:
+            # This argument is supplied only by the TP2 serving route.
+            matched=shadow_agree(matched,stock.device)==2
         if counts is not None:
             key='spec_sampling_shadow_checked';counts[key]=counts.get(key,0)+1
+            row_key='spec_sampling_shadow_rows';counts[row_key]=counts.get(row_key,0)+stock.shape[0]
             bad_key='spec_sampling_shadow_mismatch'
-            counts[bad_key]=counts.get(bad_key,0)+int(not (same_distribution and same_tokens))
-            if counts[key]==1 or counts[key]%128==0 or not (same_distribution and same_tokens):
-                print(f'[LightHead] speculative target_sampling shadow checked={counts[key]} mismatch={counts[bad_key]} distribution={same_distribution} tokens={same_tokens}',flush=True)
-        if not (same_distribution and same_tokens):
+            counts[bad_key]=counts.get(bad_key,0)+int(not matched)
+            if shadow_agree is not None or counts[key]==1 or counts[key]%128==0 or not matched:
+                print(f'[LightHead] speculative target_sampling shadow checked={counts[key]} mismatch={counts[bad_key]} rows={counts[row_key]} distribution={same_distribution} tokens={same_tokens} consensus={matched}',flush=True)
+        if not matched:
             result=reference
     return result,result.num_sampled,result.num_rejected
