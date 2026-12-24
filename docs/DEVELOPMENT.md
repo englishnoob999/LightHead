@@ -450,11 +450,11 @@ numerical assumptions.
 
 The earlier two-digit Tensor Core residual prefilter was removed after
 it increased Q128 refinement latency (486 to 848 us). The following
-independent, opt-in ablations instead preserve the existing directed bounds
+independent changes instead preserve the existing directed bounds
 and reduce intermediate writes or vocabulary scanning:
 
 * `--fused-restore` (`LIGHTHEAD_FUSED_RESTORE=1` for manual serving).
-* `--spec-sparse-union` (`LIGHTHEAD_SPEC_SPARSE_UNION=1` for manual serving).
+* `--spec-sparse-union` (default on; disable with `--no-spec-sparse-union` or `LIGHTHEAD_SPEC_SPARSE_UNION=0` for manual serving).
 
 The fused restoration path requires the existing INT8 outward norm screen
 with FP32 rechecking, three sign residual planes, sparse storage and
@@ -483,7 +483,7 @@ python -m unittest -v lighthead.native.lt_backend.test_cuda_fused_restore \
   lighthead.bounds.screening.test_cuda_sparse_union
 ```
 
-Both are disabled by default. For a TP1 EAGLE3 comparison use the same
+Fused restoration remains opt-in. Sparse speculative union is enabled by default after the Q128 diagnostic reduced Native union from 46.0 to 22.4 us with no observed sampled token mismatches. This is a substage result, not a throughput claim. For a TP1 EAGLE3 comparison use the same
 model, draft checkpoint and workload in every profile. These profiles
 are diagnostic-only (they run paired Native sampling); do not use their
 throughput as serving benchmark data.
@@ -492,7 +492,7 @@ throughput as serving benchmark data.
 for mode in base restore union both; do
   extra=()
   if [ "$mode" = restore ] || [ "$mode" = both ]; then extra+=(--fused-restore); fi
-  if [ "$mode" = union ] || [ "$mode" = both ]; then extra+=(--spec-sparse-union); fi
+  if [ "$mode" = base ] || [ "$mode" = restore ]; then extra+=(--no-spec-sparse-union); fi
   python scripts/benchmark_serving.py \
     --model InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
     --draft-model BLR2/Eagle3-Qwen3.5-9B \

@@ -42,8 +42,8 @@ def parser():
     p.add_argument("--spec-timing", action="store_true", help="Untimed TP1 paired spec timing (standalone); TP2 timing requires --spec-shadow")
     p.add_argument("--fused-restore", action="store_true",
                    help="Fuse exact FP32 upper-bound restoration with residual refinement (experimental)")
-    p.add_argument("--spec-sparse-union", action="store_true",
-                   help="Compact Native rescue from sparse candidate lists in speculative target (experimental)")
+    p.add_argument("--spec-sparse-union", action=argparse.BooleanOptionalAction, default=True,
+                   help="Compact Native rescue from sparse lists (default on; --no-spec-sparse-union restores dense scan)")
     p.add_argument("--tp2-spec-legacy", action="store_true", help="Ablate TP2 row-local head and compact verifier (use Native union/packet sampler)")
     p.add_argument("--num-prompts", type=int, default=128)
     p.add_argument("--output-len", type=int, default=256)
@@ -84,8 +84,6 @@ def validate(a):
     if a.spec_timing and (not a.draft_model or a.reuse_stock or
                          (a.tp==2 and not a.spec_shadow) or (a.tp==1 and a.spec_shadow)):
         raise ValueError("--spec-timing: TP1 standalone, TP2 with --spec-shadow; no Stock reuse")
-    if a.spec_sparse_union and not a.draft_model:
-        raise ValueError("--spec-sparse-union requires --draft-model")
     if a.tp2_spec_legacy and (not a.draft_model or a.tp!=2):
         raise ValueError("--tp2-spec-legacy requires TP2 speculative decoding")
     if a.draft_model:
@@ -149,8 +147,8 @@ def server_env(a, mode, witness_dir=None, base=None):
                    LIGHTHEAD_TOP_K=str(a.top_k),LIGHTHEAD_TOP_P=str(a.top_p),
                    LIGHTHEAD_TEMPERATURE=str(a.temperature))
         if a.fused_restore:env["LIGHTHEAD_FUSED_RESTORE"]="1"
-        if a.spec_sparse_union:env["LIGHTHEAD_SPEC_SPARSE_UNION"]="1"
         if a.draft_model:
+            env["LIGHTHEAD_SPEC_SPARSE_UNION"]="1" if a.spec_sparse_union else "0"
             env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 else "0",
                        LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
             if a.spec_shadow:env["LIGHTHEAD_SPEC_TARGET_SHADOW"]="1"

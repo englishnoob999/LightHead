@@ -18,13 +18,13 @@ def enabled():
 
 
 def select_spec(path,state):
-    """Opt-in speculative sparse union, only with the validated-list path.
+    """Default speculative sparse union, only with the validated-list path.
 
     Evaluated at graph construction, not from GPU values on replay. Record
     the selected route so timing/qualification can identify actual usage.
     Ordinary-mode selection and the global sparse-union disable stay intact.
     """
-    use=(os.getenv('LIGHTHEAD_SPEC_SPARSE_UNION','0')=='1' and enabled()
+    use=(os.getenv('LIGHTHEAD_SPEC_SPARSE_UNION','1')=='1' and enabled()
          and getattr(path.head,'sparse_initial_store',False))
     if use and not getattr(path,'spec_sparse_union',False):
         print(f'[LightHead] Spec sparse Native rescue union enabled M={path.m} path={type(path).__name__}',flush=True)

@@ -48,6 +48,10 @@ class ServerBenchmarkTests(unittest.TestCase):
             self.assertNotIn('LIGHTHEAD_FUSED_RESTORE',stock)
             self.assertNotIn('LIGHTHEAD_SPEC_SPARSE_UNION',stock)
             self.assertNotIn('LIGHTHEAD_SPEC_TIMING',stock)
+            a.spec_sparse_union=False
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_SPEC_SPARSE_UNION'],'0')
+            a.spec_sparse_union=True
+
             a.spec_shadow=True
             with self.assertRaises(ValueError):b.validate(a)
             a.tp=2;a.devices='0,1'
@@ -71,6 +75,9 @@ class ServerBenchmarkTests(unittest.TestCase):
                 self.assertNotIn('LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT',env)
             self.assertEqual(stock['USE_LIGHTHEAD'],'0')
             self.assertEqual(lh['USE_LIGHTHEAD'],'1')
+            self.assertTrue(a.spec_sparse_union)
+            self.assertNotIn('LIGHTHEAD_SPEC_SPARSE_UNION',lh)
+
             self.assertEqual(witness['VLLM_PLUGINS'],'lighthead')
             self.assertNotIn('LIGHTHEAD_QRITA_WITNESS_DIR',stock)
             self.assertNotIn('LIGHTHEAD_QRITA_WITNESS_DIR',lh)
