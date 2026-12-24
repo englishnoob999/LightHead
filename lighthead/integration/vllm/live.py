@@ -153,7 +153,8 @@ def install(runtime_config):
     prev_flush=plugin.flush
     def flush():
         if state['snapshots'] is not None:state['snapshots'].poll(counts)
-        if ordinary_profiler is not None:
+        # Bootstrap load_model can flush before this runtime is initialized.
+        if ordinary_profiler is not None and 'lighthead_runtime' in plugin.LOADED:
             plugin.LOADED['lighthead_runtime']['ordinary_timing']=ordinary_profiler.summary()
         prev_flush()
     plugin.flush=flush
@@ -177,7 +178,8 @@ def install(runtime_config):
                     counts[f'lighthead_runtime_m{m}_cap{c}_fast']=fast[i].item()
                 counts[f'lighthead_runtime_m{m}_candidate_sum']=candidate_sum.item();counts[f'lighthead_runtime_m{m}_candidate_max']=candidate_max.item()
         if profile:plugin.LOADED['lighthead_runtime']['profile']=state['profile_samples'].summary()
-        if ordinary_profiler is not None:
+        # Bootstrap load_model can flush before this runtime is initialized.
+        if ordinary_profiler is not None and 'lighthead_runtime' in plugin.LOADED:
             plugin.LOADED['lighthead_runtime']['ordinary_timing']=ordinary_profiler.summary()
         prev_flush()
         return dict(mode=mode,scope='timed_waves')
