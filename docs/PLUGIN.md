@@ -107,6 +107,17 @@ from time (as `candidate_means` in diagnostic JSON). The timing spans include
 conditional dispatch overhead; active-only rescue means are also reported. The profiler synchronizes
 only sampled replays; do not treat this diagnostic run as production throughput.
 When disabled, it allocates no timing events and performs no host waits.
+
+Experimental ordinary TP1 `LIGHTHEAD_COARSE_NORM_OVERLAP=1` forks the
+hidden-state norm kernels onto an auxiliary CUDA stream before the
+coarse projection and joins before seed rescoring. By default it applies
+to capture M>=16 (`LIGHTHEAD_COARSE_NORM_MIN_M` overrides the minimum).
+Both paths use identical outward arithmetic and root-owned output buffers.
+A fresh serial-vs-parallel bitwise norm replay check precedes capture;
+a recoverable rejection retains the serial route for that M.
+With ordinary timing enabled, `coarse_us` includes the fork/join critical
+path and `seed_us` excludes the overlapped norms. This experiment is
+independent of coarse autotuning and disabled by default.
 For TP1 performance mode, `LIGHTHEAD_SEED_MODE=auto` uses row-local outward
 seed dot intervals at M>=8 instead of constructing a cross-query seed GEMM.
 The seed cutoff is a kth lower interval bound, not an approximate score.

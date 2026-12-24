@@ -31,6 +31,49 @@ class NativeRescoreHead(ProgressiveResidualHead):
         else:
             super().__init__(w,asset,variant,group,grid,iters,ctas,base_mode,pipeline,warps,seed_tile,initial_capacity,seed_backend,memory_guard=memory_guard)
 
+    def configure_norm_overlap(self,ms):
+        from .norm_overlap import NormOverlap
+        self.norm_overlap=NormOverlap(self.w.device,ms) if ms else None
+
+    def coarse_and_norm(self,x,approximate_logits,*,rowwise=False,profile=None,head_events=None):
+        """Shared fixed/dynamic prologue. The serial path retains its order."""
+        m,d=x.shape;n=self.n;dev=x.device
+        def coarse():
+            hp=x.index_select(1,self.perm).contiguous()
+            y=self.project_coarse(hp) if approximate_logits is None else approximate_logits
+            if y.dtype!=x.dtype or y.ndim!=2 or y.shape[0]!=m or y.shape[1]<n:
+                raise ValueError('Humming output contract')
+            return hp,y[:,:n].contiguous()
+        def groups(an,bad):
+            group_norm[(self.ng,m)](x,self.inv_diag,self.group_ids,an,bad,
+                d,self.ng,self.group_width,tr.next_power_of_2(self.group_width),rowwise,
+                num_warps=4,enable_fp_fusion=False)
+        if head_events is not None:head_events[0].record()
+        overlap=getattr(self,'norm_overlap',None)
+        if overlap is not None and m in overlap.ms:
+            # Allocate from root first. Both branches only read x; only the
+            # side branch writes the norm outputs. Root joins before reuse.
+            hn=torch.empty(m,device=dev,dtype=torch.float32)
+            bad=torch.empty(m if rowwise else 1,device=dev,dtype=torch.int32)
+            an=torch.empty((m,self.ng),device=dev,dtype=torch.float32)
+            def norms():
+                norm(x,out=hn)
+                bad.zero_()
+                groups(an,bad)
+            hp,y=overlap.run(coarse,norms)
+            # The coarse span is now the fork/join critical path, not the
+            # isolated GEMM time. No overlapping spans are double-counted.
+            if profile:profile.mark('coarse_end')
+            if head_events is not None:head_events[1].record()
+        else:
+            hp,y=coarse()
+            if profile:profile.mark('coarse_end')
+            if head_events is not None:head_events[1].record()
+            hn=norm(x);bad=torch.zeros(m if rowwise else 1,device=dev,dtype=torch.int32)
+            an=torch.empty((m,self.ng),device=dev,dtype=torch.float32)
+            groups(an,bad)
+        return hp,y,hn,an,bad
+
     def configure_initial_norms(self,serving):
         """Precompute immutable quantized norm metadata only for live serving."""
         import os
@@ -183,15 +226,8 @@ class NativeRescoreHead(ProgressiveResidualHead):
             from lighthead.bounds.bf16 import sanitize
             x,domain_bad=sanitize(x)
         gb=tr.next_power_of_2(self.ng);db=tr.next_power_of_2(d)
-        if head_events is not None:head_events[0].record()
-        hp=x.index_select(1,self.perm).contiguous();y=self.project_coarse(hp) if approximate_logits is None else approximate_logits
-        if y.dtype!=x.dtype or y.ndim!=2 or y.shape[0]!=m or y.shape[1]<n:raise ValueError('Humming output contract')
-        y=y[:,:n].contiguous()
-        if profile:profile.mark('coarse_end')
-        if head_events is not None:head_events[1].record()
-        hn=norm(x);bad=torch.zeros(1,device=dev,dtype=torch.int32)
-        an=torch.empty((m,self.ng),device=dev,dtype=torch.float32)
-        group_norm[(self.ng,m)](x,self.inv_diag,self.group_ids,an,bad,d,self.ng,self.group_width,tr.next_power_of_2(self.group_width),num_warps=4,enable_fp_fusion=False)
+        hp,y,hn,an,bad=self.coarse_and_norm(x,approximate_logits,
+            profile=profile,head_events=head_events)
         # Restore the hierarchical seed selector for M1 and FP16 top-k seed FP16 topk for M>1.
         seed=(select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:] if m==1 and self.seed_backend=='hierarchical' else y.topk(seed_count,dim=1).indices).contiguous()
         if profile:profile.mark('seed_prepare_end')
@@ -305,14 +341,8 @@ class NativeRescoreHead(ProgressiveResidualHead):
             else:
                 x,domain_bad=sanitize(x)
         gb=tr.next_power_of_2(self.ng);db=tr.next_power_of_2(d)
-        if head_events is not None:head_events[0].record()
-        hp=x.index_select(1,self.perm).contiguous();y=self.project_coarse(hp) if approximate_logits is None else approximate_logits
-        if y.dtype!=x.dtype or y.ndim!=2 or y.shape[0]!=m or y.shape[1]<n:raise ValueError('Humming output contract')
-        y=y[:,:n].contiguous()
-        if head_events is not None:head_events[1].record()
-        hn=norm(x);bad=torch.zeros(m if rowwise else 1,device=dev,dtype=torch.int32)
-        an=torch.empty((m,self.ng),device=dev,dtype=torch.float32)
-        group_norm[(self.ng,m)](x,self.inv_diag,self.group_ids,an,bad,d,self.ng,self.group_width,tr.next_power_of_2(self.group_width),rowwise,num_warps=4,enable_fp_fusion=False)
+        hp,y,hn,an,bad=self.coarse_and_norm(x,approximate_logits,
+            rowwise=rowwise,head_events=head_events)
         # Restore the hierarchical seed selector for M1 and FP16 top-k seed FP16 topk for M>1.
         seed=(select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:] if m==1 and self.seed_backend=='hierarchical' else y.topk(seed_count,dim=1).indices).contiguous()
         sv=torch.empty((m,seed_count),device=dev,dtype=torch.float32);sl=torch.empty_like(sv);su=torch.empty_like(sv)
