@@ -105,6 +105,12 @@ def execute_exact_direct(path,state,bad,if_body):
     # validate_meta independently verifies terminal+seeds against mask count.
     expected=state['terminal']+s
     screen_bad=torch.where(active,bad.reshape(1).expand(m),1).contiguous()
+    early=state.get('early_tokens')
+    if early is not None:
+        if not getattr(path,'direct_token',False):raise ValueError('early token exit requires direct-token path')
+        # Exclude successful early rows from the downstream direct plan.
+        # The batch-level bad/force predicates still control final fallback.
+        screen_bad=torch.where(early[0],1,screen_bad)
     rows={**state,'bad':screen_bad,'counts':expected}
     from .seed_policy import resolve_seed_mode
     directed=resolve_seed_mode(getattr(h,'performance_seed_mode','native'),m)=='directed'

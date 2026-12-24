@@ -134,16 +134,9 @@ class DynamicServingPath(DynamicCapacityPath):
                 self.n=n
                 init_compact(self,x)
         self.initial_certificate=None
-        if not greedy_logits:
-            import os
-            if initial_token_diagnostic:
-                from .initial_certificate import InitialCertificate,initial_diagnostic_enabled
-                if initial_diagnostic_enabled(head,greedy_logits,x):
-                    # BatchPath initializes n/m/seed_count later; the early
-                    # diagnostic buffers only need seed_count and input shape.
-                    self.seed_count=seed_count
-                    self.initial_certificate=InitialCertificate(self,x,int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_CAP','4096')))
-                else:print('[LightHead] initial token certificate unavailable: requires FP16/non-softcap/unfused screening',flush=True)
+        if initial_token_diagnostic and not greedy_logits:
+            from .initial_certificate import make_initial_certificate
+            self.initial_certificate=make_initial_certificate(self,head,x,seed_count,greedy_logits)
         self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 and not greedy_logits else None
         self.query_rescue=bool(query_rescue and self.compact_memory and not greedy_logits and m>=16 and getattr(head,'softcap',None) is None)
         if not greedy_logits:

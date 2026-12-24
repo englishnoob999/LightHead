@@ -64,7 +64,7 @@ def certify_tokens(Keys,Lower,Upper,Count,Counts,ScreenBad,Force,Enabled,
                    K,P,Temp,Mapping,Seeds,Pos,Done,Tokens,
                    N:tl.constexpr,S:tl.constexpr,C:tl.constexpr,
                    B:tl.constexpr,FP64:tl.constexpr,DYNAMIC:tl.constexpr,
-                   FIXED_P:tl.constexpr):
+                   FIXED_P:tl.constexpr,Skip=None):
     row=tl.program_id(0)
     slot=tl.arange(0,B)
     terminal=tl.load(Count+row);count=terminal+S
@@ -76,8 +76,8 @@ def certify_tokens(Keys,Lower,Upper,Count,Counts,ScreenBad,Force,Enabled,
                (count==tl.load(Counts+row))&(tl.load(ScreenBad+row)==0)&
                ~tl.load(Force)&tl.load(Enabled)&(temp>0.)&finite(temp)&
                (p>0.)&(p<=1.))
-    done=tl.full((),False,tl.int1)
-    if candidate:
+    done=tl.full((),False,tl.int1) if Skip is None else tl.load(Skip+row)
+    if candidate&~done:
         active=slot<count
         keys=tl.load(Keys+row*C+slot,active,N).to(tl.int32)
         lo=tl.load(Lower+row*C+slot,active,-float('inf')).to(tl.float32)
@@ -141,8 +141,9 @@ def direct_tokens(path,state,if_body,cap,*,reuse_seed_bounds=False):
     keys=torch.empty((m,cap),device=dev,dtype=torch.int32)
     lower=torch.empty((m,cap),device=dev,dtype=torch.float32)
     upper=torch.empty_like(lower)
-    done=torch.zeros(m,device=dev,dtype=torch.bool)
-    tokens=torch.zeros(m,device=dev,dtype=torch.int64)
+    early=state.get("early_tokens")
+    done=torch.zeros(m,device=dev,dtype=torch.bool) if early is None else early[0].clone()
+    tokens=torch.zeros(m,device=dev,dtype=torch.int64) if early is None else early[1].clone()
     enabled=path.enabled[-1:]
     force=path.force|sampler.force
     flag=torch.empty((),device=dev,dtype=torch.bool)
@@ -167,6 +168,6 @@ def direct_tokens(path,state,if_body,cap,*,reuse_seed_bounds=False):
             force,enabled,sampler.K,sampler.P if sampler.P is not None else sampler.K,
             sampler.temperature,sampler.mapping,sampler.seeds,sampler.pos,done,tokens,
             n,s,cap,tr.next_power_of_2(cap),sampler.fp64,sampler.dynamic,sampler.p,
-            num_warps=4,enable_fp_fusion=False)
+            Skip=early[0] if early is not None else None,num_warps=4,enable_fp_fusion=False)
     if_body(flag,direct)
     return done,tokens

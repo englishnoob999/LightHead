@@ -1,4 +1,4 @@
-"""Opt-in, read-only initial-screen stochastic token certificate diagnostic."""
+"""Initial-screen stochastic token proof, shadow or opt-in early exit."""
 import os
 import torch
 import triton as tr
@@ -13,7 +13,7 @@ from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 def _pack(Seed,SL,SU,Ids,Count,L,U,SM,T,ScreenBad,
           Keys,Lower,Upper,Bad,Counts,Overflow,
           N:tl.constexpr,S:tl.constexpr,CAP:tl.constexpr,B:tl.constexpr,
-          ROWWISE:tl.constexpr,ActualM=None):
+          ROWWISE:tl.constexpr,ActualM=None,Seen=None,WORDS:tl.constexpr=0):
     row=tl.program_id(0)
     real=True if ActualM is None else row<tl.load(ActualM)
     count=tl.load(Count+row)
@@ -32,6 +32,10 @@ def _pack(Seed,SL,SU,Ids,Count,L,U,SM,T,ScreenBad,
     is_seed=tl.load(SM+row*N+key,in_range,False)
     member=in_range&(seed==is_seed)&finite(lo)&finite(hi)&(lo<=hi)
     member &= seed|(hi>=tl.load(T+row))
+    if Seen is not None:
+        bit=(tl.full((B,),1,tl.uint32)<<(key.to(tl.uint32)&31)).to(tl.int32)
+        old=tl.atomic_or(Seen+row*WORDS+key//32,bit,mask=member,sem="relaxed")
+        member &= (old&bit)==0
     row_ok=good&(tl.sum(member.to(tl.int32),0)==count+S)
     tl.store(Keys+row*CAP+i,tl.where(member,key,N).to(tl.int32),i<CAP)
     tl.store(Lower+row*CAP+i,tl.where(member,lo,-float('inf')),i<CAP)
@@ -42,7 +46,7 @@ def _pack(Seed,SL,SU,Ids,Count,L,U,SM,T,ScreenBad,
 
 
 @tr.jit
-def _count(Done,Tokens,ActualToken,Bad,Overflow,Stats,
+def _count(Done,Tokens,ActualToken,Bad,Overflow,Stats,InitialCount,
            M:tl.constexpr,B:tl.constexpr,ActualM=None):
     i=tl.arange(0,B)
     live=i<M
@@ -57,38 +61,51 @@ def _count(Done,Tokens,ActualToken,Bad,Overflow,Stats,
     tl.atomic_add(Stats+3,tl.sum((live&done).to(tl.int64),0),sem='relaxed')
     tl.atomic_add(Stats+4,tl.sum(mismatch.to(tl.int64),0),sem='relaxed')
     tl.atomic_add(Stats+5,tl.sum((live&bad&~overflow).to(tl.int64),0),sem='relaxed')
+    ct=tl.maximum(tl.load(InitialCount+i,live,0),0).to(tl.int64)
+    tl.atomic_add(Stats+6,tl.sum(tl.where(live,ct,0),0),sem='relaxed')
+    tl.atomic_add(Stats+7,tl.sum(tl.where(live&done,ct,0),0),sem='relaxed')
 
 
 class InitialCertificate:
-    """Graph-local buffers; no candidate or sampler data is modified."""
-    def __init__(self,path,x,cap=4096):
+    """Graph-local buffers. The caller skips refinement only on returned proofs."""
+    def __init__(self,path,x,cap=4096,*,fast=False,early_exit=False):
         if not 1<=path.seed_count<=cap<=4096:
             raise ValueError('initial diagnostic cap must fit seeds and be <=4096')
         self.path=path
         self.cap=cap
+        self.fast=bool(fast or early_exit)
+        self.early_exit=bool(early_exit)
+        self.seen=None
         m=x.shape[0];dev=x.device
         self.keys=torch.empty((m,cap),device=dev,dtype=torch.int32)
         self.lower=torch.empty((m,cap),device=dev,dtype=torch.float32)
         self.upper=torch.empty_like(self.lower)
         self.bad=torch.empty(m,device=dev,dtype=torch.int32)
         self.counts=torch.empty_like(self.bad)
+        self.original_count=torch.empty_like(self.bad)
         self.overflow=torch.empty(m,device=dev,dtype=torch.bool)
         self.done=torch.zeros(m,device=dev,dtype=torch.bool)
         self.tokens=torch.zeros(m,device=dev,dtype=torch.int64)
-        self.stats=torch.zeros(6,device=dev,dtype=torch.int64)
-        self.buffer=torch.empty(6,dtype=torch.int64,pin_memory=True)
+        self.stats=torch.zeros(8,device=dev,dtype=torch.int64)
+        self.buffer=torch.empty(8,dtype=torch.int64,pin_memory=True)
         self.event=torch.cuda.Event()
         self.pending=False
         self.steps=0
+        self.cached=[0]*8
+        self.last_log=0
 
     def initial(self,x,seed,sl,su,t,sm,ids,count,lo,hi,screen_bad,rowwise):
         p=self.path
         s=p.sampler
         m,d=x.shape;n=p.n;sc=p.seed_count;c=self.cap
         actual=p.stats_m
+        self.original_count.copy_(count)
+        if self.fast:
+            if self.seen is None:self.seen=torch.zeros((m,tr.cdiv(n,32)),device=x.device,dtype=torch.int32)
+            self.seen.zero_()
         _pack[(m,)](seed,sl,su,ids,count,lo,hi,sm,t,screen_bad,
             self.keys,self.lower,self.upper,self.bad,self.counts,self.overflow,
-            n,sc,c,tr.next_power_of_2(c),rowwise,actual,num_warps=8)
+            n,sc,c,tr.next_power_of_2(c),rowwise,actual,self.seen,tr.cdiv(n,32) if self.fast else 0,num_warps=8)
         # Validate the initial list metadata without mutating live bad flags;
         # certify_tokens additionally checks every ID and list uniqueness.
         validate_meta[(m,)](x,sl,su,t,count,count,self.counts,self.bad,
@@ -98,6 +115,15 @@ class InitialCertificate:
             apply_temperature(self.lower,s.mapping,s.temperature)
             apply_temperature(self.upper,s.mapping,s.temperature)
         self.done.zero_()
+        if self.fast:
+            from .initial_fast import certify_initial_fast
+            certify_initial_fast[(m,)](self.keys,self.lower,self.upper,count,self.counts,self.bad,
+                p.force|s.force,p.enabled[-1:],s.K,s.P if s.P is not None else s.K,
+                s.temperature,s.mapping,s.seeds,s.pos,self.done,self.tokens,
+                n,sc,c,tr.next_power_of_2(c),tr.next_power_of_2(max(2,sc)),s.fp64,s.dynamic,s.p,
+                num_warps=8,enable_fp_fusion=False)
+            if self.early_exit:return self.done,self.tokens
+            return None
         certify_tokens[(m,)](self.keys,self.lower,self.upper,count,self.counts,self.bad,
             p.force|s.force,p.enabled[-1:],s.K,s.P if s.P is not None else s.K,
             s.temperature,s.mapping,s.seeds,s.pos,self.done,self.tokens,
@@ -107,7 +133,7 @@ class InitialCertificate:
     def finish(self):
         p=self.path
         _count[(1,)](self.done,self.tokens,p.sampler.token,self.bad,self.overflow,
-            self.stats,p.m,tr.next_power_of_2(p.m),p.stats_m,num_warps=4)
+            self.stats,self.original_count,p.m,tr.next_power_of_2(p.m),p.stats_m,num_warps=4)
 
     def reset(self):
         if self.pending:
@@ -115,21 +141,36 @@ class InitialCertificate:
             self.pending=False
         self.stats.zero_()
         self.steps=0
+        self.cached=[0]*8
+        self.last_log=0
 
-    def summary(self):
-        rows,eligible,overflow,proven,mismatch,invalid=map(int,self.stats.cpu().tolist())
-        return dict(cap=self.cap,rows=rows,eligible=eligible,overflow=overflow,
+    def poll(self):
+        if self.pending and self.event.query():
+            self.cached=list(map(int,self.buffer.tolist()))
+            self.pending=False
+            return True
+        return False
+
+    def summary(self,*,sync=True):
+        if sync:
+            values=list(map(int,self.stats.cpu().tolist()))
+        else:
+            self.poll()
+            values=self.cached
+        rows,eligible,overflow,proven,mismatch,invalid,initial,proved_candidates=values
+        return dict(cap=self.cap,fast=self.fast,early_exit=self.early_exit,rows=rows,eligible=eligible,overflow=overflow,
             proven=proven,proven_pct=100*proven/max(1,rows),
-            token_mismatch=mismatch,invalid=invalid)
+            token_mismatch=mismatch,invalid=invalid,initial_candidates=initial,
+            proved_candidates=proved_candidates,skipped_candidates=proved_candidates if self.early_exit else 0)
 
     def observe(self):
         self.steps+=1
-        if self.pending and self.event.query():
-            rows,eligible,overflow,proven,mismatch,invalid=map(int,self.buffer.tolist())
+        if self.poll() and (self.last_log==0 or self.steps-self.last_log>=128):
+            self.last_log=self.steps
+            rows,eligible,overflow,proven,mismatch,invalid,initial,proved_candidates=self.cached
             pct=100*proven/max(1,rows)
-            print(f'[LightHead] initial token certificate Q={self.path.m} cap={self.cap} rows={rows} eligible={eligible} overflow={overflow} invalid={invalid} proven={proven} ({pct:.2f}%) token_mismatch={mismatch}',flush=True)
-            self.pending=False
-        if not self.pending and (self.steps==1 or self.steps%128==0):
+            print(f'[LightHead] initial token certificate Q={self.path.m} cap={self.cap} mode={"early_exit" if self.early_exit else "fast_shadow" if self.fast else "shadow"} rows={rows} eligible={eligible} overflow={overflow} invalid={invalid} proven={proven} ({pct:.2f}%) token_mismatch={mismatch} initial_candidates={initial} proved_candidates={proved_candidates} skipped_candidates={proved_candidates if self.early_exit else 0}',flush=True)
+        if not self.pending and (self.steps==1 or self.steps%16==0):
             self.buffer.copy_(self.stats,non_blocking=True)
             self.event.record()
             self.pending=True
@@ -140,3 +181,20 @@ def initial_diagnostic_enabled(head,greedy_logits,x):
         return False
     return (x.dtype==torch.float16 and getattr(head,'softcap',None) is None
             and getattr(head,'split_mode','split')=='split')
+
+
+def make_initial_certificate(path,head,x,seed_count,greedy_logits=False):
+    """One policy for both fixed and dynamic ordinary paths."""
+    from lighthead.bounds.screening.sparse_mask import sparse_mask_enabled
+    early_requested=os.getenv('LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT')=='1'
+    early_eligible=path.direct_token and sparse_mask_enabled()
+    shadow_requested=os.getenv('LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC')=='1'
+    if (not initial_diagnostic_enabled(head,greedy_logits,x)
+            or (early_requested and not early_eligible and not shadow_requested)):
+        print('[LightHead] initial token certificate unavailable: requires FP16/non-softcap/unfused screening; early exit also requires direct-token and sparse mask',flush=True)
+        return None
+    # BatchPath initializes n/m later; only seed_count is required here.
+    path.seed_count=seed_count
+    return InitialCertificate(path,x,int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_CAP','4096')),
+        fast=early_requested or os.getenv('LIGHTHEAD_INITIAL_TOKEN_FAST')=='1',
+        early_exit=early_requested and early_eligible)

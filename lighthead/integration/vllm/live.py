@@ -146,7 +146,7 @@ def install(runtime_config):
         from .seed_comparison import SeedComparison
         seed_comparison=SeedComparison.from_env()
     initial_token_requested=bool(mode=='speed' and not cfg.get('speculative_runtime')
-        and os.getenv('LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC')=='1')
+        and (os.getenv('LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC')=='1' or os.getenv('LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT')=='1'))
     initial_token_min_m=int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_MIN_M','16')) if initial_token_requested else 1
     if initial_token_requested and (profile or full_audit or initial_token_min_m<1):
         raise ValueError('run initial token diagnostic independently of fixed diagnostic profile/full audit, with positive minimum M')
@@ -162,10 +162,10 @@ def install(runtime_config):
         from .profiling import ProfileSamples,install_stock_hooks,profile_stock
         state['profile_samples']=ProfileSamples()
     prev_flush=plugin.flush
-    def flush_initial_certificate():
+    def flush_initial_certificate(*,sync=False):
         if initial_token_requested and 'lighthead_runtime' in plugin.LOADED:
             plugin.LOADED['lighthead_runtime']['initial_token_certificate']={
-                str(q):p.initial_certificate.summary() for q,p in state['paths'].items()
+                str(q):p.initial_certificate.summary(sync=sync) for q,p in state['paths'].items()
                 if getattr(p,'initial_certificate',None) is not None}
     def flush():
         if state['snapshots'] is not None:state['snapshots'].poll(counts)
@@ -203,7 +203,7 @@ def install(runtime_config):
             plugin.LOADED['lighthead_runtime']['ordinary_timing']=ordinary_profiler.summary()
         if seed_comparison is not None and 'lighthead_runtime' in plugin.LOADED:
             plugin.LOADED['lighthead_runtime']['seed_comparison']=seed_comparison.summary()
-        flush_initial_certificate()
+        flush_initial_certificate(sync=True)
         prev_flush()
         return dict(mode=mode,scope='timed_waves')
     _flush_worker=flush_rpc
@@ -1001,7 +1001,8 @@ def install(runtime_config):
         print(f'[LightHead] TP1 ready M={sorted(paths)}; mode={execution_mode}; padding={pad_m}; mixed_prefill={mixed_prefill}; skip_padding_rows={skip_padding_rows}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
         if initial_token_requested:
             early_ms=sorted(q for q,p in paths.items() if getattr(p,'initial_certificate',None) is not None)
-            print(f'[LightHead] initial token certificate ready M={early_ms}',flush=True)
+            exit_ms=[q for q in early_ms if paths[q].initial_certificate.early_exit]
+            print(f'[LightHead] initial token certificate ready M={early_ms}; early exit M={exit_ms}',flush=True)
         active_overlap=sorted(overlap_ms.intersection(paths))
         plugin.LOADED['lighthead_runtime']['coarse_norm_overlap_ms']=active_overlap
         if overlap_requested:

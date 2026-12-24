@@ -58,7 +58,7 @@ def initial_emit(C,QN,WN,R,A,HN,ZL,ZH,L,U,SM,T,Ids,Count,Bad,N:tl.constexpr,NG:t
         if PAD_LO:tl.store(L+p,0.,i<N)
 
 @tr.jit
-def refine_emit(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,NextIds,NextCount,Bad,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,CTA:tl.constexpr,ROW_BAD:tl.constexpr=False,ActualM=None):
+def refine_emit(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,NextIds,NextCount,Bad,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,BITS:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,CTA:tl.constexpr,ROW_BAD:tl.constexpr=False,ActualM=None,SKIP_EMPTY:tl.constexpr=False):
     t=tl.program_id(1);p0=tl.program_id(0);j=tl.arange(0,B);g=tl.arange(0,G)
     row_active=True
     if ActualM is not None:row_active=t<tl.load(ActualM)
@@ -66,7 +66,8 @@ def refine_emit(H,A,HN,Ids,Count,P,S,R,WN,ZL,ZH,L,U,T,NextIds,NextCount,Bad,N:tl
         raw=tl.load(Count+t)
         if (raw<0)|(raw>N):tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
         count=tl.maximum(0,tl.minimum(raw,N))
-        h=tl.load(H+t*D+j,j<D,0).to(tl.float32);a=tl.load(A+t*NG+g,g<NG,0);hn=tl.load(HN+t)
+        work=p0<count if SKIP_EMPTY else True
+        h=tl.load(H+t*D+j,(j<D)&work,0).to(tl.float32);a=tl.load(A+t*NG+g,(g<NG)&work,0);hn=tl.load(HN+t,work,0.)
         # One residual stage per launch: bounded loop; no nested dynamic fusion.
         for p in range(p0,count,CTA):
             r=tl.load(Ids+t*N+p).to(tl.int64)

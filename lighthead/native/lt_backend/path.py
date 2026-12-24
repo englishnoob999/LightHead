@@ -99,12 +99,8 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         self.init_stats(x,caps,padding)
         self.initial_certificate=None
         if initial_token_diagnostic:
-            import os
-            from .initial_certificate import InitialCertificate,initial_diagnostic_enabled
-            if initial_diagnostic_enabled(head,False,x):
-                self.seed_count=seed_count
-                self.initial_certificate=InitialCertificate(self,x,int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_CAP','4096')))
-            else:print('[LightHead] initial token certificate unavailable: requires FP16/non-softcap/unfused screening',flush=True)
+            from .initial_certificate import make_initial_certificate
+            self.initial_certificate=make_initial_certificate(self,head,x,seed_count)
         self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 else None
         self.sampler.actual_m=self.active_m
         self.prune_bounds=bool(prune_bounds and len(self.active_caps)==1)

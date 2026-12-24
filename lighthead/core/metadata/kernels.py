@@ -51,7 +51,7 @@ def seed_interval(Y,Seed,HN,WN,SV,SL,SU,T,SM,Bad,N:tl.constexpr,S:tl.constexpr,C
         tl.store(T+t,float('inf'));tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
 
 @tr.jit
-def refine_three(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,P2,S2,R2,WN,ZL,ZH,L,U,T,NextIds,NextCount,MidL,MidU,MidIds,MidCount,MidL2,MidU2,MidIds2,MidCount2,Bad,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,CTA:tl.constexpr,SNAP:tl.constexpr,PLANES:tl.constexpr,ROW_BAD:tl.constexpr=False,COUNT_ONLY:tl.constexpr=False,ActualM=None):
+def refine_three(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,P2,S2,R2,WN,ZL,ZH,L,U,T,NextIds,NextCount,MidL,MidU,MidIds,MidCount,MidL2,MidU2,MidIds2,MidCount2,Bad,N:tl.constexpr,D:tl.constexpr,QG:tl.constexpr,NG:tl.constexpr,ACC:tl.constexpr,B:tl.constexpr,G:tl.constexpr,CTA:tl.constexpr,SNAP:tl.constexpr,PLANES:tl.constexpr,ROW_BAD:tl.constexpr=False,COUNT_ONLY:tl.constexpr=False,ActualM=None,SKIP_EMPTY:tl.constexpr=False):
     t=tl.program_id(1);p0=tl.program_id(0);j=tl.arange(0,B);g=tl.arange(0,G)
     row_active=True
     if ActualM is not None:row_active=t<tl.load(ActualM)
@@ -59,8 +59,9 @@ def refine_three(H,A,HN,Ids,Count,P0,S0,R0,P1,S1,R1,P2,S2,R2,WN,ZL,ZH,L,U,T,Next
         raw=tl.load(Count+t)
         if (raw<0)|(raw>N):tl.atomic_or(Bad+(t if ROW_BAD else 0),1,sem='relaxed')
         count=tl.maximum(0,tl.minimum(raw,N))
-        h=tl.load(H+t*D+j,j<D,0).to(tl.float32)
-        a=tl.load(A+t*NG+g,g<NG,0);hn=tl.load(HN+t);threshold=tl.load(T+t)
+        work=p0<count if SKIP_EMPTY else True
+        h=tl.load(H+t*D+j,(j<D)&work,0).to(tl.float32)
+        a=tl.load(A+t*NG+g,(g<NG)&work,0);hn=tl.load(HN+t,work,0.);threshold=tl.load(T+t,work,0.)
         # Profile-only counters, one atomic add per CTA and stage, no dense snapshots.
         if COUNT_ONLY:
             first=tl.full((),0,tl.int32);second=tl.full((),0,tl.int32)

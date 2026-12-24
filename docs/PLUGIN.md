@@ -480,3 +480,61 @@ and let incompatible heads use stock.
 See [model compatibility](MODELS.md) for geometry, dtype, softcap and
 speculative restrictions and the [directed bounds proof](bounds_directed_proof.md)
 for details.
+
+### Experimental initial token early exit (ordinary TP1)
+
+The original shadow diagnostic sorts the full initial candidate packet.
+`LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC=1 LIGHTHEAD_INITIAL_TOKEN_FAST=1`
+instead uses a small seed-only sort plus reductions over the initial
+candidate list. A bounded vocabulary-ID bitset validates uniqueness without
+sorting the survivor IDs. All initial candidate upper endpoints remain
+included in the proof, including cutoff ties. An overflow or an
+inconclusive proof is not a failure and proceeds to normal refinement.
+
+`LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1` opts into the new execution path,
+automatically selecting the fast certificate. It requires the ordinary
+FP16 TP1 direct-token route, no softcap, unfused initial/refinement path,
+sparse-mask validation, and finite K no larger than the seed count.
+Speculative target verification needs probabilities, not just a final
+sampled token, and does not use this token-only shortcut. Both fixed
+parameter and dynamic parameter ordinary paths share the implementation.
+
+For proved rows, the head omits their residual candidate work and final
+direct rescoring; the existing sampler restores the independently proved
+token only on a successful compact route. Invalid screening, Native
+rescue failure, force, or whole-batch sampler fallback still uses the
+original dense path, with no restoration of old certified tokens.
+The unchanged startup Native-token check and forced-fallback check run
+on the captured graph; a rejected initial certificate capture retries
+without the feature. Off by default until GPU and serving validation.
+
+Example A/B, using the same server and client settings in both runs:
+
+```bash
+# Shadow only: compare against the fully refined LightHead draw.
+LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC=1 LIGHTHEAD_INITIAL_TOKEN_FAST=1 \
+LIGHTHEAD_INITIAL_TOKEN_MIN_M=16 serve_plain 1 2>&1 | tee initial_fast_shadow.log
+
+# Actual early exit; do this as a separate server run.
+LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_MIN_M=16 \
+LIGHTHEAD_ORDINARY_TIMING=1 LIGHTHEAD_ORDINARY_TIMING_EVERY=16 \
+serve_plain 1 2>&1 | tee initial_fast_exit.log
+```
+
+Check `initial token certificate ready` for the actual enabled shapes.
+The cumulative `proved_candidates` count is the number of initial nonseed
+candidates belonging to proved rows; `skipped_candidates` is this count
+only in early-exit mode. `token_mismatch` compares the probe against the
+live token (independent only in shadow mode); it is not an independent
+Stock audit of early-exit mode. Use the same-state verification and the
+GPU unit tests for correctness, and turn off timing/diagnostics for
+ordinary baseline comparisons. Early-exit mode necessarily retains its
+lightweight accounting. No throughput claim is made without measurement.
+
+The mathematical sufficient conditions are described in
+[the initial certificate proof](initial_token_proof.md).
+
+Automatic serving diagnostic snapshots use the latest completed asynchronous
+copy (up to a few decode steps behind); the explicit benchmark diagnostics
+RPC synchronizes and reads the exact final counters. Unqualified shapes
+do not run a shadow probe merely because early exit was requested.
