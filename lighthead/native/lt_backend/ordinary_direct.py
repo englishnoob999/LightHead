@@ -153,7 +153,7 @@ def execute_exact_direct(path,state,bad,if_body):
     def native(cap,flag):
         # Never change the capture M. Native uses the same opaque stock
         # descriptor, verified for this smaller candidate-column capacity.
-        v=h.native_linear(x,path.gather(ui,uc,cap,union_bad))
+        v=h.native_linear(x,path.gather(ui[:cap],uc,cap,union_bad))
         _merge_native[(m,)](ui,uc,v,state['mask'],pending,expected,keys,values,union_bad,flag,
                             n,c,cap,tr.next_power_of_2(cap),num_warps=4)
     if timing:timing.mark('small_start')
