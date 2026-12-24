@@ -44,6 +44,14 @@ def parser():
                    help="Fuse exact FP32 upper-bound restoration with residual refinement (experimental)")
     p.add_argument("--spec-sparse-union", action=argparse.BooleanOptionalAction, default=False,
                    help="Compact Native rescue from sparse lists (default off; experimental)")
+    p.add_argument("--tp2-query-mode", choices=("direct_fused","direct_fused_global"), default="direct_fused_global",
+                   help="TP2 ordinary cutoff: shared global lower bound (default) or local-only ablation")
+    p.add_argument("--tp2-sampler-rescue", action=argparse.BooleanOptionalAction, default=True,
+                   help="Native candidate-only sampling rescue on complete TP2 packets (default on)")
+    p.add_argument("--tp2-serving-profile", action="store_true",
+                   help="Untimed ordinary TP2 dynamic serving stage timing and fallback counters")
+    p.add_argument("--tp2-serving-shadow", action="store_true",
+                   help="Untimed ordinary TP2 dynamic serving same-state Native token comparison")
     p.add_argument("--tp2-spec-legacy", action="store_true", help="Ablate TP2 row-local head and compact verifier (use Native union/packet sampler)")
     p.add_argument("--num-prompts", type=int, default=128)
     p.add_argument("--output-len", type=int, default=256)
@@ -90,6 +98,9 @@ def validate(a):
     if a.spec_timing and (not a.draft_model or a.reuse_stock or
                          (a.tp==2 and not a.spec_shadow) or (a.tp==1 and a.spec_shadow)):
         raise ValueError("--spec-timing: TP1 standalone, TP2 with --spec-shadow; no Stock reuse")
+    if (a.tp2_serving_profile or a.tp2_serving_shadow) and (
+            a.tp!=2 or a.draft_model or a.reuse_stock or (a.tp2_serving_profile and a.tp2_serving_shadow)):
+        raise ValueError("TP2 serving profiling/shadow requires ordinary TP2, no Stock reuse; run separately")
     if a.tp2_spec_legacy and (not a.draft_model or a.tp!=2):
         raise ValueError("--tp2-spec-legacy requires TP2 speculative decoding")
     if a.draft_model:
@@ -161,8 +172,10 @@ def server_env(a, mode, witness_dir=None, base=None):
             if a.spec_timing:env["LIGHTHEAD_TP2_SPEC_TIMING" if a.tp==2 else "LIGHTHEAD_SPEC_TIMING"]="1"
             if a.tp2_spec_legacy:env["LIGHTHEAD_TP2_SPEC_FAST"]="0"
         elif a.tp==2:
-            # Global threshold is a diagnostic-only mode. Use live serving mode.
-            env.update(LIGHTHEAD_TP2_QUERY_FALLBACK="1",LIGHTHEAD_TP2_QUERY_MODE="direct_fused")
+            env.update(LIGHTHEAD_TP2_QUERY_FALLBACK="1",LIGHTHEAD_TP2_QUERY_MODE=a.tp2_query_mode,
+                       LIGHTHEAD_TP2_SAMPLER_RESCUE="1" if a.tp2_sampler_rescue else "0")
+            if a.tp2_serving_profile:env["LIGHTHEAD_TP2_SERVING_PROFILE"]="1"
+            if a.tp2_serving_shadow:env["LIGHTHEAD_TP2_SERVING_SHADOW"]="1"
     if witness_dir:
         env["LIGHTHEAD_QRITA_WITNESS_DIR"]=str(witness_dir)
     return env
@@ -416,7 +429,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
@@ -439,6 +452,35 @@ def run(a):
         print(f"[serving] reusing {len(rows)} Stock measurements from {a.reuse_stock}; timing LightHead only",flush=True)
     root.mkdir(parents=True,exist_ok=False)
     write(root/"manifest.json",manifest)
+    if a.tp2_serving_profile or a.tp2_serving_shadow:
+        manifest["diagnostic"]="tp2_serving_profile" if a.tp2_serving_profile else "tp2_serving_shadow"
+        write(root/"manifest.json",manifest)
+        folder=root/"lighthead";folder.mkdir()
+        print(f"[serving] untimed {manifest['diagnostic']}; actual dynamic server route; no throughput comparison",flush=True)
+        with server(a,"lighthead",folder/"server.log"):
+            for repeat in range(1,a.repeats+1):
+                for c in a.concurrency:
+                    run_client(a,c,folder/f"c{c}_r{repeat}.log")
+        log=(folder/"server.log").read_text(errors="replace")
+        lines=[line for line in log.splitlines() if "[LightHead] TP2 serving " in line]
+        (root/"profile.log").write_text("\n".join(lines)+("\n" if lines else ""))
+        if a.tp2_serving_shadow:
+            matches=re.findall(r"TP2 serving shadow checked=(\d+) mismatch=(\d+) ref_rank_bad=(\d+) actual_rank_bad=(\d+)",log)
+            keys=("checked_rows","mismatched_rows","reference_rank_disagreements","actual_rank_disagreements")
+            outcome={key:max((int(x[i]) for x in matches),default=0) for i,key in enumerate(keys)}
+            outcome["passed"]=outcome["checked_rows"]>0 and not any(outcome[k] for k in keys[1:])
+            write(root/"shadow_accuracy.json",outcome)
+            manifest.update(complete=True,shadow_accuracy=outcome)
+            write(root/"manifest.json",manifest)
+            print("[serving] shadow audit:",json.dumps(outcome),flush=True)
+            if not outcome["passed"]:raise RuntimeError("TP2 serving shadow did not pass; see shadow_accuracy.json")
+        else:
+            observed=any("TP2 serving timing" in line for line in lines)
+            manifest.update(complete=observed,profile_samples_observed=observed)
+            write(root/"manifest.json",manifest)
+            if not observed:raise RuntimeError("no TP2 serving timing evidence; see lighthead/server.log")
+            print("\n".join(lines[-8:]),flush=True)
+        return root
     if a.spec_timing and a.tp==1:
         manifest["diagnostic"]="spec_timing"
         write(root/"manifest.json",manifest)

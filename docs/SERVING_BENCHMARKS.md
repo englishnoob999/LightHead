@@ -230,3 +230,46 @@ The manifest records per-case attempts and output paths. A completed
 pair includes actual serving evidence and Stock sampler attribution;
 a missing fast-path qualification is flagged, not silently presented
 as successful acceleration.
+
+### TP2 dynamic serving diagnosis and route parity
+
+Ordinary TP2 serving now uses `direct_fused_global` by default, the same
+shared safe cutoff as the earlier fixed-request TP2 benchmarks. Its first
+MAX collective remains unconditional, followed by the same packet gather
+and metadata agreement checks. Dynamic request parameters and padded rows
+are supported. Use `--tp2-query-mode direct_fused` for the local-only
+cutoff ablation. Complete candidate packets that fail only the stochastic
+certificate can use bounded installed-Native sampler rescue; malformed
+packets and unproven tie cases still go to Stock.
+
+Use a real server shadow check (no offline reference-mode switch):
+
+```bash
+python scripts/benchmark_serving.py \
+  --model InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
+  --devices 0,1 --tp 2 --dtype half --platform L40S \
+  --tp2-serving-shadow --concurrency 32 --num-prompts 32 --output-len 128 \
+  --out runs/tp2_serving_shadow
+cat runs/tp2_serving_shadow/shadow_accuracy.json
+```
+
+For sampled stage profiles, use `--tp2-serving-profile` instead and a
+fresh output directory. Both modes are diagnostic-only and deliberately
+do not produce throughput summaries. Their logs report per-M attempts,
+fast/dense/full-Stock rows, sampler rescues, and route-specific CUDA-event
+spans. Shadow checks compare Native on the same selected hidden states,
+actual request parameters, seeds and positions, with rank agreement.
+A pass requires at least one checked accelerated row and zero observed
+mismatches; it is not a substitute for the coverage counters.
+
+TP2 speculative target still uses its separate vocabulary-shard packet
+projection and native draft head. Use `--spec-shadow --spec-timing` for
+its same-state and stage diagnosis. Startup qualification is not evidence
+of actual runtime fast-path coverage. TP2 speculative high-M qualification
+tries direct row-local rescore, row-local Native union, and legacy Native
+union independently. No shape that only emits sentinels is counted as
+ready. Local dense rescue selects the smallest independently qualified
+Q (4/8/16/32 where available) and then uses the original M-row local
+projection for remaining missing packets; already valid packets are retained.
+Inspect `TP2 speculative qualification`, `TP2 spec packet` and
+`TP2 spec local rescue` logs for actual coverage.

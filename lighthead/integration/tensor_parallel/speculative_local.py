@@ -59,42 +59,79 @@ def _finish_dense_packet(Indices,Logits,Finite,Rows,Count,Small,Packet,
     slot=tl.program_id(0)
     if tl.load(Small)&(slot<tl.load(Count))&tl.load(Finite+slot):
         row=tl.load(Rows+slot)
-        # W+1 native topk values prove whether a cutoff tie would overflow.
-        i=tl.arange(0,B)
-        ids=tl.load(Indices+slot*T+i,i<T,N)
-        z=tl.load(Logits+slot*T+i,i<T,-float('inf'))
-        kth=tl.load(Logits+slot*T+K-1)
-        extra=tl.load(Logits+slot*T+W)
-        if (tl.abs(kth)<float('inf'))&(extra<kth):
-            keep=(i<W)&(ids>=0)&(ids<N)&(z>=kth)
-            bits=z.to(tl.float16).to(tl.int16,bitcast=True).to(tl.int64)&65535
-            payload=tl.where(keep,((ids.to(tl.int64)+START)<<16)|bits,(VOCAB<<16)|64512)
-            sorted_payload=tl.sort(payload,descending=False)
-            tl.store(Packet+row*(W+1)+1+i,sorted_payload,i<W)
-            tl.store(Packet+row*(W+1),1)
+        # Never replace an already certified sparse or rescue packet.
+        if tl.load(Packet+row*(W+1))!=1:
+            # W+1 native topk values prove whether a cutoff tie would overflow.
+            i=tl.arange(0,B)
+            ids=tl.load(Indices+slot*T+i,i<T,N)
+            z=tl.load(Logits+slot*T+i,i<T,-float('inf'))
+            kth=tl.load(Logits+slot*T+K-1)
+            extra=tl.load(Logits+slot*T+W)
+            if (tl.abs(kth)<float('inf'))&(extra<kth):
+                keep=(i<W)&(ids>=0)&(ids<N)&(z>=kth)
+                bits=z.to(tl.float16).to(tl.int16,bitcast=True).to(tl.int64)&65535
+                payload=tl.where(keep,((ids.to(tl.int64)+START)<<16)|bits,(VOCAB<<16)|64512)
+                sorted_payload=tl.sort(payload,descending=False)
+                tl.store(Packet+row*(W+1)+1+i,sorted_payload,i<W)
+                tl.store(Packet+row*(W+1),1)
 
 
 @tr.jit
-def _plan_small(Packet,Force,Rows,Count,Small,Actual,M:tl.constexpr,W:tl.constexpr,Q:tl.constexpr,B:tl.constexpr):
+def _plan_dense_buckets(Packet,Force,Rows,Count,Flags,Actual,Trace,Last,
+                        M:tl.constexpr,W:tl.constexpr,QS:tl.constexpr,B:tl.constexpr):
     i=tl.arange(0,B)
     fail=(i<tl.load(Actual))&(tl.load(Packet+i*(W+1),i<M,1)!=1)
     count=tl.sum(fail.to(tl.int32),0)
-    take=(count>0)&(count<=Q)&~tl.load(Force)
+    can=(count>0)&~tl.load(Force)
+    chosen=tl.full((),False,tl.int1)
     ids=tl.sort(tl.where(fail,i,M),descending=False)
-    tl.store(Rows+i,tl.where((ids<M)&take,ids,0).to(tl.int64),i<Q)
+    tl.store(Rows+i,tl.where(ids<M,ids,0).to(tl.int64),i<M)
     tl.store(Count,count)
-    tl.store(Small,take)
+    tl.store(Last,count)
+    tl.store(Last+1,0)
+    for j in tl.static_range(len(QS)):
+        take=can&~chosen&(count<=QS[j])
+        tl.store(Flags+j,take)
+        chosen |= take
+        if take:tl.store(Last+1,QS[j])
+        if Trace is not None:
+            tl.atomic_add(Trace+3+j,take.to(tl.int64),sem='relaxed')
+    if Trace is not None:
+        tl.atomic_add(Trace+2,count.to(tl.int64),sem='relaxed')
+
+
+@tr.jit
+def _plan_full(Packet,Force,Actual,Full,Count,Trace,Last,
+               M:tl.constexpr,W:tl.constexpr,TRACE_SLOT:tl.constexpr,B:tl.constexpr):
+    i=tl.arange(0,B)
+    active=(i<M)&(i<tl.load(Actual))
+    fail=active&(tl.load(Packet+i*(W+1),i<M,1)!=1)
+    missing=tl.sum(fail.to(tl.int32),0)
+    take=(missing>0)&~tl.load(Force)
+    tl.store(Full,take)
+    tl.store(Count,tl.load(Actual))
+    tl.store(Last+2,tl.where(take,missing,0))
+    if Trace is not None:
+        tl.atomic_add(Trace+TRACE_SLOT,take.to(tl.int64),sem='relaxed')
+        tl.atomic_add(Trace+TRACE_SLOT+1,tl.where(take,missing,0).to(tl.int64),sem='relaxed')
 
 
 class StochasticLocalPath(LocalPath):
     """Only used by the TP2 stochastic target; ordinary TP and TP1 unchanged."""
     def __init__(self,head,x,native,cap,seed_count,stock,policy,*,rank,
-                 seed_rows,spec_vocab_start,spec_vocab,rescue_q=0,direct=True):
-        self.rescue_q=int(rescue_q)
+                 seed_rows,spec_vocab_start,spec_vocab,rescue_q=0,rescue_sizes=None,direct=True):
+        self.rescue_sizes=tuple(sorted(set(rescue_sizes if rescue_sizes is not None else ((rescue_q,) if rescue_q else ()))))
+        if any(not 0<q<x.shape[0] for q in self.rescue_sizes):raise ValueError('invalid local rescue size')
+        self.rescue_q=max(self.rescue_sizes,default=0)
         self.direct=bool(direct)
         # Direct native-qualified point rescore matches TP1 performance
         # mode; stricter interval policy uses the exact interval certificate.
         self.enabled=torch.ones(1,device=x.device,dtype=torch.bool)
+        # Off on ordinary benchmark runs; enable for route diagnosis only.
+        import os
+        self.rescue_state=torch.zeros(3,device=x.device,dtype=torch.int32)
+        self.packet_trace=(torch.zeros(6+len(self.rescue_sizes),device=x.device,dtype=torch.int64)
+                           if (os.getenv('LIGHTHEAD_TP2_SPEC_DIAGNOSTICS')=='1' or os.getenv('LIGHTHEAD_TP2_SPEC_TIMING')=='1') else None)
         self.spec_actual_m=torch.full((),x.shape[0],device=x.device,dtype=torch.int32)
         super().__init__(head,x,native,cap,seed_count,stock,policy,rank=rank,
             dynamic=True,seed_rows=seed_rows,spec_vocab_start=spec_vocab_start,spec_vocab=spec_vocab)
@@ -131,6 +168,8 @@ class StochasticLocalPath(LocalPath):
             else:fn(self,s,if_body,keys,raw,bad,dc,emitted_count=emitted)
             emit(keys,raw,bad==0,emitted,dc)
         # Exclude already certified rows from all cross-query union work.
+        if self.packet_trace is not None:
+            self.packet_trace[0].add_((packet[:,0]==1).sum())
         row_bad.bitwise_or_((packet[:,0]==1).to(row_bad.dtype))
         ids=torch.empty(c,device=dev,dtype=torch.int32)
         ct=torch.zeros(1,device=dev,dtype=torch.int32)
@@ -171,22 +210,42 @@ class StochasticLocalPath(LocalPath):
                 compact(groups,group)
                 rescore(groups,group)
             if_body(recover[group],retry)
-        # Only failed rows are projected at a startup-qualified local M=Q.
-        # If Q is inadequate or unsupported, leave sentinel(s) for the common
-        # distributed native fallback; no unqualified smaller GEMM.
-        q=self.rescue_q
-        if q and n>w:
-            rows=torch.empty(q,device=dev,dtype=torch.int64)
+        # Native rescue by the smallest independently qualified bucket. A
+        # failed row in one shard must not invalidate all the other rows.
+        # Full-M local stock is exact for the qualified local shape and is
+        # used only if no smaller bucket suffices or its packet remains bad.
+        # Forced invalidation must still produce a sentinel for startup tests.
+        if self.packet_trace is not None:
+            self.packet_trace[1].add_((packet[:,0]==1).sum())
+        if n>w:
+            rows=torch.empty(m,device=dev,dtype=torch.int64)
             count=torch.empty((),device=dev,dtype=torch.int32)
-            small=torch.empty((),device=dev,dtype=torch.bool)
-            _plan_small[(1,)](packet,self.force,rows,count,small,self.spec_actual_m,m,w,q,mb,num_warps=1)
-            def dense():
-                z=self.stock(x.index_select(0,rows))[:,:n]
+            flags=torch.empty(len(self.rescue_sizes),device=dev,dtype=torch.bool)
+            if self.rescue_sizes:
+                _plan_dense_buckets[(1,)](packet,self.force,rows,count,flags,self.spec_actual_m,
+                    self.packet_trace,self.rescue_state,m,w,self.rescue_sizes,mb,num_warps=1)
+                for j,q in enumerate(self.rescue_sizes):
+                    def dense(q=q,j=j):
+                        z=self.stock(x.index_select(0,rows[:q]))[:,:n]
+                        good=torch.isfinite(z).all(1)
+                        vals,idx=z.topk(w+1,dim=1)
+                        _finish_dense_packet[(q,)](idx,vals,good,rows,count,flags[j],packet,n,
+                            self.spec_vocab_start,self.spec_vocab,k,w,w+1,tr.next_power_of_2(w+1),num_warps=4)
+                    if_body(flags[j],dense)
+            full=torch.empty((),device=dev,dtype=torch.bool)
+            actual=torch.empty((),device=dev,dtype=torch.int32)
+            original_rows=torch.arange(m,device=dev,dtype=torch.int64)
+            _plan_full[(1,)](packet,self.force,self.spec_actual_m,full,actual,self.packet_trace,
+                self.rescue_state,m,w,3+len(self.rescue_sizes),mb,num_warps=1)
+            def full_dense():
+                z=self.stock(x)[:,:n]
                 good=torch.isfinite(z).all(1)
                 vals,idx=z.topk(w+1,dim=1)
-                _finish_dense_packet[(q,)](idx,vals,good,rows,count,small,packet,n,
+                _finish_dense_packet[(m,)](idx,vals,good,original_rows,actual,full,packet,n,
                     self.spec_vocab_start,self.spec_vocab,k,w,w+1,tr.next_power_of_2(w+1),num_warps=4)
-            if_body(small,dense)
+            if_body(full,full_dense)
+        if self.packet_trace is not None:
+            self.packet_trace[-1].add_(((packet[:,0]!=1)&~inactive).sum())
         good=((packet[:,0]==1)|inactive).all()&~self.force
         self.route.copy_(good.to(torch.int32))
         self.used_capacity.zero_()

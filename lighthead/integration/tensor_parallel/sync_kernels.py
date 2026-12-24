@@ -132,7 +132,7 @@ def _query_sampler_plan(HeadGood,Good,Reason,Retry,Flag,Route,M:tl.constexpr,B:t
     malformed=tl.sum(((r<M)&(reason==4)).to(tl.int32),0)>0
     accepted=tl.sum(((r<M)&~(good|retry)).to(tl.int32),0)==0
     tl.store(Retry+r,retry,r<M)
-    tl.store(Flag,head&~malformed&(tl.sum(retry.to(tl.int32),0)>0))
+    tl.store(Flag,head&~malformed&accepted&(tl.sum(retry.to(tl.int32),0)>0))
     tl.store(Route,tl.where(~head,3,tl.where(malformed,4,tl.where(accepted,0,2))))
 
 def query_sampler_plan(head,good,reason,retry,flag,route):
@@ -157,3 +157,77 @@ def _query_decision(Ready,Route,LocalRoute,Union,Kind,Retry,Out,M:tl.constexpr,B
 def query_decision(ready,route,local_route,union,kind,retry,out,actual_m=None):
     m=kind.numel()
     _query_decision[(1,)](ready,route,local_route,union,kind,retry,out,m,tr.next_power_of_2(m),ActualM=actual_m,num_warps=1)
+
+
+@tr.jit
+def _mark_incomplete(Keys,Values,Kth,Head,Good,Reason,W:tl.constexpr,N:tl.constexpr,B:tl.constexpr,ActualM=None,TieLimit=None,Kind=None,TIE_POLICY:tl.constexpr=0):
+    row=tl.program_id(0)
+    active=True if ActualM is None else row<tl.load(ActualM)
+    if active&tl.load(Head)&(tl.load(Reason+row)!=4):
+        kth=tl.load(Kth+row)
+        j=tl.arange(0,B)
+        uncertain=tl.full((),False,tl.int1)
+        for rank in tl.static_range(2):
+            key=tl.load(Keys+row*2*W+rank*W+j,j<W,N)
+            v=tl.load(Values+row*2*W+rank*W+j,j<W,float('inf'))
+            valid=(j<W)&(key>=0)&(key<N)&(tl.abs(v)<float('inf'))
+            full=tl.sum(valid.to(tl.int32),0)==W
+            low=tl.min(tl.where(valid,v,float('inf')),0)
+            uncertain_rank=full&(low>=kth)
+            if TIE_POLICY==1 and TieLimit is not None and Kind is not None:
+                # Sparse packets are sorted by (score DESC, original ID ASC)
+                # after complete candidate rescore. Thus when their last tied
+                # ID is at or beyond the chosen global tie limit, omitted IDs
+                # cannot change exact-K support. Dense rescue uses torch.topk
+                # (unstable ties); retain the conservative Stock fallback.
+                last_id=tl.max(tl.where(valid&(v==low),key,-1),0)
+                sorted_packet=tl.load(Kind+row)!=3
+                safe_truncation=sorted_packet&(low==kth)&(last_id>=tl.load(TieLimit+row))
+                uncertain_rank=uncertain_rank&~safe_truncation
+            uncertain=uncertain|uncertain_rank
+        if uncertain:
+            tl.store(Reason+row,4)
+            tl.store(Good+row,False)
+
+
+def mark_incomplete(keys,values,kth,head,good,reason,width,n,actual_m,*,tie_limit=None,row_kind=None,tie_policy=0):
+    """A shard filled to capacity may omit equal-valued kth ties."""
+    _mark_incomplete[(keys.shape[0],)](keys,values,kth,head,good,reason,width,n,tr.next_power_of_2(width),ActualM=actual_m,TieLimit=tie_limit,Kind=row_kind,TIE_POLICY=tie_policy,num_warps=1)
+
+
+@tr.jit
+def _plan_sampler_rescue(Retry,Enabled,Ids,Count,Flags,M:tl.constexpr,B:tl.constexpr,SIZES:tl.constexpr):
+    r=tl.arange(0,B)
+    retry=tl.load(Retry+r,r<M,False)
+    enabled=tl.load(Enabled)
+    n=tl.sum(retry.to(tl.int32),0)
+    ids=tl.sort(tl.where(retry,r,M),descending=False)
+    tl.store(Ids+r,tl.where(enabled&(ids<M),ids,0).to(tl.int64),r<M)
+    tl.store(Count,tl.where(enabled,n,0))
+    prev=0
+    for i in tl.static_range(len(SIZES)):
+        tl.store(Flags+i,enabled&(n>prev)&(n<=SIZES[i]))
+        prev=SIZES[i]
+
+
+def plan_sampler_rescue(retry,enabled,ids,count,flags,sizes):
+    m=retry.numel()
+    _plan_sampler_rescue[(1,)](retry,enabled,ids,count,flags,m,tr.next_power_of_2(m),sizes,num_warps=1)
+
+
+def check_rescue_support(keys,values,dense,active,n,k=None,tie_policy=0):
+    """Native re-filter may not split equal-valued ties or modify logits."""
+    valid=(keys>=0)&(keys<n)&torch.isfinite(values)
+    filtered=dense.gather(1,keys.long().clamp(0,n-1))
+    kept=valid&torch.isfinite(filtered)
+    low=values.masked_fill(~kept,torch.inf).min(dim=1).values
+    high=values.masked_fill(~(valid&~kept),-torch.inf).max(dim=1).values
+    split_ok=torch.zeros_like(active)
+    if tie_policy==1 and k is not None:
+        max_kept=torch.where(kept&(values==low[:,None]),keys,-1).max(dim=1).values
+        min_dropped=torch.where(valid&~kept&(values==low[:,None]),keys,n).min(dim=1).values
+        split_ok=(kept.sum(dim=1)==k)&(max_kept<min_dropped)
+    safe_cut=(low>high)|((low==high)&split_ok)
+    good=kept.any(dim=1)&safe_cut&(~kept|(filtered==values)).all(dim=1)
+    good=good&(~valid|kept|(filtered==-torch.inf)).all(dim=1)
+    return ~active|good

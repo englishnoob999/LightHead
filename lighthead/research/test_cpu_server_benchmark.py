@@ -32,6 +32,39 @@ class ServerBenchmarkTests(unittest.TestCase):
         return b.parser().parse_args(['--model','example/model','--out',d+'/out',
             '--input-dataset',str(p),'--concurrency','1','32','--repeats','3'])
 
+    def test_tp2_dynamic_serving_diagnostics(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.tp=2;a.devices='0,1'
+            calls=[]
+            @contextlib.contextmanager
+            def fake_server(arg,mode,log,*,witness_dir=None):
+                calls.append(mode)
+                env=b.server_env(arg,mode,base={'LIGHTHEAD_DEV_DIAGNOSTICS_DIR':'bad'})
+                self.assertNotIn('LIGHTHEAD_DEV_DIAGNOSTICS_DIR',env)
+                self.assertEqual(env['LIGHTHEAD_TP2_QUERY_MODE'],'direct_fused_global')
+                if arg.tp2_serving_profile:
+                    self.assertEqual(env['LIGHTHEAD_TP2_SERVING_PROFILE'],'1')
+                    Path(log).write_text('[LightHead] TP2 serving timing M=32 route=fast samples=64 graph_gpu=1000\n')
+                else:
+                    self.assertEqual(env['LIGHTHEAD_TP2_SERVING_SHADOW'],'1')
+                    Path(log).write_text('[LightHead] TP2 serving shadow checked=1024 mismatch=0 ref_rank_bad=0 actual_rank_bad=0\n')
+                yield
+            with patch.object(b,'server',fake_server),patch.object(b,'run_client'),patch.object(b,'capture_command',return_value='fake'),patch.object(b.shutil,'which',return_value='vllm'),patch.object(b,'checkpoint_metadata',return_value={'vocab_size':100}):
+                a.tp2_serving_profile=True
+                root=b.run(a)
+                self.assertIn('graph_gpu=1000',(root/'profile.log').read_text())
+                self.assertFalse((root/'summary.csv').exists())
+                a.tp2_serving_profile=False;a.tp2_serving_shadow=True;a.out=Path(d)/'shadow'
+                root=b.run(a)
+                self.assertEqual(b.read(root/'shadow_accuracy.json')['checked_rows'],1024)
+                self.assertTrue(b.read(root/'shadow_accuracy.json')['passed'])
+                self.assertFalse((root/'summary.csv').exists())
+            self.assertEqual(calls,['lighthead','lighthead'])
+            a.tp2_query_mode='direct_fused'
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_QUERY_MODE'],'direct_fused')
+            a.tp2_serving_profile=True
+            with self.assertRaises(ValueError):b.validate(a)
+
     def test_fusion_ablation_and_tp1_profile_env(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)
@@ -88,7 +121,7 @@ class ServerBenchmarkTests(unittest.TestCase):
             self.assertEqual(graphs['cudagraph_mode'],'FULL_AND_PIECEWISE')
             self.assertIn(32,graphs['decode_cudagraph_capture_request_sizes'])
             a.tp=2;a.devices='0,1'
-            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_QUERY_MODE'],'direct_fused')
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_QUERY_MODE'],'direct_fused_global')
             cc=b.client_command(a,32)
             self.assertEqual(cc[cc.index('--num-prompts')+1],'128')
 

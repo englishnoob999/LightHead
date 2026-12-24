@@ -31,16 +31,17 @@ seeds, and effective matmul precision.
 ## Current defaults
 
 Ordinary non-speculative TP2 progressive performance serving enables
-query-local fallback by default. The live query mode is `direct_fused`;
-the fixed-request benchmark/diagnostic default is `direct_fused_global`
-with native seed projection. Both paths require compatible native heads,
+query-local fallback by default. Both dynamic serving and fixed-request
+benchmark/diagnostic use `direct_fused_global` with native seed projection.
+Use `direct_fused` explicitly to disable the shared cutoff.
+Both paths require compatible native heads,
 two ranks and qualified arithmetic. FP16 and experimental BF16 are
 supported on the ordinary progressive route.
 
 | Setting | Runtime default | Benchmark option |
 |---|---|---|
 | `LIGHTHEAD_TP2_QUERY_FALLBACK` | Automatic | `--no-tp2-query-fallback` selects original batch fallback |
-| `LIGHTHEAD_TP2_QUERY_MODE` | `direct_fused` live | `--tp2-query-mode MODE` |
+| `LIGHTHEAD_TP2_QUERY_MODE` | `direct_fused_global` | `--tp2-query-mode MODE` |
 | `LIGHTHEAD_TP2_SEED_MODE` | `native` | `--tp2-seed-mode MODE` |
 | `LIGHTHEAD_TP2_CAPACITY_POLICY` | `reference` | `--tp2-capacity-policy reference` or `adaptive` |
 | `LIGHTHEAD_TP2_CAPACITY` | 0 (automatic) | `--tp2-capacity N` |
@@ -235,7 +236,7 @@ ranks 0 and 1 (C=64). Rank 0 spent ~2.34 ms in the final AllGather
 while rank 1 spent ~16 us. This suggests an arrival imbalance, not a
 2.34 ms intrinsic NCCL transfer.
 
-The fixed-request benchmark mode `direct_fused_global` adds a vector
+The ordinary native-seed mode `direct_fused_global` adds a vector
 FP32 MAX AllReduce on the existing dedicated graph communicator after
 the native seed projection and seed interval, before initial screening.
 All ranks participate unconditionally during warmup, capture, replay,
@@ -250,8 +251,12 @@ send the same fixed-width packet with at least k valid entries. A
 pruned local top-k entry cannot belong to the global top-k under the
 same bound model. The relaxed FP16/tie and sampler limitations of the
 existing direct_fused path remain. This is not a claim of bitwise identity.
-This mode is limited to fixed-request TP2 diagnostics with native seeds.
-Ordinary dynamic serving selects the local `direct_fused` mode.
+For dynamic serving, each query contributes the cutoff for its own staged K.
+The shared vector excludes invalid, bypassed and skipped padded rows.
+The final wire checks real M, seed, position, K, temperature and top-p
+agreement before any sampled result is accepted. Rank disagreement returns
+the stock path on both ranks. The startup graph explicitly replays a
+mismatched-K request to check this invariant.
 
 ### Rank-wise profiles
 

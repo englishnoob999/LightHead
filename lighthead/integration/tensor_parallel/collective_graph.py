@@ -164,4 +164,17 @@ class CollectiveHeadGraph:
                 if ready!=int(not mismatch) or route!=3:
                     raise RuntimeError(f'padded collective check failed {mismatch=}: {(ready,route)}')
             self.actual_m.fill_(self.m)
+        if self.global_threshold and self.dynamic:
+            # Exercise the actual MAX+gather graph even when ranks disagree
+            # about the dynamic top-k. The shared cutoff must never escape
+            # metadata validation and return a sampled result on mismatch.
+            # Use one real row with different *valid* K on each rank.
+            if self.k>1:
+                self.sampler.K.fill_(1+rank)
+                try:
+                    ready,route,_,_=self.replay(True,x,ids,self.seeds,ids,self.pos,force_local=False)
+                    if ready or route!=3:
+                        raise RuntimeError(f'dynamic global cutoff K mismatch accepted: {(ready,route)}')
+                finally:
+                    self.sampler.K.fill_(self.sampler.k)
         self.path.force.zero_();self.enabled.fill_(True);self.path.stats.zero_()

@@ -63,7 +63,7 @@ def tp2_query_defaults(tp, *, performance=True, speculative=False, split_bits=No
             raise ValueError('TP2 query mode requires query fallback')
         return False,None
     if mode is None:
-        mode='direct_fused_global' if diagnostic and seed_mode=='native' else 'direct_fused'
+        mode='direct_fused_global' if seed_mode=='native' else 'direct_fused'
     return True,mode
 
 

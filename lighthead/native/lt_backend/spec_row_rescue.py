@@ -25,9 +25,10 @@ def rescue_sizes(m):
     return [q for q in (4,8,16,32,2,1) if q <= m//2]
 
 
-def qualify_rescue_size(projection, probes,k):
+def qualify_rescue_sizes(projection, probes,k,*,first_only=False):
     """Empirically compare complete top-k support with full-M stock."""
     m=probes[0].shape[0]
+    qualified=[]
     for q in rescue_sizes(m):
         ok=True
         for x in probes:
@@ -40,8 +41,15 @@ def qualify_rescue_size(projection, probes,k):
                 if not topk_equivalent(expected,actual,k):
                     ok=False;break
             if not ok:break
-        if ok:return q
-    return 0
+        if ok:
+            qualified.append(q)
+            if first_only:break
+    return tuple(sorted(qualified))
+
+
+def qualify_rescue_size(projection, probes,k):
+    sizes=qualify_rescue_sizes(projection,probes,k,first_only=True)
+    return sizes[0] if sizes else 0
 
 
 @tr.jit

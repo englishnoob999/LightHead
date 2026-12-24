@@ -110,11 +110,18 @@ def test_tp1_rescore_matrix_dispatch(tmp_path,monkeypatch):
 
 def test_serving_defaults():
     with patch.dict(os.environ, {}, clear=True):
-        assert serving_query_defaults(2)==(True,'direct_fused')
+        assert serving_query_defaults(2)==(True,'direct_fused_global')
         assert serving_query_defaults(2,diagnostic=True)==(True,'direct_fused_global')
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'LIGHTHEAD_CACHE_DIR':d}):
+            from lighthead.integration.public_runtime import options
+            cfg=options(2,4)
+            assert cfg['serving_dynamic'] and cfg['tp2_query_mode']=='direct_fused_global'
+            with patch.dict(os.environ,{'LIGHTHEAD_TP2_QUERY_MODE':'direct_fused'}):
+                assert options(2,4)['tp2_query_mode']=='direct_fused'
         for seed in ('rowwise','rowwise_splitk'):
             with patch.dict(os.environ,{'LIGHTHEAD_TP2_SEED_MODE':seed}):
                 assert serving_query_defaults(2,diagnostic=True)==(True,'direct_fused')
+                assert serving_query_defaults(2)==(True,'direct_fused')
             a=resolve_benchmark_defaults(parser(False).parse_args(['--tp','2','--tp2-seed-mode',seed]))
             assert a.tp2_query_mode=='direct_fused'
         assert serving_query_defaults(1)==(False,None)

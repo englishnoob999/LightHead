@@ -93,6 +93,7 @@ def qualify_distributed_padding_sampling(paths, stock, full_projection, gather, 
     def probe(rows,path):
         dev=path.x.device
         gen=torch.Generator(device=dev).manual_seed(27139+rows)
+        qualified_packet=False
         for scale in (.125,1.):
             real=torch.randn((rows,path.d),device=dev,dtype=path.x.dtype,generator=gen)*scale
             stage_speculative_input(path.x,real)
@@ -111,6 +112,7 @@ def qualify_distributed_padding_sampling(paths, stock, full_projection, gather, 
             # actual-M native support and installed filter on every rank.
             ok=merged is None or validate_sampling_projection(reference,merged,k,support_only=True)
             if agree(ok,dev)!=tp:return False
+            if merged is not None:qualified_packet=True
             if verifiers is not None and path.m in verifiers and compact_dispatch is not None and rows in compact_dispatch:
                 verifier=verifiers[path.m]
                 try:ready=merged is not None and verifier.qualify(packet,reference)
@@ -119,11 +121,15 @@ def qualify_distributed_padding_sampling(paths, stock, full_projection, gather, 
                     print(f"[LightHead] TP2 speculative compact padding M={rows} unavailable: {exc}",flush=True)
                 if agree(ready,dev)!=tp:
                     compact_dispatch.discard(rows)
+        if not qualified_packet:
+            if compact_dispatch is not None:compact_dispatch.discard(rows)
+            return False
         return True
     plan=qualify_speculative_dispatch(paths,padding=padding,probe=probe)
     if padding:
         for path in paths.values():
             path.stats.zero_()
+            if getattr(path,'packet_trace',None) is not None:path.packet_trace.zero_()
             if hasattr(path,"spec_actual_m"):path.spec_actual_m.fill_(path.m)
     return plan
 
@@ -142,6 +148,8 @@ class DistributedStochasticProjection:
         self.verifiers=verifiers or {}
         self.compact_dispatch=set(compact_dispatch or ())
         self.timing=timing
+        import os
+        self.diagnostics=timing or os.getenv('LIGHTHEAD_TP2_SPEC_DIAGNOSTICS')=='1'
         self.dispatch=dispatch_shapes(paths) if dispatch is None else dispatch
 
     def project(self,hidden_states,*,rows=None,runner=None,batch=None):
@@ -169,6 +177,9 @@ class DistributedStochasticProjection:
             packet=path.x.new_full((rows,path.spec_wire_cap+1),-1,dtype=torch.int64)
         self.counts['spec_sampling_attempted_steps']+=1
         self.counts['spec_sampling_attempted_rows']+=rows
+        base=f'spec_sampling_m{rows}_'
+        self.counts[base+'attempted_rows']+=rows
+        if not replayed:self.counts[base+'local_replay_skipped_rows']+=rows
         if sample_timing:events[1].record()
         gathered=self.gather(packet,dim=-1)
         if sample_timing:events[2].record()
@@ -180,12 +191,20 @@ class DistributedStochasticProjection:
             merged=DistributedCompactOutput(verifier,rows,gathered)
             self.counts['spec_sampling_compact_rows']+=direct
             self.counts['spec_sampling_sampler_rescue_rows']+=rescue
-        elif status==0:
-            merged=None
+            self.counts[base+'compact_rows']+=direct
+            self.counts[base+'sampler_rescue_rows']+=rescue
         else:
+            # Independent validation of byte-identical sharded packets.
+            # A compact verifier failure cannot justify stock if the
+            # gathered packet still certifies complete local top-k support.
             merged=merge_candidates(gathered,self.vocab,self.padded_shard,self.tp,
                                     self.sampling_k,path.spec_wire_cap)
-            if merged is not None:self.counts['spec_sampling_native_rows']+=rows
+            if status==0:self.counts[base+'compact_rejected_rows']+=rows
+            if status==2:self.counts[base+'compact_native_rows']+=rows
+            if merged is not None:
+                self.counts['spec_sampling_native_rows']+=rows
+                self.counts[base+'native_packet_rows']+=rows
+                if status==0:self.counts[base+'compact_rejected_valid_packet_rows']+=rows
         if sample_timing:
             events[3].record();events[3].synchronize()
             local,gather_us,verify=(a.elapsed_time(b)*1000 for a,b in zip(events,events[1:]))
@@ -199,6 +218,25 @@ class DistributedStochasticProjection:
         if merged is None:
             self.counts['spec_sampling_fallback_steps']+=1
             self.counts['spec_sampling_fallback_rows']+=rows
+            self.counts[base+'stock_rows']+=rows
+            # Diagnostic synchronization is deliberately sampled unless
+            # explicitly requested. Do not add a GPU wait on every fallback.
+            first_shape=self.counts[base+'stock_rows']==rows
+            if self.diagnostics or first_shape or self.counts['spec_sampling_attempted_steps']%64==0:
+                self.counts[base+'diagnostic_stock_rows']+=rows
+                statuses=gathered[:,::path.spec_wire_cap+1]
+                bad=(statuses!=1)
+                per_rank=bad.sum(0).tolist()
+                invalid=int(bad.any(1).sum().item())
+                self.counts[base+'invalid_sender_rows']+=invalid
+                for rank,bad_rows in enumerate(per_rank):
+                    self.counts[base+f'rank{rank}_invalid_sender_rows']+=int(bad_rows)
+                if not invalid:self.counts[base+'malformed_payload_rows']+=rows
+                if path.rank==0 and self.counts[base+'stock_rows']==rows:
+                    print(f'[LightHead] TP{self.tp} spec fallback M={rows} Q={path.m} status={status} '
+                          f'local_path={type(path).__name__} invalid_rows={invalid}/{rows} '
+                          f'per_rank_invalid={per_rank} local_replayed={replayed} '
+                          f'force={bool(path.force.item()) if hasattr(path,"force") else None}',flush=True)
             if self.counts['spec_sampling_fallback_steps']==1 and path.rank==0:
                 print(f'[LightHead] TP{self.tp} speculative target_sampling collective fallback M={path.m}',flush=True)
             self.report(path,rows)
@@ -221,3 +259,22 @@ class DistributedStochasticProjection:
             print(f'[LightHead] TP{self.tp} spec routes M={rows} steps={steps} attempted={c["spec_sampling_attempted_rows"]} '
                   f'compact={c["spec_sampling_compact_rows"]} sampler_rescue={c["spec_sampling_sampler_rescue_rows"]} '
                   f'native_packet={c["spec_sampling_native_rows"]} stock={c["spec_sampling_fallback_rows"]}',flush=True)
+            base=f'spec_sampling_m{rows}_'
+            print(f'[LightHead] TP{self.tp} spec packet M={rows} Q={path.m} path={type(path).__name__} '
+                  f'attempted={c[base+"attempted_rows"]} stock={c[base+"stock_rows"]} '
+                  f'diagnostic_stock_rows={c[base+"diagnostic_stock_rows"]} sampled_invalid_sender_rows={c[base+"invalid_sender_rows"]} '
+                  f'compact_rejected={c[base+"compact_rejected_rows"]} '
+                  f'compact_rejected_valid={c[base+"compact_rejected_valid_packet_rows"]} '
+                  f'sampled_malformed={c[base+"malformed_payload_rows"]}',flush=True)
+        last=getattr(path,'rescue_state',None)
+        if last is not None and (steps==1 or steps%64==0):
+            v=last.tolist()
+            print(f'[LightHead] TP{self.tp} spec local rescue rank={path.rank} M={rows} Q={path.m} '
+                  f'unresolved={v[0]} bucket={v[1]} full_rows={v[2]}',flush=True)
+        trace=getattr(path,'packet_trace',None)
+        if trace is not None and (steps==1 or steps%64==0):
+            v=trace.tolist();q=path.rescue_sizes
+            print(f'[LightHead] TP{self.tp} spec local packet rank={path.rank} Q={path.m} '
+                  f'direct={v[0]} after_union={v[1]} unresolved_before_bucket={v[2]} '
+                  f'buckets={dict(zip(q,v[3:3+len(q)]))} full_steps={v[-3]} '
+                  f'full_rows={v[-2]} final_invalid={v[-1]}',flush=True)

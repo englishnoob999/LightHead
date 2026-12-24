@@ -1,21 +1,24 @@
-"""Opt-in TP2 global lower cutoff and profile-only candidate counts."""
+"""TP2 shared query lower cutoff and profile-only candidate counts."""
 import torch
 import torch.distributed as dist
 import triton as tr
 import triton.language as tl
 
 
-def share_cutoff(t,bad,force,group):
+def share_cutoff(t,bad,force,group,actual_m=None):
     """Max of valid rank-local kth lower bounds, query by query.
 
     The global kth logit is no smaller than either rank-local kth logit.
     Keep all seeds; only nonseed candidates with upper < cutoff are pruned.
     Nonfinite or failed local bounds cannot contribute. Force/bypass still
     enters the exact same collective, with -inf as its contribution.
-    The caller must use identical rows and K on both ranks.
+    Each real row can have its own K. The sync wire verifies that its
+    metadata agrees on both ranks before any sampled result is accepted.
+    A skipped padded row must not contribute or consume a cutoff.
     """
     if group is None:raise RuntimeError('global cutoff requires composite NCCL graph')
     good=(bad==0)&torch.isfinite(t)&~force
+    if actual_m is not None:good &= torch.arange(t.numel(),device=t.device)<actual_m
     peer=torch.where(good,t,-float('inf')).contiguous()
     dist.all_reduce(peer,op=dist.ReduceOp.MAX,group=group)
     t.copy_(torch.where(good,torch.maximum(t,peer),t))

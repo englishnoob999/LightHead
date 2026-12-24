@@ -91,6 +91,8 @@ class StochasticPackets(unittest.TestCase):
         self.assertTrue((gather.call_args.args[0]==-1).all())
         self.assertEqual(projection.counts['spec_sampling_accelerated_rows'],3)
         self.assertEqual(projection.counts['spec_sampling_fallback_rows'],3)
+        self.assertEqual(projection.counts['spec_sampling_m3_rank0_invalid_sender_rows'],3)
+        self.assertEqual(projection.counts['spec_sampling_m3_rank1_invalid_sender_rows'],0)
 
 
     def test_compact_result_and_native_routing(self):
@@ -106,12 +108,74 @@ class StochasticPackets(unittest.TestCase):
         self.assertIsInstance(out,DistributedCompactOutput)
         self.assertIs(out.verifier,v)
         self.check_support(reference,proj.project(x,runner=NS(),batch=NS()),2)
-        self.assertIsNone(proj.project(x,runner=NS(),batch=NS()))
+        # A compact status=0 is not authoritative: independently validate
+        # complete bytes and preserve native rejection on the sparse packet.
+        self.check_support(reference,proj.project(x,runner=NS(),batch=NS()),2)
         self.assertEqual(count['spec_sampling_compact_rows'],2)
         self.assertEqual(count['spec_sampling_sampler_rescue_rows'],1)
-        self.assertEqual(count['spec_sampling_native_rows'],3)
-        self.assertEqual(count['spec_sampling_fallback_rows'],3)
+        self.assertEqual(count['spec_sampling_native_rows'],6)
+        self.assertEqual(count['spec_sampling_fallback_rows'],0)
+        self.assertEqual(count['spec_sampling_m3_compact_rejected_valid_packet_rows'],3)
         self.assertEqual(count['spec_sampling_attempted_rows'],9)
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(),'requires CUDA')
+    def test_cuda_large_m_local_dense_bucket_and_full_rescue(self):
+        import triton as tr
+        from .speculative_local import _plan_dense_buckets,_plan_full,_finish_dense_packet
+        from lighthead.integration.graph_runtime.conditional import capture_if
+        dev='cuda';m=64;n=96;w=64;k=20;qs=(4,8,16,32)
+        dev='cuda'
+        logits=torch.arange(n,device=dev,dtype=torch.float16)[None,:].repeat(m,1)
+        keys=torch.arange(n,device=dev,dtype=torch.int32)[None,:].expand(m,-1).contiguous()
+        route=torch.ones((),device=dev,dtype=torch.int32)
+        expected=pack_candidates(keys,logits.float(),route,n,0,n,k,w)
+        # Make one actual row's cutoff exceed the wire capacity. Rescue must
+        # leave its sentinel in place (never truncate equal cutoff logits).
+        logits[-1].zero_()
+        packet=expected.clone()
+        rows=torch.empty(m,device=dev,dtype=torch.int64)
+        original=torch.arange(m,device=dev,dtype=torch.int64)
+        count=torch.empty((),device=dev,dtype=torch.int32)
+        actual=torch.full((),m,device=dev,dtype=torch.int32)
+        force=torch.zeros((),device=dev,dtype=torch.bool)
+        flags=torch.empty(len(qs),device=dev,dtype=torch.bool)
+        full=torch.empty((),device=dev,dtype=torch.bool)
+        last=torch.zeros(3,device=dev,dtype=torch.int32)
+        def execute(if_body):
+            _plan_dense_buckets[(1,)](packet,force,rows,count,flags,actual,None,last,m,w,qs,m,num_warps=1)
+            for j,q in enumerate(qs):
+                def body(j=j,q=q):
+                    vals,idx=logits[rows[:q]].topk(w+1,dim=1)
+                    finite=torch.ones(q,device=dev,dtype=torch.bool)
+                    _finish_dense_packet[(q,)](idx,vals,finite,rows,count,flags[j],packet,n,0,n,k,w,w+1,tr.next_power_of_2(w+1),num_warps=4)
+                if_body(flags[j],body)
+            _plan_full[(1,)](packet,force,actual,full,count,None,last,m,w,3+len(qs),m,num_warps=1)
+            def body():
+                vals,idx=logits.topk(w+1,dim=1)
+                finite=torch.ones(m,device=dev,dtype=torch.bool)
+                _finish_dense_packet[(m,)](idx,vals,finite,original,count,full,packet,n,0,n,k,w,w+1,tr.next_power_of_2(w+1),num_warps=4)
+            if_body(full,body)
+        side=torch.cuda.Stream();side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):execute(lambda f,b:b())
+        torch.cuda.current_stream().wait_stream(side);torch.cuda.synchronize()
+        g=torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):execute(lambda f,b:capture_if(g,f,b))
+        for missing,bucket in ((0,0),(1,4),(7,8),(15,16),(31,32),(40,0)):
+            packet.copy_(expected);packet[:missing,0].zero_()
+            g.replay()
+            self.assertTrue(torch.equal(packet,expected))
+            self.assertEqual(last.tolist(),[missing,bucket,missing if missing>32 else 0])
+        packet.copy_(expected);packet[-1,0].zero_()
+        g.replay()
+        self.assertEqual(packet[-1,0].item(),0)
+        self.assertTrue(torch.equal(packet[:-1],expected[:-1]))
+        # Padded inactive rows are never projected or declared missing.
+        actual.fill_(m-1);packet.copy_(expected);packet[-1,0].zero_()
+        g.replay()
+        self.assertEqual(last.tolist(),[0,0,0])
+        self.assertEqual(packet[-1,0].item(),0)
+        force.fill_(True);packet[:10,0].zero_();g.replay()
+        self.assertTrue((packet[:10,0]==0).all())
 
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(),'requires CUDA')
     def test_cuda_fused_packer_and_compact_verifier(self):

@@ -80,15 +80,20 @@ def install(runtime_config):
     issue=runner_api_issue(GPUModelRunner,mod.Sampler)
     if issue:raise RuntimeError(f'LightHead incompatible vLLM {vllm.__version__}: {issue}')
     if not dynamic:configure_reference_sampler()
-    profile=bool(cfg.get('profile',False))
+    serving_timing=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_PROFILE')=='1')
+    serving_shadow=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_SHADOW')=='1')
+    serving_diag=bool(dynamic and not cfg.get('speculative_runtime') and
+        (serving_timing or serving_shadow or os.getenv('LIGHTHEAD_TP2_SERVING_DIAGNOSTICS')=='1'))
+    profile=bool(cfg.get('profile',False)) or serving_timing
     query_fallback=bool(cfg.get('tp2_query_fallback',False))
     skip_padding_rows=bool(pad_m and query_fallback and cfg.get('skip_padding_rows',True))
-    query_mode=cfg.get('tp2_query_mode','direct_fused' if query_fallback else None)
     seed_mode=cfg.get('tp2_seed_mode','native')
+    from lighthead.integration.defaults import tp2_query_defaults
+    _,query_mode=tp2_query_defaults(2,fallback=query_fallback,mode=cfg.get('tp2_query_mode'),seed_mode=seed_mode)
     query_shadow=bool(cfg.get('tp2_query_shadow',False))
     if seed_mode!='native' and (not query_fallback or seed_mode not in ('rowwise','rowwise_splitk')):raise ValueError('rowwise seed requires optimized query path')
     global_threshold=query_mode=='direct_fused_global'
-    if global_threshold and (not query_fallback or dynamic or seed_mode!='native'):raise ValueError('global threshold requires fixed native-seed collective graph')
+    if global_threshold and (not query_fallback or seed_mode!='native'):raise ValueError('global threshold requires native-seed collective graph')
     if query_shadow and (not query_fallback or dynamic or profile):raise ValueError('query shadow requires fixed diagnostic query route')
     if query_fallback and cfg['variant'] not in ('progressive_int5','progressive_int6','progressive_int7'):
         raise ValueError('query fallback requires public three-stage progressive INT5/6/7 full_gather_graph speed mode')
@@ -379,16 +384,17 @@ def install(runtime_config):
                 # for retained logits in addition to the Native descriptor test.
                 policy='interval' if seed_rows is not None else cfg['policy']
                 if spec_k is not None:
-                    from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection
+                    from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection,topk_equivalent
                     def make_local(optimized):
                         if optimized:
                             from .speculative_local import StochasticLocalPath
-                            from lighthead.native.lt_backend.spec_row_rescue import qualify_rescue_size
-                            rescue=qualify_rescue_size(lambda a:stock(a)[:,:s].contiguous(),
-                                (x,test),spec_k)
+                            from lighthead.native.lt_backend.spec_row_rescue import qualify_rescue_sizes
+                            rescue=qualify_rescue_sizes(lambda a:stock(a)[:,:s].contiguous(),
+                                (x,test,probe),spec_k)
+                            rescue=tuple(q for q in rescue if q>=4) or rescue
                             return StochasticLocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],
                                 stock,policy,rank=rank,seed_rows=seed_rows,spec_vocab_start=start,
-                                spec_vocab=n,rescue_q=rescue)
+                                spec_vocab=n,rescue_sizes=rescue,direct=optimized!='union')
                         return LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
                             policy,rank=rank,dynamic=True,seed_rows=seed_rows,
                             spec_vocab_start=start,spec_vocab=n)
@@ -397,7 +403,7 @@ def install(runtime_config):
                     optimized=spec_fast and m>=16
                     # All ranks follow the same ordered probes and vote before
                     # replacing an optimized path with the legacy Native union.
-                    for attempt in ((True,False) if optimized else (False,)):
+                    for attempt in ((True,'union',False) if optimized else (False,)):
                         problem=None
                         try:path=make_local(attempt)
                         except Exception as exc:problem=str(exc);path=None
@@ -408,24 +414,42 @@ def install(runtime_config):
                             continue
                         path.force.fill_(rank==0)
                         try:
-                            forced=merge_candidates(tensor_model_parallel_all_gather(path.run(test),dim=-1),
-                                                    n,stride,tp,spec_k,path.spec_wire_cap)
+                            forced_packet=tensor_model_parallel_all_gather(path.run(test),dim=-1)
+                            forced=merge_candidates(forced_packet,n,stride,tp,spec_k,path.spec_wire_cap)
+                            forced_ok=forced is None and bool((forced_packet[:,0]!=1).all().item())
                         finally:path.force.zero_()
                         packet=tensor_model_parallel_all_gather(path.run(test),dim=-1).clone()
                         sparse=merge_candidates(packet,n,stride,tp,spec_k,path.spec_wire_cap)
+                        rescue1=path.rescue_state.tolist() if hasattr(path,"rescue_state") else None
                         packet2=tensor_model_parallel_all_gather(path.run(probe),dim=-1)
                         sparse2=merge_candidates(packet2,n,stride,tp,spec_k,path.spec_wire_cap)
-                        correct=(forced is None and
-                            (sparse is None or validate_sampling_projection(reference,sparse,spec_k,support_only=True)) and
-                            (sparse2 is None or validate_sampling_projection(ref2,sparse2,spec_k,support_only=True)))
-                        if attempt:correct=correct and (sparse is not None or sparse2 is not None)
+                        rescue2=path.rescue_state.tolist() if hasattr(path,"rescue_state") else None
+                        valid1=sparse is not None and validate_sampling_projection(reference,sparse,spec_k,support_only=True)
+                        valid2=sparse2 is not None and validate_sampling_projection(ref2,sparse2,spec_k,support_only=True)
+                        # A sentinel is a safe fallback but is not qualification
+                        # evidence. Do not report a legacy shape that never
+                        # produced a complete packet as accelerated/ready.
+                        correct=(forced_ok and
+                            (sparse is None or valid1) and
+                            (sparse2 is None or valid2) and (valid1 or valid2))
                         accepted=agree(correct,w.device)==tp
+                        if not accepted or m>=64:
+                            def detail(pk,sp,ok,ref):
+                                invalid=(pk[:,::path.spec_wire_cap+1]!=1).sum(0).tolist()
+                                return (f'invalid_sender={invalid}' if sp is None else
+                                        'support/filter match' if ok else
+                                        'native filter mismatch' if topk_equivalent(ref,sp,spec_k) else 'support/values mismatch')
+                            print(f'[LightHead] TP2 speculative qualification M={m} rank={rank} route={attempt} '
+                                  f'accepted={accepted} force_rejected={forced_ok} probe1={detail(packet,sparse,valid1,reference)} '
+                                  f'probe2={detail(packet2,sparse2,valid2,ref2)} rescue1={rescue1} rescue2={rescue2}',flush=True)
                         if accepted:
                             if attempt:
-                                spec_direct_shapes.append(m);spec_rescue_shapes[m]=path.rescue_q
+                                if attempt is True:spec_direct_shapes.append(m)
+                                spec_rescue_shapes[m]=path.rescue_sizes
+                                if path.packet_trace is not None:path.packet_trace.zero_()
                             break
                         del path
-                        if attempt:print(f'[LightHead] TP2 speculative M={m} row-local qualification failed; trying Native union',flush=True)
+                        if attempt:print(f'[LightHead] TP2 speculative M={m} row-local {attempt} qualification failed; trying next route',flush=True)
                     if not accepted:
                         b.close();missing.append(m);continue
                     if spec_compact and (sparse is not None or sparse2 is not None):
@@ -466,6 +490,16 @@ def install(runtime_config):
             else:
                 path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,cfg['policy'],rank=rank,graph=False,dynamic=dynamic)
             sampler=DeferredSampler(m,n,path.packet_cap,w.device,opt['k'],opt['p'],opt['temperature'],self.sampler.use_fp64_gumbel,sync_rows=m,graph=False,sync_allow_pad=True,dynamic=dynamic,query_fallback=query_fallback,dtype=w.dtype,softcap=softcap)
+            if query_fallback and dynamic:
+                # A tie contract is a graph constant; negotiate it before
+                # capture so neither rank can sample a different support.
+                vote=torch.tensor([sampler.native_tie_policy],device=w.device,dtype=torch.int32)
+                peers=[torch.empty_like(vote) for _ in range(tp)]
+                dist.all_gather(peers,vote,group=get_tp_group().device_group)
+                policies=[int(p.item()) for p in peers]
+                sampler.native_tie_policy=policies[0] if len(set(policies))==1 else 2
+                if m==shape_ms[0] or len(set(policies))!=1:
+                    print(f'[LightHead] TP2 native sampler tie policy={sampler.native_tie_policy} M={m}',flush=True)
             samplers[m]=sampler
             can_pad=pad_m and m>1 and m-1 not in paths
             collective=CollectiveHeadGraph(path,sampler,state['graph_group'],profile=profile,padding=can_pad,skip_padding_rows=skip_padding_rows and can_pad)
@@ -486,7 +520,7 @@ def install(runtime_config):
                 verification=DistributedStochasticProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,
                     n,stride,tp,self.speculator,spec_k,dispatch=spec_dispatch,verifiers=spec_verifiers,
                     compact_dispatch=compact_dispatch,timing=os.getenv('LIGHTHEAD_TP2_SPEC_TIMING')=='1')
-                print(f'[LightHead] TP2 speculative target_sampling row-local M={spec_direct_shapes}; local rescue Q={spec_rescue_shapes}; compact M={sorted(spec_verifiers)}; compact actual M={sorted(compact_dispatch)}',flush=True)
+                print(f'[LightHead] TP2 speculative target_sampling row-local M={sorted(spec_rescue_shapes)}; direct M={spec_direct_shapes}; local rescue Q={spec_rescue_shapes}; compact M={sorted(spec_verifiers)}; compact actual M={sorted(compact_dispatch)}',flush=True)
                 role='target_sampling'
             else:
                 spec_dispatch=qualify_distributed_padding(paths,stock,self.model_state.compute_sample_logits,
@@ -526,6 +560,9 @@ def install(runtime_config):
         state['m']=state['policy'].update(a[0] if a else kw['scheduler_output']) if (not dynamic or profile) and self is state['runner'] and (mode!='stock' or profile) else 0
         try:return old_execute(self,*a,**kw)
         except BaseException:state['m']=0;raise
+    def serving_report(m):
+        from .serving_diagnostics import report
+        report(state,m,timing=serving_timing)
     @functools.wraps(old_runner)
     @torch.inference_mode()
     def runner(self,hidden_states,input_batch,grammar_output):
@@ -583,11 +620,14 @@ def install(runtime_config):
             return old_runner(self,hidden_states,ib,grammar_output)
         if cfg.get('speculative_runtime'):
             return old_runner(self,hidden_states,ib,grammar_output)
+        if serving_diag:
+            state['counts'][f'serving_seen_m{m}']+=1
         bucket=state['dispatch'].get(m);p=state['paths'].get(bucket);h=hidden_states;s=self.sampler
         # Sampling rows before vLLM's batch sharder are replicated across TP ranks.
         # Path availability was negotiated at startup.
         if dynamic and p is None:
             state['counts'][f'bypass_m{m}']+=1
+            if serving_diag:serving_report(m)
             return old_runner(self,h,ib,grammar_output)
         inds=ib.logits_indices;mapping=ib.expanded_idx_mapping;seeds=s.sampling_states.seeds.gpu;positions=ib.positions
         eligible=(p is not None and bool(s.use_fp64_gumbel)==state['samplers'][bucket].fp64 and allowed(s,ib,grammar_output,self,opt,mod.Sampler,m,(p.seed_count if query_fallback else p.cap) if dynamic else None) and h.ndim==2 and h.shape[-1]==p.d and h.dtype==p.x.dtype and h.device==p.x.device and inds.numel()==m and mapping.numel()==m and h.is_contiguous() and all(z.ndim==1 and z.is_contiguous() and z.device==h.device and z.dtype in (torch.int32,torch.int64) for z in (inds,mapping,seeds,positions)))
@@ -604,6 +644,9 @@ def install(runtime_config):
                 _,rescued,dense,_=collective.last_row_counts
                 profile_route='query_dense' if dense else 'query_sparse_rescue' if rescued else 0
             add_sample(state,m,collective.last_profile,profile_route)
+        if serving_timing and not ready:
+            from .profiling import add_sample
+            add_sample(state,m,collective.last_profile,'bypass')
         state['counts']['head_graph_replays']+=1
         state['counts']['wire_collectives']+=1
         if global_threshold:state['counts']['threshold_collectives']+=1
@@ -615,10 +658,11 @@ def install(runtime_config):
         if not ready:
             state['counts']['bypass']+=1;state['counts'][f'bypass_m{m}']+=1
             if mixed:state['counts'][f'mixed_prefill_bypass_m{m}']+=1
+            if serving_diag:serving_report(m)
             return old_runner(self,hidden_states,ib,grammar_output)
         fallback=route!=0
         sparse_ranks=2 if not fallback else 0;cert_votes=2 if not fallback else 0;native_votes=0
-        pos=positions[inds] if fallback or query_shadow else None
+        pos=positions[inds] if fallback or query_shadow or serving_shadow else None
         stats=state['shapes'].setdefault(str(m),dict(global_fast=0,global_fallback=0,sparse=0,both_sparse_global_fast=0,union_sum=0,union_max=0))
         if mode=='speed':
             stats['local_steps']=stats.get('local_steps',0)+1;stats['sparse']+=int(local_sparse==1)
@@ -630,7 +674,7 @@ def install(runtime_config):
             state['counts'][f'padded_steps_m{m}']+=1
             state['counts'][f'padding_rows_m{m}']+=bucket-m
             if skip_padding_rows:state['counts'][f'skipped_padding_rows_m{m}']+=bucket-m
-        args=(ib.expanded_idx_mapping,ib.idx_mapping,ib.idx_mapping_np,pos,ib.input_ids[inds],ib.expanded_local_pos,ib.seq_lens_cpu_upper_bound.numpy()) if fallback or query_shadow else None
+        args=(ib.expanded_idx_mapping,ib.idx_mapping,ib.idx_mapping_np,pos,ib.input_ids[inds],ib.expanded_local_pos,ib.seq_lens_cpu_upper_bound.numpy()) if fallback or query_shadow or serving_shadow else None
         ref=None;filtered=None
         name=f'timed_sampler_route{route}';stats[name]=stats.get(name,0)+1
         if fallback:
@@ -652,6 +696,14 @@ def install(runtime_config):
                 ('compact_sampler_rescue_rows',0 if fallback else sampler_retry)):
                 stats[key]=stats.get(key,0)+value
         if dynamic and fallback:
+            if serving_timing:
+                from .profiling import begin_fallback,end_fallback
+                timer=begin_fallback()
+                result=old_runner(self,hidden_states,ib,grammar_output)
+                end_fallback(state,m,timer)
+                if serving_diag:serving_report(m)
+                return result
+            if serving_diag:serving_report(m)
             return old_runner(self,hidden_states,ib,grammar_output)
         if profile and mode=='speed' and fallback:
             from .profiling import begin_fallback
@@ -693,6 +745,31 @@ def install(runtime_config):
             audit_state={key:p.state[key][:m] for key in ('mask','bad','threshold')}
             audit=audit_packet(ref,raw_packet,sampler.keys[:m],opt['k'],p.packet_cap,state['rank'],audit_state,get_tp_group().device_group,raw_ref=raw_ref,softcap=softcap)
             merge_stats(stats,audit)
+        if serving_shadow and not fallback:
+            # Compare the same selected hidden rows and actual request
+            # metadata against the installed native sampler on both ranks.
+            # No fixed-reference sampler or offline diagnostics override.
+            ref=self.model_state.compute_sample_logits(x)
+            ref_token,_=old_sample(s,ref.clone(),*args,return_logprobs=False)
+            actual=token.reshape(-1).long();native_token=ref_token.reshape(-1).long()
+            vote=torch.stack((actual,native_token))
+            peers=[torch.empty_like(vote) for _ in range(2)]
+            dist.all_gather(peers,vote,group=get_tp_group().device_group)
+            a,b=peers
+            ref_bad=a[1]!=b[1];actual_bad=a[0]!=b[0]
+            diff=(a[0]!=a[1])|(b[0]!=b[1])|ref_bad|actual_bad
+            mismatch,ref_rank_bad,actual_rank_bad=torch.stack((diff.sum(),ref_bad.sum(),actual_bad.sum())).tolist()
+            for key,value in (('serving_shadow_checked_rows',m),('serving_shadow_mismatch_rows',mismatch),
+                              ('serving_shadow_ref_rank_bad',ref_rank_bad),('serving_shadow_actual_rank_bad',actual_rank_bad)):
+                state['counts'][key]+=value
+            state['counts']['serving_shadow_steps']+=1
+            c=state['counts']
+            if state['rank']==0 and (c['serving_shadow_steps']==1 or c['serving_shadow_steps']%32==0 or mismatch):
+                print(f'[LightHead] TP2 serving shadow checked={c["serving_shadow_checked_rows"]} '
+                      f'mismatch={c["serving_shadow_mismatch_rows"]} '
+                      f'ref_rank_bad={c["serving_shadow_ref_rank_bad"]} actual_rank_bad={c["serving_shadow_actual_rank_bad"]}',flush=True)
+            if mismatch:token=ref_token
+        if serving_diag:serving_report(m)
         # No diagnostics I/O or extra counter reads on the timed path.
         num_sampled,num_rejected=get_num_sampled_and_rejected(ib.seq_lens.new_ones(ib.num_reqs),ib.seq_lens,ib.cu_num_logits,ib.idx_mapping,s.req_states.prefill_len.gpu)
         result=SamplerOutput(sampled_token_ids=token.view(-1,1),logprobs_tensors=None,num_nans=None,num_sampled=num_sampled,num_rejected=num_rejected,sampling_mask_tensors=None)

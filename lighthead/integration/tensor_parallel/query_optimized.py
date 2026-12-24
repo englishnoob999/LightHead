@@ -149,8 +149,8 @@ class OptimizedQueryFallbackPath(LocalPath):
         self.seed_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(3)] if profile else None
         self.query_mode=query_mode
         self.global_threshold=query_mode=='direct_fused_global'
-        if self.global_threshold and (self.dynamic or seed_mode!='native'):
-            raise ValueError('global threshold currently requires fixed requests and native seed')
+        if self.global_threshold and seed_mode!='native':
+            raise ValueError('global threshold requires native seed projection')
         self.threshold_group=None
         self.head_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if profile else None
         self.no_union_count=torch.full((1,),-1,device=self.x.device,dtype=torch.int32)
@@ -167,7 +167,7 @@ class OptimizedQueryFallbackPath(LocalPath):
         # Called only in the unconditional portion of the composite graph,
         # never inside a CUDA IF or a rank-dependent predicate.
         from .global_threshold import share_cutoff
-        share_cutoff(t,bad,self.force,self.threshold_group)
+        share_cutoff(t,bad,self.force,self.threshold_group,actual_m=self.actual_m)
 
     def execute(self,if_body,warm=False):
         h,x,m,n=self.head,self.x,self.m,self.n

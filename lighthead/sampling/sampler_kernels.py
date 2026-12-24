@@ -51,6 +51,8 @@ def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl
                         tie_ok=(need>=1)&(tie_limit<N)&(tl.sum(keep.to(tl.int32),0)==k)
                         s=tl.sort(tl.where(keep,x,-float('inf')),descending=False)
                         active=(s>=kth)&(tl.abs(s)<float('inf'))
+                    else:
+                        tie_limit=tl.max(tl.where(valid&(x==kth),keys,-1),0)
                 elif TOPK_TIE_POLICY==2:
                     # Unknown backend's tie semantics: use upstream only on
                     # rows whose Kth tie would actually have to be split.
@@ -86,7 +88,7 @@ def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl
         if TopKTieLimit is not None:tl.store(TopKTieLimit+row,N)
 
 @tr.jit
-def sample_rows(V,Keys,Threshold,Good,Mapping,Seeds,Pos,Out,M:tl.constexpr,N:tl.constexpr,B:tl.constexpr,FP64:tl.constexpr,TempPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None,DirectDone=None):
+def sample_rows(V,Keys,Threshold,Good,Mapping,Seeds,Pos,Out,M:tl.constexpr,N:tl.constexpr,B:tl.constexpr,FP64:tl.constexpr,TempPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None,DirectDone=None,TopKThreshold=None,TopKTieLimit=None):
     row=tl.program_id(0)
     row_active=True
     if ActualM is not None:row_active=row<tl.load(ActualM)
@@ -101,6 +103,9 @@ def sample_rows(V,Keys,Threshold,Good,Mapping,Seeds,Pos,Out,M:tl.constexpr,N:tl.
             slots=(order&0xffffffff).to(tl.int32); ids=(order>>32).to(tl.int32)
             x=tl.load(V+slots,slots<M,-float('inf')).to(tl.float32)
             mask=(ids<N)&(x>=tl.load(Threshold))&(tl.abs(x)<float('inf'))
+            if TopKThreshold is not None:
+                kth=tl.load(TopKThreshold+row);tie_limit=tl.load(TopKTieLimit+row)
+                mask=mask&((x>kth)|((x==kth)&(ids<=tie_limit)))
             req=tl.load(Mapping);seed=tl.load(Seeds+req);pos=tl.load(Pos)
             # Call the upstream JIT helper itself, not a new PRNG or reimplementation.
             if DYNAMIC:

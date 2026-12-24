@@ -24,6 +24,28 @@ def test_global_cutoff_preserves_global_k_with_local_packet_width():
             assert sorted(packets,key=lambda p:(-p[0],p[1]))[:k]==expected
 
 
+def test_global_cutoff_vector_with_independent_dynamic_k():
+    rng=random.Random(4096)
+    ks=(1,2,7,20,32)
+    for _ in range(100):
+        for row,k in enumerate(ks):
+            shards=[[rng.randrange(-50,51)+shift*(row+1) for _ in range(128)] for shift in (0,-20)]
+            seeds=[set(rng.sample(range(128),32)) for _ in shards]
+            lower=[[v-rng.randrange(10) for v in shard] for shard in shards]
+            upper=[[v+rng.randrange(10) for v in shard] for shard in shards]
+            local=[sorted((lower[r][i] for i in seeds[r]),reverse=True)[k-1] for r in range(2)]
+            cutoff=max(local)
+            expected=sorted([(v,r*128+i) for r,shard in enumerate(shards) for i,v in enumerate(shard)],
+                            key=lambda p:(-p[0],p[1]))[:k]
+            assert cutoff<=expected[-1][0]
+            packet=[]
+            for r,shard in enumerate(shards):
+                keep=[(v,r*128+i) for i,v in enumerate(shard) if i in seeds[r] or upper[r][i]>=cutoff]
+                assert len(keep)>=k
+                packet+=sorted(keep,key=lambda p:(-p[0],p[1]))[:32]
+            assert sorted(packet,key=lambda p:(-p[0],p[1]))[:k]==expected
+
+
 def test_cutoff_masks_invalid_and_bypass(monkeypatch):
     torch=pytest.importorskip('torch')
     pytest.importorskip('triton')
@@ -41,6 +63,10 @@ def test_cutoff_masks_invalid_and_bypass(monkeypatch):
     g.share_cutoff(t,bad,torch.tensor(True),object())
     assert t.tolist()==[1.,2.,3.,4.]
     assert out[1].tolist()==[-float('inf')]*4
+    t=torch.tensor([1.,2.,3.,4.]);bad=torch.zeros(4,dtype=torch.int32)
+    g.share_cutoff(t,bad,torch.tensor(False),object(),actual_m=torch.tensor(2))
+    assert out[2].tolist()==[1.,2.,-float('inf'),-float('inf')]
+    assert t.tolist()==[5.,8.,3.,4.]
 
 
 def test_gpu_candidate_summary():
