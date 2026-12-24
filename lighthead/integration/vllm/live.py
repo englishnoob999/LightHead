@@ -507,7 +507,7 @@ def install(runtime_config):
                 print(f'[LightHead] Stock only: BF16 metadata rejected: {e}',flush=True);return None
             raise
         h.sample_k=opt['k'];h.softcap=softcap;h.configure_initial_norms(not full_audit);del asset
-        from lighthead.native.lt_backend.seed_policy import performance_seed_mode,resolve_seed_mode
+        from lighthead.native.lt_backend.seed_policy import performance_seed_mode,resolve_seed_mode,directed_seed_tile
         # The legacy explicit direct-fused rescore consumes point seed logits.
         # Native union and interval/compact speculative consumers do not.
         h.performance_seed_mode=performance_seed_mode(enabled=mode=='speed'
@@ -594,6 +594,7 @@ def install(runtime_config):
             ) if dynamic else {}
             if initial_token_requested and not greedy_logits and m>=initial_token_min_m:
                 path_options['initial_token_diagnostic']=True
+                path_options['initial_token_tile']=int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_TILE','0'))
             if pad_m and not greedy_logits:
                 path_options['padding']=True
                 if skip_padding_rows and m>1 and m-1 not in paths:path_options['skip_padding_rows']=True
@@ -603,6 +604,7 @@ def install(runtime_config):
                     fp16=w.dtype==torch.float16,softcap=softcap is not None,signature_fallback=q.get('signature_policy')=='bitwise_fallback'):
                 path_options['direct_exact']=True
                 path_options['direct_token']=rescore_mode!='direct_exact'
+                if path_options['direct_token']:path_options['skip_all_direct_sampler']=os.getenv('LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER','0')=='1'
                 if path_options['direct_token']:
                     path_options['direct_rescue_caps']=rescue_capacities(caps,final,opt['k'],enabled=use_small)
                 if ordinary_profiler is not None:path_options['ordinary_timing']=True
@@ -656,7 +658,18 @@ def install(runtime_config):
                 while True:
                     try:return build()
                     except Exception as exc:
+                        if options.get('initial_token_diagnostic') and options.get('initial_token_tile',0):
+                            torch.cuda.synchronize(w.device)
+                            print(f'[LightHead] tiled initial token M={m} graph rejected: {exc}; retrying single-row proof',flush=True)
+                            options['initial_token_tile']=0
+                            continue
+                        if options.get('skip_all_direct_sampler'):
+                            torch.cuda.synchronize(w.device)
+                            print(f'[LightHead] compact sampler skip M={m} graph rejected: {exc}; retrying normal compact sampler',flush=True)
+                            options['skip_all_direct_sampler']=False
+                            continue
                         if options.pop('initial_token_diagnostic',False):
+                            options.pop('initial_token_tile',None)
                             torch.cuda.synchronize(w.device)
                             print(f'[LightHead] initial token certificate M={m} graph rejected: {exc}; retrying without diagnostic',flush=True)
                             continue
@@ -846,6 +859,7 @@ def install(runtime_config):
                     torch.cuda.synchronize(w.device)
                     path_options.pop('direct_exact')
                     path_options.pop('direct_token',None)
+                    path_options.pop('skip_all_direct_sampler',None)
                     path_options.pop('direct_rescue_caps',None)
                     path_options.pop('ordinary_timing',None)
                     p=capture_path(path_options)
@@ -982,9 +996,13 @@ def install(runtime_config):
         plugin.LOADED['lighthead_runtime']['direct_fused_ms']=[m for m,p in paths.items() if getattr(p,'direct_fused',False)]
         plugin.LOADED['lighthead_runtime']['direct_exact_ms']=[m for m,p in paths.items() if getattr(p,'direct_exact',False)]
         plugin.LOADED['lighthead_runtime']['direct_token_ms']=[m for m,p in paths.items() if getattr(p,'direct_token',False)]
+        plugin.LOADED['lighthead_runtime']['direct_skip_compact_sampler_ms']=[m for m,p in paths.items() if getattr(p,'skip_all_direct_sampler',False)]
         plugin.LOADED['lighthead_runtime']['direct_rescue_caps']={str(m):list(p.direct_rescue_caps) for m,p in paths.items() if getattr(p,'direct_token',False)}
         print(f"[LightHead] TP1 Native rescue capacities={plugin.LOADED['lighthead_runtime']['direct_rescue_caps']}",flush=True)
         plugin.LOADED['lighthead_runtime']['seed_modes']={str(m):resolve_seed_mode(h.performance_seed_mode,m) for m in paths}
+        plugin.LOADED['lighthead_runtime']['directed_seed_tile_requested']={str(m):directed_seed_tile(m,h.d,fp16=w.dtype==torch.float16) for m in paths if resolve_seed_mode(h.performance_seed_mode,m)=='directed'}
+        if os.getenv('LIGHTHEAD_DIRECTED_SEED_TILE','1')!='1':print(f"[LightHead] requested directed seed tiles={plugin.LOADED['lighthead_runtime']['directed_seed_tile_requested']}",flush=True)
+        if os.getenv('LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER','0')=='1':print(f"[LightHead] compact sampler skip M={plugin.LOADED['lighthead_runtime']['direct_skip_compact_sampler_ms']}",flush=True)
         print(f"[LightHead] TP1 exact direct M={plugin.LOADED['lighthead_runtime']['direct_exact_ms']}; token certificate M={plugin.LOADED['lighthead_runtime']['direct_token_ms']}; seed modes={plugin.LOADED['lighthead_runtime']['seed_modes']}",flush=True)
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         state['dispatch']=dispatch_shapes(paths,padding=pad_m)
@@ -1002,7 +1020,8 @@ def install(runtime_config):
         if initial_token_requested:
             early_ms=sorted(q for q,p in paths.items() if getattr(p,'initial_certificate',None) is not None)
             exit_ms=[q for q in early_ms if paths[q].initial_certificate.early_exit]
-            print(f'[LightHead] initial token certificate ready M={early_ms}; early exit M={exit_ms}',flush=True)
+            tiles={q:paths[q].initial_certificate.tile for q in early_ms}
+            print(f'[LightHead] initial token certificate ready M={early_ms}; early exit M={exit_ms}; tiles={tiles}',flush=True)
         active_overlap=sorted(overlap_ms.intersection(paths))
         plugin.LOADED['lighthead_runtime']['coarse_norm_overlap_ms']=active_overlap
         if overlap_requested:

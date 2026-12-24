@@ -538,3 +538,67 @@ Automatic serving diagnostic snapshots use the latest completed asynchronous
 copy (up to a few decode steps behind); the explicit benchmark diagnostics
 RPC synchronizes and reads the exact final counters. Unqualified shapes
 do not run a shadow probe merely because early exit was requested.
+
+### Additional opt-in high-M optimizations
+
+These switches are independent and default off. They do not relax the
+certificate or change the sampling contract.
+
+- `LIGHTHEAD_INITIAL_TOKEN_TILE=256` (also 128 or 512): with either the
+  fast initial shadow or early exit enabled, partition the bounded initial
+  packet into fixed tiles across the GPU. Validate the raw lower endpoint
+  while packing but retain and temperature-scale only the seed lower
+  endpoints; the proof needs nonseed upper endpoints, not their lower
+  endpoints. A shared per-row atomic ID bitmap checks uniqueness even between
+  tiles. Each active tile gives an exact contender count, maximum upper
+  noised score, maximum upper logit, and upward-rounded suffix mass.
+  The final row reduction uses exact integer/max reductions and upward FP64
+  addition on the partial suffix masses. The same strict seed rank and mass
+  proof is applied. Padding and overflow are fail-closed. A rejected tiled
+  capture retries the previous single-row certificate.
+- `LIGHTHEAD_DIRECTED_SEED_TILE=auto` (also 2 or 4, default 1): reuse
+  each hidden vector across multiple seed dots per CTA. The original 1D
+  directed multiply/reduce and stock FP32 accumulation allowance are
+  preserved, as is the common kth-lower-bound and uniqueness finalizer.
+  Applies wherever FP16 directed seed bounds are already selected (M>=16,
+  D<=8192); BF16, smaller M, native point seeds, and current TP2 point
+  seed consumers remain unchanged. In auto, choose 4 at D<=4096 and 2
+  at D<=8192. Compiler/resource rejection retries the original one-seed
+  CTA. Requested shape tiles and any rejection are logged.
+- `LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER=1`: on the ordinary TP1
+  direct-token route, skip the compact logits copy, temperature, sorting
+  certificate and draw if **all actual rows** have a valid final-token proof.
+  The GPU predicate leaves the usual route/fallback and final token
+  restoration unchanged. Mixed batches retain the compact sampler. Capture
+  rejection retries without the skip.
+
+Suggested sequence (same server/client settings, vary one flag at a time,
+then test the combination):
+
+```bash
+LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=0 serve_plain 1
+LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=256 serve_plain 1
+LIGHTHEAD_DIRECTED_SEED_TILE=auto serve_plain 1
+LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER=1 serve_plain 1
+
+# Combined experiment
+LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=256 \
+LIGHTHEAD_DIRECTED_SEED_TILE=auto LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER=1 \
+serve_plain 1 2>&1 | tee ordinary_next_opt.log
+```
+
+Use the startup logs to confirm the actual enabled early-exit tile sizes
+and compact skip shapes. `exact_native_no_rescue_steps` in serving
+diagnostics indicates batches with no Native candidate rescue on the
+direct-token head (a useful estimate of all-direct opportunities, not a
+measurement of latency saved by the sampler skip). Run without timing
+instrumentation for the final throughput comparison.
+
+Correctness tests (on a GPU with the benchmark's vLLM install):
+
+```bash
+python -m unittest -v \
+  lighthead.native.lt_backend.test_cuda_initial_tiled \
+  lighthead.native.lt_backend.test_cuda_seed_tile \
+  lighthead.native.lt_backend.test_cuda_direct_sampler_skip
+```

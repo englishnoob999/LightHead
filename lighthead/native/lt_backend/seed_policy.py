@@ -19,3 +19,20 @@ def resolve_seed_mode(mode,m,*,snapshots=False,seed_rows=None):
     if mode=='directed' and m==1:
         return 'native'
     return mode
+
+def directed_seed_tile(m,d,*,fp16,env=None):
+    """Optional CTA grouping on high-M FP16 directed seed bounds.
+
+    The grouped kernel intentionally uses the same 1D directed reduction as
+    the original. Conservatively keep unusual large hidden dimensions and
+    low-M latency-sensitive cases on the original native_rows kernel.
+    """
+    env=os.environ if env is None else env
+    value=env.get('LIGHTHEAD_DIRECTED_SEED_TILE','1')
+    if value not in ('1','2','4','auto'):
+        raise ValueError('LIGHTHEAD_DIRECTED_SEED_TILE must be 1, 2, 4 or auto')
+    if not fp16 or m<16 or d>8192:
+        return 1
+    if value=='auto':
+        return 4 if d<=4096 else 2
+    return min(int(value),4 if d<=4096 else 2)

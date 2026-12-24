@@ -49,13 +49,15 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
 
 
 class DynamicCapacityPath(ProgressiveSamplingPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False,initial_token_diagnostic=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False,initial_token_diagnostic=False,initial_token_tile=None,skip_all_direct_sampler=None):
         self.policy=policy;self.layout=layout
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
         if not self.active_caps:raise ValueError('no enabled capacity')
         self.direct_fused=bool(direct_fused)
         self.direct_token=bool(direct_token)
+        import os
+        self.skip_all_direct_sampler=self.direct_token and (os.getenv('LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER','0')=='1' if skip_all_direct_sampler is None else bool(skip_all_direct_sampler))
         self.direct_exact=bool(direct_exact or direct_token)
         self.direct_rescue_caps=tuple(direct_rescue_caps or (max(self.active_caps),))
         if (self.direct_rescue_caps!=tuple(sorted(set(self.direct_rescue_caps)))
@@ -100,7 +102,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         self.initial_certificate=None
         if initial_token_diagnostic:
             from .initial_certificate import make_initial_certificate
-            self.initial_certificate=make_initial_certificate(self,head,x,seed_count)
+            self.initial_certificate=make_initial_certificate(self,head,x,seed_count,tile=initial_token_tile)
         self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 else None
         self.sampler.actual_m=self.active_m
         self.prune_bounds=bool(prune_bounds and len(self.active_caps)==1)
@@ -236,7 +238,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
                 return softcap.transform(v) if softcap is not None else v
             query=(x,project_query) if self.query_rescue else None
             if softcap is None:
-                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,profile=profile,compact_dense=self.compact_memory,query=query)
+                samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,profile=profile,compact_dense=self.compact_memory,query=query,skip_all_direct=self.skip_all_direct_sampler)
             else:
                 samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,transform_full=softcap.transform,profile=profile,compact_dense=self.compact_memory,query=query)
             samp.restore_direct_tokens()

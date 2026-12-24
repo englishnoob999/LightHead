@@ -68,18 +68,24 @@ def _count(Done,Tokens,ActualToken,Bad,Overflow,Stats,InitialCount,
 
 class InitialCertificate:
     """Graph-local buffers. The caller skips refinement only on returned proofs."""
-    def __init__(self,path,x,cap=4096,*,fast=False,early_exit=False):
+    def __init__(self,path,x,cap=4096,*,fast=False,early_exit=False,tile=0):
         if not 1<=path.seed_count<=cap<=4096:
             raise ValueError('initial diagnostic cap must fit seeds and be <=4096')
         self.path=path
         self.cap=cap
-        self.fast=bool(fast or early_exit)
+        self.fast=bool(fast or early_exit or tile)
+        if tile not in (0,128,256,512):raise ValueError("initial token tile must be 0,128,256,512")
+        self.tile=max(tile,tr.next_power_of_2(path.seed_count)) if tile else 0
+        self.tiled=None
         self.early_exit=bool(early_exit)
         self.seen=None
         m=x.shape[0];dev=x.device
         self.keys=torch.empty((m,cap),device=dev,dtype=torch.int32)
-        self.lower=torch.empty((m,cap),device=dev,dtype=torch.float32)
-        self.upper=torch.empty_like(self.lower)
+        self.lower=torch.empty((m,path.seed_count if self.tile else cap),device=dev,dtype=torch.float32)
+        self.upper=torch.empty((m,cap),device=dev,dtype=torch.float32)
+        if self.tile:
+            from lighthead.core.compact.graph import qualify_temperature
+            qualify_temperature(path.sampler.temp,path.seed_count,dev,x.dtype)
         self.bad=torch.empty(m,device=dev,dtype=torch.int32)
         self.counts=torch.empty_like(self.bad)
         self.original_count=torch.empty_like(self.bad)
@@ -99,18 +105,27 @@ class InitialCertificate:
         s=p.sampler
         m,d=x.shape;n=p.n;sc=p.seed_count;c=self.cap
         actual=p.stats_m
-        self.original_count.copy_(count)
-        if self.fast:
-            if self.seen is None:self.seen=torch.zeros((m,tr.cdiv(n,32)),device=x.device,dtype=torch.int32)
-            self.seen.zero_()
-        _pack[(m,)](seed,sl,su,ids,count,lo,hi,sm,t,screen_bad,
-            self.keys,self.lower,self.upper,self.bad,self.counts,self.overflow,
-            n,sc,c,tr.next_power_of_2(c),rowwise,actual,self.seen,tr.cdiv(n,32) if self.fast else 0,num_warps=8)
+        if self.tile:
+            if self.tiled is None:
+                from .initial_tiled import TiledProof
+                self.tiled=TiledProof(m,n,sc,c,self.tile,x.device)
+            self.tiled.pack(self,seed,sl,su,t,sm,ids,count,lo,hi,screen_bad,rowwise,actual)
+        else:
+            self.original_count.copy_(count)
+            if self.fast:
+                if self.seen is None:self.seen=torch.zeros((m,tr.cdiv(n,32)),device=x.device,dtype=torch.int32)
+                self.seen.zero_()
+            _pack[(m,)](seed,sl,su,ids,count,lo,hi,sm,t,screen_bad,
+                self.keys,self.lower,self.upper,self.bad,self.counts,self.overflow,
+                n,sc,c,tr.next_power_of_2(c),rowwise,actual,self.seen,tr.cdiv(n,32) if self.fast else 0,num_warps=8)
         # Validate the initial list metadata without mutating live bad flags;
         # certify_tokens additionally checks every ID and list uniqueness.
         validate_meta[(m,)](x,sl,su,t,count,count,self.counts,self.bad,
             n,d,sc,tr.next_power_of_2(d),tr.next_power_of_2(max(2,sc)),True,
             ActualM=actual,num_warps=4)
+        if self.tile:
+            self.tiled.certify(self,count,p)
+            return (self.done,self.tokens) if self.early_exit else None
         if s.dynamic or s.temp!=1.:
             apply_temperature(self.lower,s.mapping,s.temperature)
             apply_temperature(self.upper,s.mapping,s.temperature)
@@ -158,7 +173,7 @@ class InitialCertificate:
             self.poll()
             values=self.cached
         rows,eligible,overflow,proven,mismatch,invalid,initial,proved_candidates=values
-        return dict(cap=self.cap,fast=self.fast,early_exit=self.early_exit,rows=rows,eligible=eligible,overflow=overflow,
+        return dict(cap=self.cap,tile=self.tile,fast=self.fast,early_exit=self.early_exit,rows=rows,eligible=eligible,overflow=overflow,
             proven=proven,proven_pct=100*proven/max(1,rows),
             token_mismatch=mismatch,invalid=invalid,initial_candidates=initial,
             proved_candidates=proved_candidates,skipped_candidates=proved_candidates if self.early_exit else 0)
@@ -169,7 +184,7 @@ class InitialCertificate:
             self.last_log=self.steps
             rows,eligible,overflow,proven,mismatch,invalid,initial,proved_candidates=self.cached
             pct=100*proven/max(1,rows)
-            print(f'[LightHead] initial token certificate Q={self.path.m} cap={self.cap} mode={"early_exit" if self.early_exit else "fast_shadow" if self.fast else "shadow"} rows={rows} eligible={eligible} overflow={overflow} invalid={invalid} proven={proven} ({pct:.2f}%) token_mismatch={mismatch} initial_candidates={initial} proved_candidates={proved_candidates} skipped_candidates={proved_candidates if self.early_exit else 0}',flush=True)
+            print(f'[LightHead] initial token certificate Q={self.path.m} cap={self.cap} tile={self.tile} mode={"early_exit" if self.early_exit else "fast_shadow" if self.fast else "shadow"} rows={rows} eligible={eligible} overflow={overflow} invalid={invalid} proven={proven} ({pct:.2f}%) token_mismatch={mismatch} initial_candidates={initial} proved_candidates={proved_candidates} skipped_candidates={proved_candidates if self.early_exit else 0}',flush=True)
         if not self.pending and (self.steps==1 or self.steps%16==0):
             self.buffer.copy_(self.stats,non_blocking=True)
             self.event.record()
@@ -183,7 +198,7 @@ def initial_diagnostic_enabled(head,greedy_logits,x):
             and getattr(head,'split_mode','split')=='split')
 
 
-def make_initial_certificate(path,head,x,seed_count,greedy_logits=False):
+def make_initial_certificate(path,head,x,seed_count,greedy_logits=False,*,tile=None):
     """One policy for both fixed and dynamic ordinary paths."""
     from lighthead.bounds.screening.sparse_mask import sparse_mask_enabled
     early_requested=os.getenv('LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT')=='1'
@@ -197,4 +212,5 @@ def make_initial_certificate(path,head,x,seed_count,greedy_logits=False):
     path.seed_count=seed_count
     return InitialCertificate(path,x,int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_CAP','4096')),
         fast=early_requested or os.getenv('LIGHTHEAD_INITIAL_TOKEN_FAST')=='1',
-        early_exit=early_requested and early_eligible)
+        early_exit=early_requested and early_eligible,
+        tile=int(os.getenv("LIGHTHEAD_INITIAL_TOKEN_TILE","0")) if tile is None else tile)

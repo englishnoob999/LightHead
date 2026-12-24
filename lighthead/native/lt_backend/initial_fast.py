@@ -14,31 +14,33 @@ from lighthead.core.compact.kernels import add_lo,add_hi,mul_lo,mul_hi
 
 
 @tr.jit
-def _prefix_proof(seed_ranked,seed_slot,hi,suffix,wlo,k,r,top_lo,top_hi,p,m):
-    # Among the descending true top-k logits, ranks r+1...k-1
-    # (zero based) are strictly below the winner. Their lower endpoints
-    # are at least the corresponding descending seed lower endpoints.
-    # The winner lies among ranks 0...r, so no double counting.
+def _suffix_mass_upper(hi,suffix,top_lo):
+    dh=tl.where(suffix,tl.minimum(hi-top_lo,0.),0.)
+    eh=libdevice.exp(dh).to(tl.float64)
+    u=tl.full((),2.0**-24,tl.float64)
+    tiny=tl.full((),2.0**-126,tl.float64)
+    zero=tl.full((),0.,tl.float64)
+    wh=tl.where(suffix,add_hi(eh,add_hi(mul_hi(eh,16.*u),4.*tiny)),zero)
+    return tl.reduce(wh,0,add_hi)
+
+
+@tr.jit
+def _prefix_mass_proof(seed_ranked,seed_slot,wlo,k,r,top_hi,p,m,sh):
+    # True descending ranks r+1...k-1 must be strictly below the winner,
+    # and their logits dominate the corresponding sorted seed lower bounds.
     prefix=(seed_slot>r)&(seed_slot<k)
     dl=tl.where(prefix,tl.minimum(seed_ranked-top_hi,0.),0.)
     el=libdevice.exp(dl).to(tl.float64)
     ew=libdevice.exp(tl.minimum(wlo-top_hi,0.)).to(tl.float64)
-    dh=tl.where(suffix,tl.minimum(hi-top_lo,0.),0.)
-    eh=libdevice.exp(dh).to(tl.float64)
     u=tl.full((),2.0**-24,tl.float64)
     tiny=tl.full((),2.0**-126,tl.float64)
     zero=tl.full((),0.,tl.float64)
     one=tl.full((),1.,tl.float64)
     wl=tl.where(prefix,tl.maximum(zero,add_lo(el,-add_hi(mul_hi(el,16.*u),4.*tiny))),zero)
     ww=tl.maximum(zero,add_lo(ew,-add_hi(mul_hi(ew,16.*u),4.*tiny)))
-    wh=tl.where(suffix,add_hi(eh,add_hi(mul_hi(eh,16.*u),4.*tiny)),zero)
     pl=add_lo(tl.reduce(wl,0,add_lo),ww)
-    sh=tl.reduce(wh,0,add_hi)
-    # Let A be exact unnormalised prefix mass and B suffix mass.
-    # A >= pl, B <= sh. A/(A+B) is increasing in A, decreasing in B.
-    # The same finite precision allowance as _nucleus_contains applies.
-    # Importantly use only an upper bound of the suffix, not of the entire
-    # (often thousands of candidates) possible top-k set.
+    # A >= pl, B <= sh. The conservative prefix fraction increases in A
+    # and decreases in B; keep the same finite-precision allowance.
     g=2.*m*u;under=2.*m*tiny
     denom_hi=add_hi(mul_hi(add_hi(pl,sh),one+g),under)
     err_lo=add_hi(mul_hi(m*tiny,one-g),under)
@@ -46,6 +48,12 @@ def _prefix_proof(seed_ranked,seed_slot,hi,suffix,wlo,k,r,top_lo,top_hi,p,m):
     rhs=mul_hi(denom_hi,add_hi(target,err_lo))
     lhs=mul_lo(mul_lo(pl,one-8.*u),one-g)
     return (denom_hi>0.)&(lhs>rhs)
+
+
+@tr.jit
+def _prefix_proof(seed_ranked,seed_slot,hi,suffix,wlo,k,r,top_lo,top_hi,p,m):
+    sh=_suffix_mass_upper(hi,suffix,top_lo)
+    return _prefix_mass_proof(seed_ranked,seed_slot,wlo,k,r,top_hi,p,m,sh)
 
 
 @tr.jit

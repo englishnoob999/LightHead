@@ -61,6 +61,23 @@ class InitialFastMath(unittest.TestCase):
         self.assertGreater(proven,30)
         self.assertGreater(nonhighest,5)
 
+    def test_tiled_upward_mass_is_conservative(self):
+        from decimal import Decimal, localcontext
+        rng=random.Random(918)
+        def up(values):
+            v=0.
+            for x in values:
+                v=math.nextafter(v+x,math.inf)
+            return v
+        with localcontext() as ctx:
+            ctx.prec=100
+            for size in (127,128,129,1024,4096):
+                values=[math.ldexp(rng.random(),rng.randrange(-120,1)) for _ in range(size)]
+                exact=sum(map(Decimal.from_float,values))
+                for tile in (128,256,512):
+                    partials=[up(values[i:i+tile]) for i in range(0,size,tile)]
+                    self.assertGreaterEqual(Decimal.from_float(up(partials)),exact)
+
     def test_cutoff_ties_and_dangerous_suffix(self):
         self.assertIsNone(envelope([1,1,0],[1,1,0],[2,0,0],2,1,.95))
         self.assertIsNone(envelope([0,2,1],[0,2,1],[8,0,0],3,3,.1))
