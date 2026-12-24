@@ -42,8 +42,8 @@ def parser():
     p.add_argument("--spec-timing", action="store_true", help="Untimed TP1 paired spec timing (standalone); TP2 timing requires --spec-shadow")
     p.add_argument("--fused-restore", action="store_true",
                    help="Fuse exact FP32 upper-bound restoration with residual refinement (experimental)")
-    p.add_argument("--spec-sparse-union", action=argparse.BooleanOptionalAction, default=True,
-                   help="Compact Native rescue from sparse lists (default on; --no-spec-sparse-union restores dense scan)")
+    p.add_argument("--spec-sparse-union", action=argparse.BooleanOptionalAction, default=False,
+                   help="Compact Native rescue from sparse lists (default off; experimental)")
     p.add_argument("--tp2-spec-legacy", action="store_true", help="Ablate TP2 row-local head and compact verifier (use Native union/packet sampler)")
     p.add_argument("--num-prompts", type=int, default=128)
     p.add_argument("--output-len", type=int, default=256)

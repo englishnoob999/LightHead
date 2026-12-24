@@ -212,7 +212,8 @@ All cases use C=1,8,16,32, 128 Spec-Bench requests, max 256 output tokens,
 temperature .6, top-k 20, top-p .95, one timed repeat, and the L40S memory
 settings above. TP1 uses GPU 0, TP2 GPUs 0,1 (override `--devices` if
 needed). Use `--repeats 3` for additional samples. No accuracy audit or
-paired timing probe is enabled.
+paired timing probe is enabled. Experimental fused restoration and Spec
+sparse Native union are off by default in this matrix.
 
 The runner preserves every attempt with its own logs, enforces startup
 and client deadlines, and proceeds to the next pair if one fails. An

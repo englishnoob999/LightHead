@@ -69,6 +69,7 @@ def parser():
     p.add_argument("--startup-timeout", type=float, default=3600)
     p.add_argument("--client-timeout", type=float, default=1800)
     p.add_argument("--retries", type=int, default=0, help="Extra attempts per failed pair during this invocation")
+    p.add_argument("--spec-sparse-union", action=argparse.BooleanOptionalAction, default=False, help="Experimental speculative sparse union (default off)")
     p.add_argument("--skip-witness", action="store_true", help="Skip untimed native sampler witness; Stock remains unverified")
     p.add_argument("--dry-run", action="store_true", help="Print all commands without starting servers")
     return p
@@ -103,7 +104,8 @@ def command(a, case, out):
            "--max-model-len", "8192", "--max-num-batched-tokens", "32768",
            "--allow-witness-failure", "--out", str(out)]
     if case.draft:
-        cmd += ["--draft-model", case.draft, "--num-speculative-tokens", "3"]
+        cmd += ["--draft-model", case.draft, "--num-speculative-tokens", "3",
+                "--spec-sparse-union" if a.spec_sparse_union else "--no-spec-sparse-union"]
     if a.skip_witness:
         cmd += ["--skip-witness"]
     return cmd
@@ -179,6 +181,7 @@ def settings(a):
     return dict(devices=a.devices,concurrency=a.concurrency,repeats=a.repeats,
                 num_prompts=a.num_prompts,output_len=a.output_len,warmups=a.warmups,
                 dataset_sha256=sha(a.input_dataset),skip_witness=a.skip_witness,
+                spec_sparse_union=a.spec_sparse_union,
                 cases=[asdict(c) for c in cases()])
 
 

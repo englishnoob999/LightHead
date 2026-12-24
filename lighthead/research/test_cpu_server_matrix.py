@@ -33,7 +33,7 @@ class ServerMatrixTests(unittest.TestCase):
                 b.validate(args)
                 self.assertEqual(args.devices,"0" if c.tp==1 else "0,1")
                 self.assertEqual(args.draft_model,c.draft)
-                self.assertTrue(args.spec_sparse_union)
+                self.assertFalse(args.spec_sparse_union)
                 self.assertFalse(args.fused_restore)
                 self.assertFalse(args.spec_shadow)
                 self.assertFalse(args.spec_timing)
