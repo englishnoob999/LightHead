@@ -34,6 +34,29 @@ class QritaTests(unittest.TestCase):
         self.assertTrue(w.evidence(1,100)['confirmed'])
         for c,v in ((2,100),(1,99)):
             with self.assertRaises(RuntimeError):w.evidence(c,v)
+    def test_module_qualified_dispatch_witness(self):
+        nested=NS(apply_top_k_top_p_triton=fake_qrita)
+        ns={'topk_topp_triton':nested}
+        exec('def apply_top_k_top_p(logits,k,p): return topk_topp_triton.apply_top_k_top_p_triton(logits,k,p)',ns)
+        ops=NS(HAS_TRITON=True,topk_topp_triton=nested,
+               apply_top_k_top_p=ns['apply_top_k_top_p'])
+        # Even if a stale flat re-export exists, capture the module call.
+        ops.apply_top_k_top_p_triton=fake_qrita
+        torch=NS(float32='f32',cuda=NS(is_current_stream_capturing=lambda:False))
+        w=DispatchWitness(ops,torch);w.arm('warmup_c32')
+        logits=NS(is_cuda=True,dtype='f32',shape=(32,100))
+        caller={'__name__':'vllm.v1.worker.gpu.sample.sampler','ops':ops,'logits':logits}
+        exec('out=ops.apply_top_k_top_p(logits,20,.95)',caller)
+        self.assertIs(caller['out'],logits)
+        self.assertIs(ops.apply_top_k_top_p_triton,fake_qrita)
+        w.restore()
+        self.assertIs(nested.apply_top_k_top_p_triton,fake_qrita)
+        self.assertTrue(w.evidence(32,100)['confirmed'])
+
+    def test_missing_triton_dispatch_rejected(self):
+        with self.assertRaisesRegex(RuntimeError,'not found'):
+            DispatchWitness(NS(HAS_TRITON=True),NS())
+
     def test_three_arm_controller_and_equality_reference(self):
         with tempfile.TemporaryDirectory() as d,contextlib.redirect_stdout(io.StringIO()):
             seen=[]

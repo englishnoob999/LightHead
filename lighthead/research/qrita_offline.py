@@ -15,10 +15,23 @@ from lighthead.utils.common import read, write
 
 class DispatchWitness:
     def __init__(self, ops, torch):
-        self.ops, self.torch = ops, torch
-        self.original = ops.apply_top_k_top_p_triton
-        self.source = Path(inspect.getsourcefile(self.original))
-        if not ops.HAS_TRITON or 'qrita' not in self.source.read_text().lower():
+        self.torch = torch
+        # Older releases import the Triton function directly. Newer releases
+        # call it through the topk_topp_triton module. Patch the actual dispatch
+        # binding (not a potentially stale re-export), and prove real use below.
+        dispatch = getattr(ops, 'apply_top_k_top_p', None)
+        names = getattr(getattr(dispatch, '__code__', None), 'co_names', ())
+        nested = getattr(ops, 'topk_topp_triton', None)
+        self.ops = nested if nested is not None and ('topk_topp_triton' in names or
+            not callable(getattr(ops, 'apply_top_k_top_p_triton', None))) else ops
+        self.original = getattr(self.ops, 'apply_top_k_top_p_triton', None)
+        if not getattr(ops, 'HAS_TRITON', False) or not callable(self.original):
+            raise RuntimeError('vLLM Qrita Triton implementation not found')
+        source = inspect.getsourcefile(self.original)
+        if source is None:
+            raise RuntimeError('vLLM Qrita Triton source unavailable')
+        self.source = Path(source)
+        if 'qrita' not in self.source.read_text().lower():
             raise RuntimeError('vLLM Qrita Triton implementation not found')
         self.records = set()
         self.phase = 'startup'
@@ -78,8 +91,11 @@ def worker(cfg):
     from vllm.engine.arg_utils import EngineArgs
     from vllm.v1.sample.ops import topk_topp_sampler as ops
     from vllm.v1.worker.gpu.sample import sampler, states
-    if not str(vllm.__version__).startswith('0.34.0') or torch.cuda.device_count()!=1:
-        raise RuntimeError('Qrita comparison requires vLLM 0.34.0 and one visible GPU')
+    if torch.cuda.device_count()!=1:
+        raise RuntimeError('Qrita comparison requires one visible GPU')
+    # Release numbers cannot establish whether Qrita is available. The
+    # installed dispatch ABI, source and untimed full-vocabulary witness do.
+    print(f'[LightHead] Qrita comparison on installed vLLM {vllm.__version__}',flush=True)
     for mod in (sampler,states):
         if getattr(mod,'apply_top_k_top_p',ops.apply_top_k_top_p) is not ops.apply_top_k_top_p:
             raise RuntimeError('unexpected vLLM sampler alias: '+mod.__name__)
@@ -87,8 +103,8 @@ def worker(cfg):
     mm.allow_tf32=False;mm.allow_fp16_reduced_precision_reduction=False;mm.allow_bf16_reduced_precision_reduction=False
     if hasattr(mm,'allow_fp16_accumulation'):mm.allow_fp16_accumulation=False
     kw=engine_args(a,1);fields=EngineArgs.__dataclass_fields__
-    if 'enable_batch_sharded_sampling' not in fields:raise RuntimeError('unsupported engine API')
-    kw['enable_batch_sharded_sampling']=False
+    if 'language_model_only' not in fields:kw.pop('language_model_only',None)
+    if 'enable_batch_sharded_sampling' in fields:kw['enable_batch_sharded_sampling']=False
     if 'enable_flashinfer_autotune' in fields:kw['enable_flashinfer_autotune']=False
     elif 'disable_flashinfer_autotune' in fields:kw['disable_flashinfer_autotune']=True
     witness=DispatchWitness(ops,torch);witness.arm('startup')

@@ -109,7 +109,9 @@ mode and sampling parameters as the other arms; FlashInfer is disabled in all
 three to isolate the Qrita comparison. This is not an unrestricted default-vLLM
 or online serving measurement. Active top-k and top-p are required.
 
-The Qrita baseline uses the original vLLM Triton top-k/top-p dispatch. A
+The Qrita baseline uses the original vLLM Triton top-k/top-p dispatch.
+Compatibility is determined by the installed dispatch API and witnessed
+execution rather than a fixed release number. A
 forwarding-only witness records calls during initialization/capture and each
 case's untimed warmup; the original function is restored before timing. If no
 applicable Qrita dispatch is witnessed, the comparison fails rather than
