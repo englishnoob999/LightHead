@@ -118,6 +118,33 @@ a recoverable rejection retains the serial route for that M.
 With ordinary timing enabled, `coarse_us` includes the fork/join critical
 path and `seed_us` excludes the overlapped norms. This experiment is
 independent of coarse autotuning and disabled by default.
+
+Two additional ordinary TP1 diagnostics (disabled by default):
+- `LIGHTHEAD_SEED_COMPARE=1`: samples live hidden states, then replays
+  isolated screening graphs for S=32,48,64 with identical cached coarse
+  logits, sampling K and active M. The reported `screen_us` excludes the
+  common coarse GEMM, but includes norm, seed rescoring, initial bounds,
+  refinement and validation. Candidate counts include and exclude seeds.
+  The sampling controls are `LIGHTHEAD_SEED_COMPARE_MIN_M` (16),
+  `LIGHTHEAD_SEED_COMPARE_EVERY` (128), `LIGHTHEAD_SEED_COMPARE_LIMIT`
+  (4 samples per actual/capture M pair) and `LIGHTHEAD_SEED_COMPARE_REPEATS` (3).
+  It compares directed seeds for K<=32 and uses a separate scratch arena.
+- `LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC=1`: uses the existing strict stochastic
+  token certificate at the initial candidate-list stage (before refinement)
+  on ordinary FP16, no-softcap, unfused paths. It reads all emitted candidates
+  and the certified seed endpoints. Rows exceeding the packet capacity or
+  failing validation remain unproved in the denominator. It does not skip
+  refinement or change production tokens. `LIGHTHEAD_INITIAL_TOKEN_CAP`
+  defaults to 4096 and `LIGHTHEAD_INITIAL_TOKEN_MIN_M` to 16. The diagnostic
+  records actual rows, packed/valid rows, overflow, proved tokens and
+  disagreement with the final live token; this is not a separate Stock audit.
+  An unsupported diagnostic capture retries the unchanged serving graph.
+
+The serving diagnostics JSON contains `seed_comparison` and
+`initial_token_certificate` under `loaded.lighthead_runtime`; the matching
+log labels are `seed compare` and `initial token certificate`.
+These experimental probes measure opportunity, not end-to-end throughput.
+Disable both when benchmarking production speed.
 For TP1 performance mode, `LIGHTHEAD_SEED_MODE=auto` uses row-local outward
 seed dot intervals at M>=8 instead of constructing a cross-query seed GEMM.
 The seed cutoff is a kth lower interval bound, not an approximate score.

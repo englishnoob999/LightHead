@@ -215,7 +215,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         stages=[(ml,mu,initial),(lo.clone(),hi.clone(),terminal.clone())] if snapshots else []
         return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=terminal,terminal_lists=list(dst.unbind(0)),terminal_ids=dst,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
 
-    def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,profile=None,actual_m=None,prune_bounds=False,seed_mode=None,head_events=None):
+    def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,profile=None,actual_m=None,prune_bounds=False,seed_mode=None,head_events=None,initial_probe=None):
         if head_events is not None and len(head_events)!=6:raise ValueError('head timing requires six events')
         if prune_bounds and snapshots:raise ValueError('pruned bounds cannot be audited as dense intervals')
         m,d=x.shape;n=self.n;dev=x.device
@@ -265,6 +265,8 @@ class NativeRescoreHead(ProgressiveResidualHead):
                                        rowwise=False,direct_int8=direct_int8,actual_m=actual_m)
         else:
             initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,False,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,num_warps=4,enable_fp_fusion=False)
+        if initial_probe is not None:
+            initial_probe(x,seed,sl,su,t,sm,src,ct,lo,hi,bad,False)
         initial=ct if direct_int8 else ct.clone();stages=[]
         if profile:profile.mark('initial_end')
         if head_events is not None:head_events[3].record()
@@ -312,7 +314,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         if profile:result['counts']=counts
         return result
 
-    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None,seed_mode=None,seed_events=None,head_events=None,threshold_reduce=None,profile_counts=False,actual_m=None):
+    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None,seed_mode=None,seed_events=None,head_events=None,threshold_reduce=None,profile_counts=False,actual_m=None,initial_probe=None):
         m,d=x.shape;n=self.n;dev=x.device
         if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
         rows_per_seed_gemm=m if seed_rows is None else seed_rows
@@ -433,6 +435,8 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 ct.copy_(torch.where(large,0,ct))
                 reemit_large[(tr.cdiv(n,256),m)](hi,sm,t,runtime_k,src,ct,bad,n,seed_count,256,ActualM=actual_m,num_warps=4)
             if_body(large_k_needed,large_k)
+        if initial_probe is not None:
+            initial_probe(x,seed,sl,su,t,sm,src,ct,lo,hi,bad,rowwise)
         initial=ct if direct_int8 else ct.clone();stages=[];stage_counts=[]
         if head_events is not None:head_events[3].record()
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))

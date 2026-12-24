@@ -49,7 +49,7 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
 
 
 class DynamicCapacityPath(ProgressiveSamplingPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False,initial_token_diagnostic=False):
         self.policy=policy;self.layout=layout
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
@@ -97,6 +97,14 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         self.sampler.materialize=lambda keys:self._materializers[self.audit_capacity()](keys)
         self.enabled=torch.ones(len(self.active_caps),device=dev,dtype=torch.bool)
         self.init_stats(x,caps,padding)
+        self.initial_certificate=None
+        if initial_token_diagnostic:
+            import os
+            from .initial_certificate import InitialCertificate,initial_diagnostic_enabled
+            if initial_diagnostic_enabled(head,False,x):
+                self.seed_count=seed_count
+                self.initial_certificate=InitialCertificate(self,x,int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_CAP','4096')))
+            else:print('[LightHead] initial token certificate unavailable: requires FP16/non-softcap/unfused screening',flush=True)
         self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 else None
         self.sampler.actual_m=self.active_m
         self.prune_bounds=bool(prune_bounds and len(self.active_caps)==1)
@@ -127,6 +135,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
                       self.stats_m,self.stats_width,getattr(samp,'rescue_count',None),num_warps=1)
 
     def reset_stats(self):
+        if getattr(self,"initial_certificate",None) is not None:self.initial_certificate.reset()
         self.stats_buffer.zero_()
 
     def audit_capacity(self):
@@ -170,6 +179,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         if self.active_m is not None:candidate_options['actual_m']=self.active_m
         if self.prune_bounds:candidate_options['prune_bounds']=True
         if self.direct_fused:candidate_options['seed_mode']='native'
+        if self.initial_certificate is not None:candidate_options['initial_probe']=self.initial_certificate.initial
         s=h.candidates(x,self.seed_cap,self.seed_count,**candidate_options)
         if timing:timing.mark('screen')
         self.state=s;bad=s['bad'].clone();self.bad=bad
@@ -234,6 +244,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
             else:
                 samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,transform_full=softcap.transform,profile=profile,compact_dense=self.compact_memory,query=query)
             samp.restore_direct_tokens()
+            if self.initial_certificate is not None:self.initial_certificate.finish()
             if timing:timing.mark('sampler')
             if self.direct_token:
                 from .ordinary_direct import account_token_routes
@@ -262,5 +273,6 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         def full_recompute():samp.native(stock_logits());samp.route.copy_(torch.where(samp.route==2,2,4))
         if_body(~head_good,full_head)
         if_body(head_good&((samp.reason==4).any()|(samp.route==2)),full_recompute)
+        if self.initial_certificate is not None:self.initial_certificate.finish()
         self.account_route(samp,uc)
         return samp.token

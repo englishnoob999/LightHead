@@ -139,6 +139,17 @@ def install(runtime_config):
             raise ValueError('run ordinary timing independently of fixed diagnostic profile/full audit')
         from .ordinary_timing import OrdinaryTiming
         ordinary_profiler=OrdinaryTiming(os.getenv('LIGHTHEAD_ORDINARY_TIMING_EVERY','32'))
+    seed_comparison=None
+    if mode=='speed' and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_SEED_COMPARE')=='1':
+        if profile or full_audit:
+            raise ValueError('run seed comparison independently of fixed diagnostic profile/full audit')
+        from .seed_comparison import SeedComparison
+        seed_comparison=SeedComparison.from_env()
+    initial_token_requested=bool(mode=='speed' and not cfg.get('speculative_runtime')
+        and os.getenv('LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC')=='1')
+    initial_token_min_m=int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_MIN_M','16')) if initial_token_requested else 1
+    if initial_token_requested and (profile or full_audit or initial_token_min_m<1):
+        raise ValueError('run initial token diagnostic independently of fixed diagnostic profile/full audit, with positive minimum M')
     spec_profiler=None
     if cfg.get('speculative_runtime') and mode=='speed' and os.getenv('LIGHTHEAD_SPEC_TIMING')=='1':
         if os.getenv('LIGHTHEAD_SPEC_TARGET_SHADOW')=='1':
@@ -151,11 +162,19 @@ def install(runtime_config):
         from .profiling import ProfileSamples,install_stock_hooks,profile_stock
         state['profile_samples']=ProfileSamples()
     prev_flush=plugin.flush
+    def flush_initial_certificate():
+        if initial_token_requested and 'lighthead_runtime' in plugin.LOADED:
+            plugin.LOADED['lighthead_runtime']['initial_token_certificate']={
+                str(q):p.initial_certificate.summary() for q,p in state['paths'].items()
+                if getattr(p,'initial_certificate',None) is not None}
     def flush():
         if state['snapshots'] is not None:state['snapshots'].poll(counts)
         # Bootstrap load_model can flush before this runtime is initialized.
         if ordinary_profiler is not None and 'lighthead_runtime' in plugin.LOADED:
             plugin.LOADED['lighthead_runtime']['ordinary_timing']=ordinary_profiler.summary()
+        if seed_comparison is not None and 'lighthead_runtime' in plugin.LOADED:
+            plugin.LOADED['lighthead_runtime']['seed_comparison']=seed_comparison.summary()
+        flush_initial_certificate()
         prev_flush()
     plugin.flush=flush
     @torch.inference_mode()
@@ -166,6 +185,7 @@ def install(runtime_config):
             counts.clear();plugin.STEPS=0
             if profile:state['profile_samples'].reset()
             if ordinary_profiler is not None:ordinary_profiler.reset()
+            if seed_comparison is not None:seed_comparison.reset()
             for p in state['paths'].values():p.reset_stats()
             torch.cuda.synchronize()
         elif mode=='speed':
@@ -181,6 +201,9 @@ def install(runtime_config):
         # Bootstrap load_model can flush before this runtime is initialized.
         if ordinary_profiler is not None and 'lighthead_runtime' in plugin.LOADED:
             plugin.LOADED['lighthead_runtime']['ordinary_timing']=ordinary_profiler.summary()
+        if seed_comparison is not None and 'lighthead_runtime' in plugin.LOADED:
+            plugin.LOADED['lighthead_runtime']['seed_comparison']=seed_comparison.summary()
+        flush_initial_certificate()
         prev_flush()
         return dict(mode=mode,scope='timed_waves')
     _flush_worker=flush_rpc
@@ -191,6 +214,7 @@ def install(runtime_config):
         state.update(paths={}, dispatch={}, m=0, verification=None, snapshots=None, scratch=None)
         state['policy'].requests.clear()
         if profile:state['profile_samples'].reset()
+        if seed_comparison is not None:seed_comparison.reset()
         plugin.LOADED['lighthead_runtime']=dict(ready=mode=='stock',mode=mode,execution_mode=execution_mode,profile_enabled=profile,graph_memory=graph_memory,padding_enabled=False,paths=[],reference='pytorch_native',lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True);flush()
         if mode=='stock':
             if profile:install_stock_hooks(state,self)
@@ -568,6 +592,8 @@ def install(runtime_config):
                 stock_draft_tokens=stock_draft_tokens, greedy_target=role == 'target',
                 row_fallback=row_fallback,spec_sampling=spec_sampling,
             ) if dynamic else {}
+            if initial_token_requested and not greedy_logits and m>=initial_token_min_m:
+                path_options['initial_token_diagnostic']=True
             if pad_m and not greedy_logits:
                 path_options['padding']=True
                 if skip_padding_rows and m>1 and m-1 not in paths:path_options['skip_padding_rows']=True
@@ -630,6 +656,10 @@ def install(runtime_config):
                 while True:
                     try:return build()
                     except Exception as exc:
+                        if options.pop('initial_token_diagnostic',False):
+                            torch.cuda.synchronize(w.device)
+                            print(f'[LightHead] initial token certificate M={m} graph rejected: {exc}; retrying without diagnostic',flush=True)
+                            continue
                         if m in overlap_ms:
                             torch.cuda.synchronize(w.device)
                             print(f'[LightHead] coarse norm overlap M={m} graph rejected: {exc}; retrying serial',flush=True)
@@ -969,6 +999,9 @@ def install(runtime_config):
         if query_rescue or prune_bounds:print(f"[LightHead] TP1 performance query rescue M={plugin.LOADED['lighthead_runtime']['query_rescue_ms']} pruned bounds M={plugin.LOADED['lighthead_runtime']['pruned_bounds_ms']}",flush=True)
         if active_rows_checked:print(f'[LightHead] active-row replay checks passed M={active_rows_checked}',flush=True)
         print(f'[LightHead] TP1 ready M={sorted(paths)}; mode={execution_mode}; padding={pad_m}; mixed_prefill={mixed_prefill}; skip_padding_rows={skip_padding_rows}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
+        if initial_token_requested:
+            early_ms=sorted(q for q,p in paths.items() if getattr(p,'initial_certificate',None) is not None)
+            print(f'[LightHead] initial token certificate ready M={early_ms}',flush=True)
         active_overlap=sorted(overlap_ms.intersection(paths))
         plugin.LOADED['lighthead_runtime']['coarse_norm_overlap_ms']=active_overlap
         if overlap_requested:
@@ -1103,6 +1136,10 @@ def install(runtime_config):
                 from .candidate_oracle import observe
                 values.update(observe(p,m,state['raw_projection']))
             state['profile_samples'].add(m,bucket,route,values)
+        # Disjoint diagnostic buffers; run only after the live token and all
+        # candidate/statistics readers are finished. Never replace the token.
+        if getattr(p,'initial_certificate',None) is not None:p.initial_certificate.observe()
+        if seed_comparison is not None:seed_comparison.observe(p,m)
         if not explicit and counts[f'lighthead_runtime_m{m}_attempted']%16==0:flush()
         return result,num_sampled,num_rejected
     GPUModelRunner.load_model=load;GPUModelRunner.execute_model=execute;GPUModelRunner.sample=runner;_installed=True;print('[native qualification] live hook',mode,flush=True)

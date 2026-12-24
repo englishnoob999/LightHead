@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False,initial_token_diagnostic=False):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -133,6 +133,17 @@ class DynamicServingPath(DynamicCapacityPath):
                 # BatchPath finalizes this geometry after compact buffers are allocated.
                 self.n=n
                 init_compact(self,x)
+        self.initial_certificate=None
+        if not greedy_logits:
+            import os
+            if initial_token_diagnostic:
+                from .initial_certificate import InitialCertificate,initial_diagnostic_enabled
+                if initial_diagnostic_enabled(head,greedy_logits,x):
+                    # BatchPath initializes n/m/seed_count later; the early
+                    # diagnostic buffers only need seed_count and input shape.
+                    self.seed_count=seed_count
+                    self.initial_certificate=InitialCertificate(self,x,int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_CAP','4096')))
+                else:print('[LightHead] initial token certificate unavailable: requires FP16/non-softcap/unfused screening',flush=True)
         self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 and not greedy_logits else None
         self.query_rescue=bool(query_rescue and self.compact_memory and not greedy_logits and m>=16 and getattr(head,'softcap',None) is None)
         if not greedy_logits:
@@ -186,7 +197,7 @@ class DynamicServingPath(DynamicCapacityPath):
         # The original seed GEMM has its own independently qualified shape.
         # Final capacity may be smaller than M*seed_count when rows overlap.
         s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,runtime_k=runtime_k,max_k=capmax,if_body=if_body,actual_m=self.active_m,seed_mode='native' if self.direct_fused else None,
-            head_events=timing.head_events if timing else None);self.state=s;bad=s['bad'].clone();self.bad=bad
+            head_events=timing.head_events if timing else None,initial_probe=self.initial_certificate.initial if self.initial_certificate is not None else None);self.state=s;bad=s['bad'].clone();self.bad=bad
         if timing:timing.mark('screen')
         self.route.zero_();self.used_capacity.zero_()
         if samp is not None:
@@ -278,6 +289,7 @@ class DynamicServingPath(DynamicCapacityPath):
         candidate_keys = self._keys[self.capmax] if len(self.active_caps) == 1 else None
         samp.finish_dynamic(head_good,full_fallback,if_body,keys=candidate_keys,query=(x,lambda rows:full_linear(rows,h.w)) if self.query_rescue else None)
         samp.restore_direct_tokens()
+        if self.initial_certificate is not None:self.initial_certificate.finish()
         if timing:timing.mark('sampler')
         if self.direct_token:
             from .ordinary_direct import account_token_routes
