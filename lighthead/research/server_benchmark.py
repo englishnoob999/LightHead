@@ -57,6 +57,10 @@ def parser():
     p.add_argument("--warmups", type=int, default=8)
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--startup-timeout", type=float, default=3600)
+    p.add_argument("--client-timeout", type=float, default=None,
+                   help="Optional per-client deadline (seconds), including witness clients")
+    p.add_argument("--allow-witness-failure", action="store_true",
+                   help="Continue timed runs with unverified Stock if the untimed witness fails")
     p.add_argument("--platform", default="", help="Optional human-readable GPU platform")
     p.add_argument("--vocab-size", type=int, help="Override config vocabulary size for dispatch witness")
     p.add_argument("--skip-witness", action="store_true",
@@ -73,6 +77,8 @@ def validate(a):
         raise ValueError("concurrency must contain distinct values from 1 to 64")
     if min(a.repeats,a.num_prompts,a.output_len,a.max_model_len,a.max_num_batched_tokens,a.top_k,a.startup_timeout) <= 0:
         raise ValueError("positive run settings required")
+    if a.client_timeout is not None and (not math.isfinite(a.client_timeout) or a.client_timeout<=0):
+        raise ValueError("positive client timeout required")
     if a.num_prompts < max(a.concurrency) or a.warmups < 0 or not 0<a.top_p<1 or not 0<a.temperature<float("inf"):
         raise ValueError("need at least C prompts, nonnegative warmups, finite positive temperature and active top-p")
     if not 0<a.gpu_memory_utilization<=1 or not math.isfinite(a.kv_cache_gib) or a.kv_cache_gib<=0:
@@ -202,7 +208,11 @@ def parse_log(text,expected):
 def run_client(a,c,log,*,witness=False):
     cmd=client_command(a,c,witness=witness)
     with Path(log).open("w") as f:
-        result=subprocess.run(cmd,env=server_env(a,"stock"),stdout=f,stderr=subprocess.STDOUT)
+        try:
+            result=subprocess.run(cmd,env=server_env(a,"stock"),stdout=f,stderr=subprocess.STDOUT,
+                                  timeout=a.client_timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"benchmark client timed out after {a.client_timeout:g}s; see {log}") from exc
     if result.returncode:
         raise RuntimeError(f"client failed ({result.returncode}); see {log}")
     return parse_log(Path(log).read_text(errors="replace"),c if witness else a.num_prompts)
@@ -478,11 +488,16 @@ def run(a):
         (proof/"phase.txt").write_text("startup")
         v=checkpoint["vocab_size"]
         print(f"[serving] untimed sampler witness, vocabulary={v}",flush=True)
-        with server(a,"stock",proof/"server.log",witness_dir=proof):
-            for c in a.concurrency:
-                (proof/"phase.txt").write_text(f"probe_c{c}")
-                run_client(a,c,proof/f"c{c}.log",witness=True)
-        evidence=witness_evidence(proof,v,a.concurrency)
+        try:
+            with server(a,"stock",proof/"server.log",witness_dir=proof):
+                for c in a.concurrency:
+                    (proof/"phase.txt").write_text(f"probe_c{c}")
+                    run_client(a,c,proof/f"c{c}.log",witness=True)
+            evidence=witness_evidence(proof,v,a.concurrency)
+        except (OSError,RuntimeError,ValueError) as exc:
+            if not a.allow_witness_failure:raise
+            evidence["witness_error"]=str(exc)
+            print(f"[serving] WARNING: witness failed; timing unverified Stock: {exc}",flush=True)
     write(root/"qrita_evidence.json",evidence)
     manifest["stock_sampler"]=evidence["sampler"]
     manifest["full_vocab_dispatch_confirmed"]=evidence["full_vocab_dispatch_confirmed"]

@@ -188,3 +188,44 @@ Each output directory contains:
 
 Only finished paired runs are included in the cross-model summary. Keep the
 same-state correctness tests separate from HTTP throughput measurements.
+
+### Overnight L40S matrix (Qwen3.5-9B / Qwen3.6-35B / Gemma4-26B)
+
+Run all eight paired HTTP experiments (16 timed Stock/LightHead server
+configurations) sequentially from the benchmark container:
+
+```bash
+python scripts/benchmark_matrix.py --out runs/server_night
+```
+
+For a detached overnight run:
+
+```bash
+nohup python scripts/benchmark_matrix.py --out runs/server_night > server_night.log 2>&1 &
+```
+
+The matrix contains Qwen3.5-9B GPTQ INT4 with plain / EAGLE3 (3 greedy draft
+tokens, stochastic target), TP1 / TP2; Qwen3.6-35B-A3B AWQ and
+Gemma4-26B-A4B AWQ with plain decoding, TP1 / TP2. TP2 EAGLE3 currently
+uses a native draft head and the LightHead target path when qualified.
+All cases use C=1,8,16,32, 128 Spec-Bench requests, max 256 output tokens,
+temperature .6, top-k 20, top-p .95, one timed repeat, and the L40S memory
+settings above. TP1 uses GPU 0, TP2 GPUs 0,1 (override `--devices` if
+needed). Use `--repeats 3` for additional samples. No accuracy audit or
+paired timing probe is enabled.
+
+The runner preserves every attempt with its own logs, enforces startup
+and client deadlines, and proceeds to the next pair if one fails. An
+untimed sampler witness failure is labeled unverified Stock rather than
+preventing the timed run. Stop other vLLM servers on port 8000 first.
+Re-running the same command and output directory resumes only unfinished
+pairs; completed ones are validated and skipped. Failed cases can be
+retried in the same invocation with `--retries 1`.
+Use `--dry-run` to inspect the eight exact commands.
+
+Results are refreshed after each pair in
+`runs/server_night/matrix_summary.md` and `matrix_summary.csv`.
+The manifest records per-case attempts and output paths. A completed
+pair includes actual serving evidence and Stock sampler attribution;
+a missing fast-path qualification is flagged, not silently presented
+as successful acceleration.

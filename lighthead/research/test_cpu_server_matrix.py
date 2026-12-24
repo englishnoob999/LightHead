@@ -1,0 +1,87 @@
+"""CPU-only matrix controller tests: command coverage, failed-case resume."""
+import csv
+from pathlib import Path
+import socket
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from lighthead.research import server_matrix as m, server_benchmark as b
+from lighthead.utils.common import read, write, csvwrite
+
+
+class ServerMatrixTests(unittest.TestCase):
+    def args(self,d):
+        root=Path(d);dataset=root/"spec_bench.jsonl";dataset.write_text("{}\n")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+        return m.parser().parse_args(["--out",str(root/"runs"),"--input-dataset",str(dataset),
+                                      "--port",str(port),"--concurrency","1","8","16","32"])
+
+    def test_all_eight_pairs(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d)
+            cs=m.cases()
+            self.assertEqual(len(cs),8)
+            self.assertEqual(len({c.key for c in cs}),8)
+            self.assertEqual({(c.tp,bool(c.draft)) for c in cs if c.model==m.QWEN35},
+                             {(1,False),(2,False),(1,True),(2,True)})
+            for model in (m.QWEN36,m.GEMMA):
+                self.assertEqual({(c.tp,bool(c.draft)) for c in cs if c.model==model},{(1,False),(2,False)})
+            for c in cs:
+                args=b.parser().parse_args(m.command(a,c,Path(d)/c.key)[2:])
+                b.validate(args)
+                self.assertEqual(args.devices,"0" if c.tp==1 else "0,1")
+                self.assertEqual(args.draft_model,c.draft)
+                self.assertTrue(args.spec_sparse_union)
+                self.assertFalse(args.fused_restore)
+                self.assertFalse(args.spec_shadow)
+                self.assertFalse(args.spec_timing)
+                self.assertTrue(args.allow_witness_failure)
+                self.assertEqual(args.client_timeout,1800)
+                self.assertEqual(args.repeats,1)
+
+    def test_continue_resume_and_summary(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d)
+            seen=[]
+            fail={m.cases()[1].key}
+            def fake(cmd,**kwargs):
+                args=b.parser().parse_args(cmd[2:])
+                out=args.out;key=out.parent.name;seen.append(key)
+                self.assertFalse(out.exists())
+                out.mkdir()
+                if key in fail:
+                    write(out/"manifest.json",dict(complete=False))
+                    return SimpleNamespace(returncode=1)
+                manifest=dict(complete=True,git_revision="fake",
+                              settings={k:getattr(args,k) for k in ("model","tp","dtype","draft_model","concurrency","repeats")})
+                write(out/"manifest.json",manifest)
+                csvwrite(out/"summary.csv",[dict(model=args.model,tp=args.tp,c=c,decoding="eagle3" if args.draft_model else "plain",
+                    stock_repeats=args.repeats,lighthead_repeats=args.repeats,stock_tok_s=100,lighthead_tok_s=110,
+                    stock_sampler="native_triton_top_k_top_p",acceleration_status="target_replay_only" if args.draft_model and args.tp==2 else
+                    "target_and_draft_replay" if args.draft_model else "qualified") for c in args.concurrency])
+                return SimpleNamespace(returncode=0)
+            with patch.object(m.shutil,"which",return_value="/fake/vllm"):
+                self.assertEqual(m.execute(a,runner=fake),1)
+                self.assertEqual(len(seen),8)
+                manifest=read(a.out/"matrix_manifest.json")
+                self.assertFalse(manifest["complete"])
+                self.assertEqual(manifest["results"][m.cases()[1].key]["status"],"failed")
+                with (a.out/"matrix_summary.csv").open() as f:self.assertEqual(len(list(csv.DictReader(f))),28)
+                self.assertIn("failed",(a.out/"matrix_summary.md").read_text())
+                fail.clear();seen.clear()
+                self.assertEqual(m.execute(a,runner=fake),0)
+                self.assertEqual(seen,[m.cases()[1].key])
+                manifest=read(a.out/"matrix_manifest.json")
+                self.assertTrue(manifest["complete"])
+                self.assertEqual(len(manifest["results"][m.cases()[1].key]["attempts"]),2)
+                with (a.out/"matrix_summary.csv").open() as f:self.assertEqual(len(list(csv.DictReader(f))),32)
+                seen.clear()
+                self.assertEqual(m.execute(a,runner=fake),0)
+                self.assertEqual(seen,[])
+                a.repeats=2
+                with self.assertRaises(ValueError):m.execute(a,runner=fake)
+
+
+if __name__=="__main__":unittest.main()
