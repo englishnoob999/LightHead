@@ -53,6 +53,24 @@ class QritaTests(unittest.TestCase):
         self.assertIs(nested.apply_top_k_top_p_triton,fake_qrita)
         self.assertTrue(w.evidence(32,100)['confirmed'])
 
+    def test_vendor_source_without_attribution(self):
+        ops=NS(HAS_TRITON=True,apply_top_k_top_p_triton=fake_qrita)
+        torch=NS(float32='f32',cuda=NS(is_current_stream_capturing=lambda:False))
+        with tempfile.TemporaryDirectory() as d:
+            source=Path(d)/'topk_topp_triton.py'
+            source.write_text('def apply_top_k_top_p_triton(logits,k,p): return logits\n')
+            with patch('lighthead.research.qrita_offline.inspect.getsourcefile',return_value=str(source)):
+                w=DispatchWitness(ops,torch)
+            w.arm('warmup_c1')
+            caller={'__name__':'vllm.v1.worker.gpu.sample.sampler','ops':ops,
+                    'logits':NS(is_cuda=True,dtype='f32',shape=(1,100))}
+            exec('out=ops.apply_top_k_top_p_triton(logits,20,.95)',caller)
+            w.restore()
+            evidence=w.evidence(1,100)
+            self.assertTrue(evidence['confirmed'])
+            self.assertFalse(evidence['qrita_source_marker'])
+            self.assertEqual(evidence['implementation'],'native_triton_top_k_top_p')
+
     def test_missing_triton_dispatch_rejected(self):
         with self.assertRaisesRegex(RuntimeError,'not found'):
             DispatchWitness(NS(HAS_TRITON=True),NS())

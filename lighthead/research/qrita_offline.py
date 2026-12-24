@@ -31,8 +31,11 @@ class DispatchWitness:
         if source is None:
             raise RuntimeError('vLLM Qrita Triton source unavailable')
         self.source = Path(source)
-        if 'qrita' not in self.source.read_text().lower():
-            raise RuntimeError('vLLM Qrita Triton implementation not found')
+        # Vendor builds may omit the paper attribution from the source.
+        # The name is informational, not an execution/compatibility gate.
+        self.qrita_source_marker = 'qrita' in self.source.read_text().lower()
+        if not self.qrita_source_marker:
+            print('[LightHead] Native Triton top-k/top-p comparison; Qrita attribution absent in installed source',flush=True)
         self.records = set()
         self.phase = 'startup'
 
@@ -69,7 +72,9 @@ class DispatchWitness:
         if not rows or self.ops.apply_top_k_top_p_triton is not self.original:
             raise RuntimeError(f'Qrita dispatch not witnessed for C={c}; no Qrita timing reported')
         return dict(confirmed=True, restored_before_timing=True, source=str(self.source),
-                    sha256=hashlib.sha256(self.source.read_bytes()).hexdigest(), dispatches=rows)
+                    sha256=hashlib.sha256(self.source.read_bytes()).hexdigest(),
+                    implementation='native_triton_top_k_top_p',
+                    qrita_source_marker=self.qrita_source_marker,dispatches=rows)
 
 
 def worker(cfg):
@@ -132,4 +137,5 @@ def worker(cfg):
             evaluate_case(case,llm,SamplingParams,kw,flush,[],[],[],root,progress)
         finally:
             if ops.apply_top_k_top_p_triton is witness.wrapped:witness.restore()
-        result=read(cr/'result.json');result.update(sampler='qrita',qrita_dispatch_confirmed=True);write(cr/'result.json',result)
+        result=read(cr/'result.json');result.update(sampler='qrita' if witness.qrita_source_marker else 'native_triton_top_k_top_p',
+                      qrita_dispatch_confirmed=True);write(cr/'result.json',result)

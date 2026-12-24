@@ -111,7 +111,9 @@ or online serving measurement. Active top-k and top-p are required.
 
 The Qrita baseline uses the original vLLM Triton top-k/top-p dispatch.
 Compatibility is determined by the installed dispatch API and witnessed
-execution rather than a fixed release number. A
+execution rather than a fixed release number. Vendor builds without Qrita
+attribution are identified as native Triton in the witness metadata; the
+legacy comparison column names are retained. A
 forwarding-only witness records calls during initialization/capture and each
 case's untimed warmup; the original function is restored before timing. If no
 applicable Qrita dispatch is witnessed, the comparison fails rather than
