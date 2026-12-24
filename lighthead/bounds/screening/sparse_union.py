@@ -17,13 +17,35 @@ def enabled():
     return sparse_mask_enabled() and os.getenv('LIGHTHEAD_SPARSE_UNION','1')!='0'
 
 
+def select_spec(path,state):
+    """Opt-in speculative sparse union, only with the validated-list path.
+
+    Evaluated at graph construction, not from GPU values on replay. Record
+    the selected route so timing/qualification can identify actual usage.
+    Ordinary-mode selection and the global sparse-union disable stay intact.
+    """
+    use=(os.getenv('LIGHTHEAD_SPEC_SPARSE_UNION','0')=='1' and enabled()
+         and getattr(path.head,'sparse_initial_store',False))
+    if use and not getattr(path,'spec_sparse_union',False):
+        print(f'[LightHead] Spec sparse Native rescue union enabled M={path.m} path={type(path).__name__}',flush=True)
+    path.spec_sparse_union=use
+    state['spec_sparse_union']=use
+    return use
+
+
 @tr.jit
 def _union(Seed,Terminal,Count,Mask,Seen,Ids,Total,Bad,
            M:tl.constexpr,N:tl.constexpr,S:tl.constexpr,CAP:tl.constexpr,
-           B:tl.constexpr,CTAS:tl.constexpr,ActualM=None,Rows=None):
+           B:tl.constexpr,CTAS:tl.constexpr,ActualM=None,Rows=None,
+           GROUP:tl.constexpr=None):
     row=tl.program_id(1);pid=tl.program_id(0)
     active=True if ActualM is None else row<tl.load(ActualM)
-    if Rows is not None:active=active&tl.load(Rows+row)
+    if Rows is not None:
+        member=tl.load(Rows+row)
+        # Legacy callers supply a boolean pending mask. Spec callers supply
+        # row_bad for primary group 0, or explicit -1/0/1 retry labels.
+        if GROUP is None:active=active&(member!=0)
+        else:active=active&(member==GROUP)
     if active:
         raw=tl.load(Count+row)
         count_ok=(raw>=0)&(raw<=N-S)
@@ -55,9 +77,10 @@ def _union(Seed,Terminal,Count,Mask,Seen,Ids,Total,Bad,
                 tl.store(Ids+dst,key.to(tl.int32),unique&(dst>=0)&(dst<CAP))
 
 
-def compact(state,ids,count,bad,n,m,cap,actual_m=None,rows=None):
+def compact(state,ids,count,bad,n,m,cap,actual_m=None,rows=None,*,group=None):
+    if group is not None and rows is None:raise ValueError('group requires row labels')
     seen=torch.zeros(tr.cdiv(n,32),device=ids.device,dtype=torch.int32)
     s=state['seed'].shape[1]
     ctas=4
     _union[(ctas,m)](state['seed'],state['terminal_ids'],state['terminal'],
-        state['mask'],seen,ids,count,bad,m,n,s,cap,64,ctas,actual_m,rows,num_warps=2)
+        state['mask'],seen,ids,count,bad,m,n,s,cap,64,ctas,actual_m,rows,group,num_warps=2)

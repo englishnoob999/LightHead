@@ -446,54 +446,68 @@ The [technical report](TECHNICAL_REPORT.md) and
 [directed bounds proof](bounds_directed_proof.md) explain the underlying
 numerical assumptions.
 
-### Experimental Tensor Core residual prefilter (opt-in)
+### Experimental fused restoration and sparse speculative union
 
-`--tc-refine` in the offline and serving benchmark CLI (or
-`LIGHTHEAD_TC_REFINE=1` for manual serving) enables a shared FP16, M>=16
-first-plane prefilter on the progressive fused path. It uses two INT8
-activation digits and exact INT32 sign-plane dots over the union of
-16 queries' candidate IDs. The actual activation quantization residual
-is bounded by an outward L1 sum. Every residual-scale multiplication,
-group accumulation and final upper bound is outward rounded. A token
-can be removed only if its certified rounded upper bound is strictly
-below the existing seed cutoff and consistent with its initial interval.
-All remaining candidates retain the existing three-plane refinement;
-final Native/interval rescoring and sampling are unchanged.
+The earlier two-digit Tensor Core residual prefilter was removed after
+it increased Q128 refinement latency (486 to 848 us). The following
+independent, opt-in ablations instead preserve the existing directed bounds
+and reduce intermediate writes or vocabulary scanning:
 
-This experimental path is **off by default**. The extra workspace is one
-32-bit membership word per vocabulary ID per 16-query group, a bounded
-union list (32,768 IDs per group), two INT8 copies of the hidden state,
-and small group metadata. Residual weight bits are unpacked in the kernel;
-no expanded dense FP16 residual weights are saved. Union overflow keeps
-the original candidate list. Invalid list data still fails closed.
-BF16, split-INT8, full-head audit/snapshots and stage-count diagnostics
-use the original path. No performance improvement is assumed.
+* `--fused-restore` (`LIGHTHEAD_FUSED_RESTORE=1` for manual serving).
+* `--spec-sparse-union` (`LIGHTHEAD_SPEC_SPARSE_UNION=1` for manual serving).
 
-GPU unit test:
+The fused restoration path requires the existing INT8 outward norm screen
+with FP32 rechecking, three sign residual planes, sparse storage and
+M>=16. It keeps the original rounding directions and seed handling, but
+restores and refines candidates in one kernel instead of emitting an
+intermediate restored list. Full audit, snapshots and stage-count traces
+retain the original path. Dynamic requests that require more than the seed
+set use the original dense initial-bound re-emission and refinement.
+
+The sparse union path deduplicates the already validated seed/terminal lists
+of selected rows with a vocabulary bitset, rather than reading a dense
+mask across the vocabulary for each selected row. Group labels, padded
+rows, malformed list checks and full-count overflow routing are preserved.
+TP1/TP2 speculative primary and retry routes share this helper; the
+ordinary TP1 sparse union remains unchanged.
+
+The fused FP32 reduction tree can differ from the old tiled restoration:
+outward rounding still encloses the true residual dot and cutoff ties are
+retained. This is a bound-preserving transformation, not a claim of
+bitwise-identical intermediate endpoints or of improved measured throughput.
+
+GPU regression tests:
 
 ```bash
-python -m unittest -v lighthead.bounds.screening.test_cuda_tc_refine
+python -m unittest -v lighthead.native.lt_backend.test_cuda_fused_restore \
+  lighthead.bounds.screening.test_cuda_sparse_union
 ```
 
-TP1 paired speculative profile, identical target/draft and workload in
-both runs. The profile is untimed for throughput purposes; inspect
-`refine_us`, candidate counts, union size, overflow and mismatches:
+Both are disabled by default. For a TP1 EAGLE3 comparison use the same
+model, draft checkpoint and workload in every profile. These profiles
+are diagnostic-only (they run paired Native sampling); do not use their
+throughput as serving benchmark data.
 
 ```bash
-for mode in base tc; do
+for mode in base restore union both; do
   extra=()
-  if [ "$mode" = tc ]; then extra+=(--tc-refine); fi
+  if [ "$mode" = restore ] || [ "$mode" = both ]; then extra+=(--fused-restore); fi
+  if [ "$mode" = union ] || [ "$mode" = both ]; then extra+=(--spec-sparse-union); fi
   python scripts/benchmark_serving.py \
     --model InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
     --draft-model BLR2/Eagle3-Qwen3.5-9B \
     --devices 0 --tp 1 --dtype half --platform L40S \
-    --spec-timing --concurrency 32 --num-prompts 64 --output-len 256 \
-    --out "runs/tc_refine_profile_${mode}" "${extra[@]}"
+    --spec-timing --concurrency 32 --num-prompts 256 --output-len 256 \
+    --out "runs/fusion_profile_${mode}" "${extra[@]}"
 done
 ```
 
-For each profile inspect `profile.log`. The experimental log must show
-`tc_survivors_per_row` and `tc_union_total`; otherwise the path was not
-observed. Test end-to-end using `--spec-shadow --tc-refine` separately
-and run ordinary `verify_same_state.py --tc-refine --verify-dynamic-sampling`
-with the normal model/workload arguments before measuring throughput.
+Compare `initial_bounds_us + refine_us` (not refinement alone, because
+the fused kernel moves the FP32 restoration across the timing boundary),
+`native_union_us`, `screen_us`, and `graph_us` in `profile.log`.
+Read `fused_restore_active` and `spec_sparse_union_active` to confirm
+the requested experimental paths were actually used. Keep the original
+route if an ablation is slower or qualification fails. Confirm same-state
+matching with `--spec-shadow` separately before timed serving comparisons.
+For ordinary verification, `verify_same_state.py --fused-restore` enables
+the restoration ablation; use the normal workload arguments.

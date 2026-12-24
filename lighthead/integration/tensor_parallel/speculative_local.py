@@ -9,6 +9,7 @@ import triton as tr
 import triton.language as tl
 from .path import LocalPath
 from lighthead.bounds.screening.kernels import union_compact
+from lighthead.bounds.screening.sparse_union import compact as sparse_union,select_spec
 from lighthead.bounds.directed.kernels import native_rows
 from lighthead.core.metadata.kernels import pack_union
 from lighthead.native.lt_backend.row_fallback import _plan_rows
@@ -137,8 +138,12 @@ class StochasticLocalPath(LocalPath):
         self.packed_count=ct
         mb=tr.next_power_of_2(m);tile=min(64,4096//mb) if m>16 else 256
         grid=(tr.cdiv(n,tile),)
+        use_sparse=select_spec(self,s)
         def compact(rows,group):
-            union_compact[grid](s['mask'],ids,ct,ub,n,m,mb,c,tile,rows,group,num_warps=4)
+            if use_sparse:
+                sparse_union(s,ids,ct,ub,n,m,c,self.spec_actual_m,rows=rows,group=group)
+            else:
+                union_compact[grid](s['mask'],ids,ct,ub,n,m,mb,c,tile,rows,group,num_warps=4)
         def rescore(rows,group):
             z=h.native_linear(x,self.gather(ids,ct,c,ub))
             if self.policy=='interval':

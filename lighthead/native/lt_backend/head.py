@@ -59,6 +59,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         self.sparse_initial_store=bool(serving)
         self.norm_int8_metadata=None
         self.norm_int8_recheck=os.getenv('LIGHTHEAD_NORM_RECHECK','1')!='0'
+        self.fused_restore=os.getenv('LIGHTHEAD_FUSED_RESTORE','0')=='1'
         if (sparse_initial_write_enabled(sparse_mask_enabled(),serving)
                 and os.getenv('LIGHTHEAD_NORM_INT8','1')!='0'
                 and getattr(self,'split_mode','split')=='split'
@@ -69,34 +70,35 @@ class NativeRescoreHead(ProgressiveResidualHead):
             # original path if the quantization geometry is not usable.
             if bool((s>0).all().item()):self.norm_int8_metadata=(q,s)
 
-        # Experimental independent prefilter; no changes to the default path.
-        self.tc_refine_metadata=None
-        if (serving and os.getenv('LIGHTHEAD_TC_REFINE')=='1'
-                and self.w.dtype==torch.float16
-                and getattr(self,'split_bits',None) is None
-                and getattr(self,'split_mode','split')=='split'
-                and getattr(self,'pipeline',None)=='optimized'
-                and self.planes and self.planes[0][4]==1
-                and self.g in (32,64,128,256,512) and self.d%self.g==0
-                and self.ng<=1024 and torch.cuda.get_device_capability(self.w.device)>=(7,5)):
-            from lighthead.bounds.screening.norm_int8 import quantize_norms
-            rq,rs=quantize_norms(self.planes[0][2])
-            if bool((rs>0).all().item()):
-                self.tc_refine_metadata=(rq,rs)
-                print('[LightHead] TC residual prefilter enabled: M>=16, two INT8 digits, groups of 16',flush=True)
-
-    def tc_refine_active(self,m,sparse,snapshots,profile_counts=False):
-        return bool(m>=16 and sparse and not snapshots and not profile_counts
-                    and getattr(self,'tc_refine_metadata',None) is not None)
-
-    def tc_prefilter(self,hp,an,hn,zh,lo,hi,t,src,ct,dst,nc,bad,*,rowwise,actual_m):
-        from lighthead.bounds.screening.tc_refine import prefilter
-        p,s=self.planes[0][:2]
-        return prefilter(hp,an,hn,self.wn,zh,lo,hi,t,src,ct,dst,nc,bad,
-            p,s,self.tc_refine_metadata,self.acc,qg=self.g,rowwise=rowwise,actual_m=actual_m)
-
     def norm_int8_active(self,m,sparse_store):
         return bool(sparse_store and m>=16 and getattr(self,'norm_int8_metadata',None) is not None)
+
+    def fused_restore_active(self,m,sparse_store,*,snapshots=False,profile_counts=False):
+        active=(getattr(self,'fused_restore',False) and self.norm_int8_active(m,sparse_store)
+                and self.norm_int8_recheck and getattr(self,'split_bits',None) is None
+                and self.pipeline=='optimized' and len(self.planes)==3
+                and all(p[4]==1 for p in self.planes)
+                and not (snapshots or profile_counts))
+        if active:
+            seen=getattr(self,'_fused_restore_logged',set())
+            if m not in seen:
+                print(f'[LightHead] fused FP32 restore/refine enabled M={m}',flush=True)
+                self._fused_restore_logged=seen|{m}
+        return active
+
+    def emit_fused_restore_coarse(self,y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,
+                                  *,rowwise,actual_m,pad_lo=False):
+        from lighthead.bounds.screening.norm_int8 import emit_norm_int8
+        rq,rs=self.norm_int8_metadata
+        emit_norm_int8(y,self.qn,self.wn,hn,an,rq,rs,zl,zh,lo,hi,sm,t,src,ct,bad,mask,self.acc,
+                       rowwise=rowwise,actual_m=actual_m,pad_lo=pad_lo,write_bounds=False)
+
+    def refine_fused_restore(self,hp,an,hn,y,seed,src,ct,zl,zh,lo,hi,t,initial,dst,nc,bad,
+                             *,rowwise,actual_m):
+        from lighthead.bounds.screening.fused_restore import restore_refine
+        restore_refine(hp,an,hn,y,self.qn,self.wn,self.r0,seed,src,ct,self.planes,zl,zh,lo,hi,t,
+                       initial,dst,nc,bad,self.acc,self.g,self.ctas,self.warps,
+                       rowwise=rowwise,actual_m=actual_m)
 
     def emit_initial_norm_int8(self,y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,
                                 seed,dst,*,rowwise,direct_int8,actual_m,pad_lo=False):
@@ -265,22 +267,24 @@ class NativeRescoreHead(ProgressiveResidualHead):
         sparse=sparse_mask_enabled(snapshots)
         sparse_store=sparse_initial_write_enabled(sparse,getattr(self,'sparse_initial_store',False))
         mask=self.dense_mask('mask',m,n,dev) if prune_bounds or sparse else None
-        if self.norm_int8_active(m,sparse_store):
+        fused_restore=self.fused_restore_active(m,sparse_store,snapshots=snapshots)
+        if fused_restore:
+            self.emit_fused_restore_coarse(y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,
+                                           rowwise=False,actual_m=actual_m)
+        elif self.norm_int8_active(m,sparse_store):
             self.emit_initial_norm_int8(y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,seed,dst,
                                        rowwise=False,direct_int8=direct_int8,actual_m=actual_m)
         else:
             initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,False,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,num_warps=4,enable_fp_fusion=False)
-        initial=ct if direct_int8 else ct.clone();stages=[]
+        initial=torch.zeros_like(ct) if fused_restore else (ct if direct_int8 else ct.clone());stages=[]
         if profile:profile.mark('initial_end')
         if head_events is not None:head_events[3].record()
-        tc_union=tc_survivors=None
-        if self.tc_refine_active(m,sparse,snapshots):
-            tc_union=self.tc_prefilter(hp,an,hn,zh,lo,hi,t,src,ct,dst,nc,bad,
-                rowwise=False,actual_m=actual_m)
-            src,dst=dst,src;ct,nc=nc,ct;nc.zero_()
-            tc_survivors=ct
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
-        if getattr(self,'split_bits',None)==(8,0):
+        if fused_restore:
+            self.refine_fused_restore(hp,an,hn,y,seed,src,ct,zl,zh,lo,hi,t,initial,dst,nc,bad,
+                                      rowwise=False,actual_m=actual_m)
+            src,ct=dst,nc
+        elif getattr(self,'split_bits',None)==(8,0):
             # Certified full INT8 screening is already the terminal list.
             # Retain seed intervals, mask/list validation and qualified FP16 rescore.
             pass
@@ -319,8 +323,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),ActualM=actual_m,num_warps=4)
         if profile:profile.mark('validate_end')
         if head_events is not None:head_events[5].record()
-        result=dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
-        if tc_union is not None:result.update(tc_union=tc_union,tc_survivors=tc_survivors)
+        result=dict(fused_restore=fused_restore,mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
         if profile:result['counts']=counts
         return result
 
@@ -413,22 +416,6 @@ class NativeRescoreHead(ProgressiveResidualHead):
         large_k_needed=(runtime_k>seed_count).any() if runtime_k is not None and not rowwise else None
         def original_initial():
             initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,rowwise,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,PAD_LO=runtime_k is not None,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,FullStore=large_k_needed if sparse_store else None,num_warps=4,enable_fp_fusion=False)
-        if self.norm_int8_active(m,sparse_store):
-            def integer_initial():
-                self.emit_initial_norm_int8(y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,seed,dst,
-                    rowwise=rowwise,direct_int8=direct_int8,actual_m=actual_m,pad_lo=runtime_k is not None)
-            if large_k_needed is None:
-                integer_initial()
-            else:
-                # Large-K re-emission consumes complete, original bounds.
-                # Both conditional bodies can execute during eager warmup.
-                if_body(~large_k_needed,integer_initial)
-                def dense_initial():
-                    ct.zero_()
-                    original_initial()
-                if_body(large_k_needed,dense_initial)
-        else:
-            original_initial()
         if runtime_k is not None and not rowwise:
             if if_body is None or not seed_count<=max_k<=n:raise ValueError('dynamic candidate geometry')
             from lighthead.bounds.screening.kernels import reemit_large
@@ -444,49 +431,93 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 bad.bitwise_or_(((runtime_k<1)|(runtime_k>max_k)).any().to(bad.dtype))
                 ct.copy_(torch.where(large,0,ct))
                 reemit_large[(tr.cdiv(n,256),m)](hi,sm,t,runtime_k,src,ct,bad,n,seed_count,256,ActualM=actual_m,num_warps=4)
-            if_body(large_k_needed,large_k)
-        initial=ct if direct_int8 else ct.clone();stages=[];stage_counts=[]
-        if head_events is not None:head_events[3].record()
-        tc_union=tc_survivors=None
-        if self.tc_refine_active(m,sparse,snapshots,profile_counts):
-            tc_union=self.tc_prefilter(hp,an,hn,zh,lo,hi,t,src,ct,dst,nc,bad,
-                rowwise=rowwise,actual_m=actual_m)
-            src,dst=dst,src;ct,nc=nc,ct;nc.zero_()
-            tc_survivors=ct
-        if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
-        if getattr(self,'split_bits',None)==(8,0):
-            # Certified full INT8 screening is already the terminal list.
-            # Retain seed intervals, mask/list validation and qualified FP16 rescore.
-            pass
-        elif getattr(self,'split_bits',None) is not None:
-            from lighthead.bounds.screening.split_int8 import refine_split_int8
-            p,s,r,_,b,_mul=self.planes[0]
-            refine_split_int8[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,rowwise,ActualM=actual_m,num_warps=self.warps,enable_fp_fusion=False)
+        fused_restore=self.fused_restore_active(m,sparse_store,snapshots=snapshots,
+            profile_counts=profile_counts)
+        if fused_restore and large_k_needed is not None:
+            initial=torch.zeros_like(ct);stages=[];stage_counts=[]
+            small_k=~large_k_needed
+            if head_events is not None:head_events[3].record()
+            def fused_small():
+                self.emit_fused_restore_coarse(y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,
+                    rowwise=rowwise,actual_m=actual_m,pad_lo=True)
+                self.refine_fused_restore(hp,an,hn,y,seed,src,ct,zl,zh,lo,hi,t,initial,dst,nc,bad,
+                    rowwise=rowwise,actual_m=actual_m)
+            def original_large():
+                ct.zero_();nc.zero_()
+                original_initial()
+                large_k()
+                initial.copy_(ct)
+                ps=[p[:3] for p in self.planes]
+                refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],
+                    self.wn,zl,zh,lo,hi,t,dst,nc,bad,bad,bad,bad,bad,bad,bad,bad,bad,
+                    n,d,self.g,self.ng,self.acc,db,gb,self.ctas,False,3,rowwise,False,
+                    ActualM=actual_m,num_warps=self.warps,enable_fp_fusion=False)
+            if_body(small_k,fused_small)
+            if_body(large_k_needed,original_large)
             src,ct=dst,nc
-            if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
-        elif self.pipeline=='split':
-            for p,s,r,_,b,_mul in self.planes:
-                nc.zero_()
-                refine_emit[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,rowwise,ActualM=actual_m,num_warps=self.warps,enable_fp_fusion=False)
-                src,dst=dst,src;ct,nc=nc,ct
-                if profile_counts:stage_counts.append(ct.clone())
-                if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+            fused_restore=small_k  # graph-owned scalar: actual replay route
         else:
-            ps=[p[:3] for p in self.planes];np=len(ps);ps+=ps[-1:]*(3-np)
-            if snapshots:
-                ml=lo.clone();mu=hi.clone();mi=torch.empty_like(src);mc=torch.zeros_like(ct)
-                ml2=lo.clone();mu2=hi.clone();mi2=torch.empty_like(src);mc2=torch.zeros_like(ct)
+            if fused_restore:
+                self.emit_fused_restore_coarse(y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,
+                    rowwise=rowwise,actual_m=actual_m,pad_lo=runtime_k is not None)
+            elif self.norm_int8_active(m,sparse_store):
+                def integer_initial():
+                    self.emit_initial_norm_int8(y,hn,an,zl,zh,lo,hi,sm,t,src,ct,bad,mask,seed,dst,
+                        rowwise=rowwise,direct_int8=direct_int8,actual_m=actual_m,pad_lo=runtime_k is not None)
+                if large_k_needed is None:
+                    integer_initial()
+                else:
+                    # Large-K re-emission consumes complete, original bounds.
+                    # Both conditional bodies can execute during eager warmup.
+                    if_body(~large_k_needed,integer_initial)
+                    def dense_initial():
+                        ct.zero_()
+                        original_initial()
+                    if_body(large_k_needed,dense_initial)
             else:
-                ml=mu=mi=ml2=mu2=mi2=bad
-                mc=torch.zeros_like(ct) if profile_counts else bad
-                mc2=torch.zeros_like(ct) if profile_counts else bad
-            refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],self.wn,zl,zh,lo,hi,t,dst,nc,ml,mu,mi,mc,ml2,mu2,mi2,mc2,bad,n,d,self.g,self.ng,self.acc,db,gb,self.ctas,snapshots,np,rowwise,profile_counts,ActualM=actual_m,num_warps=self.warps,enable_fp_fusion=False)
-            if snapshots:
-                stages.append((ml,mu,mc))
-                if np==3:stages.append((ml2,mu2,mc2))
-            src,ct=dst,nc
-            if profile_counts:stage_counts=[mc,mc2,ct]
+                original_initial()
+            if large_k_needed is not None:
+                if_body(large_k_needed,large_k)
+            initial=torch.zeros_like(ct) if fused_restore else (ct if direct_int8 else ct.clone());stages=[];stage_counts=[]
+            if head_events is not None:head_events[3].record()
             if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+            if fused_restore:
+                self.refine_fused_restore(hp,an,hn,y,seed,src,ct,zl,zh,lo,hi,t,initial,dst,nc,bad,
+                                          rowwise=rowwise,actual_m=actual_m)
+                src,ct=dst,nc
+            elif getattr(self,'split_bits',None)==(8,0):
+                # Certified full INT8 screening is already the terminal list.
+                # Retain seed intervals, mask/list validation and qualified FP16 rescore.
+                pass
+            elif getattr(self,'split_bits',None) is not None:
+                from lighthead.bounds.screening.split_int8 import refine_split_int8
+                p,s,r,_,b,_mul=self.planes[0]
+                refine_split_int8[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,rowwise,ActualM=actual_m,num_warps=self.warps,enable_fp_fusion=False)
+                src,ct=dst,nc
+                if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+            elif self.pipeline=='split':
+                for p,s,r,_,b,_mul in self.planes:
+                    nc.zero_()
+                    refine_emit[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,rowwise,ActualM=actual_m,num_warps=self.warps,enable_fp_fusion=False)
+                    src,dst=dst,src;ct,nc=nc,ct
+                    if profile_counts:stage_counts.append(ct.clone())
+                    if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
+            else:
+                ps=[p[:3] for p in self.planes];np=len(ps);ps+=ps[-1:]*(3-np)
+                if snapshots:
+                    ml=lo.clone();mu=hi.clone();mi=torch.empty_like(src);mc=torch.zeros_like(ct)
+                    ml2=lo.clone();mu2=hi.clone();mi2=torch.empty_like(src);mc2=torch.zeros_like(ct)
+                else:
+                    ml=mu=mi=ml2=mu2=mi2=bad
+                    mc=torch.zeros_like(ct) if profile_counts else bad
+                    mc2=torch.zeros_like(ct) if profile_counts else bad
+                refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],self.wn,zl,zh,lo,hi,t,dst,nc,ml,mu,mi,mc,ml2,mu2,mi2,mc2,bad,n,d,self.g,self.ng,self.acc,db,gb,self.ctas,snapshots,np,rowwise,profile_counts,ActualM=actual_m,num_warps=self.warps,enable_fp_fusion=False)
+                if snapshots:
+                    stages.append((ml,mu,mc))
+                    if np==3:stages.append((ml2,mu2,mc2))
+                src,ct=dst,nc
+                if profile_counts:stage_counts=[mc,mc2,ct]
+                if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
         if head_events is not None:head_events[4].record()
         if sparse:
             counts=sparse_validate_mask(lo,hi,sm,t,mask,src,ct,bad,seed_count,
@@ -496,6 +527,4 @@ class NativeRescoreHead(ProgressiveResidualHead):
             validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,ActualM=actual_m,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),rowwise,ActualM=actual_m,num_warps=4)
         if head_events is not None:head_events[5].record()
-        result=dict(stage_counts=stage_counts,mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
-        if tc_union is not None:result.update(tc_union=tc_union,tc_survivors=tc_survivors)
-        return result
+        return dict(fused_restore=fused_restore,stage_counts=stage_counts,mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)

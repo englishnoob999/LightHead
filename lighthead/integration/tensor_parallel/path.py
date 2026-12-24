@@ -3,6 +3,7 @@ import torch
 import triton as tr
 from lighthead.core.batch.path import BatchPath
 from lighthead.bounds.screening.kernels import union_compact,route_plan
+from lighthead.bounds.screening.sparse_union import compact as sparse_union,select_spec
 from lighthead.bounds.directed.kernels import native_rows
 from lighthead.core.metadata.kernels import pack_union
 from .wire import encode_local
@@ -39,7 +40,10 @@ class LocalPath(BatchPath):
         self.route.zero_();self.used_capacity.zero_()
         ids=torch.empty(c,device=x.device,dtype=torch.int32);ct=torch.zeros(1,device=x.device,dtype=torch.int32)
         row_tile=tr.next_power_of_2(m);vocab_tile=min(64,4096//row_tile) if m>16 else 256
-        union_compact[(tr.cdiv(n,vocab_tile),)](s['mask'],ids,ct,bad,n,m,row_tile,c,vocab_tile,num_warps=4)
+        if (self.spec_vocab_start is not None or self.greedy_vocab_start is not None) and select_spec(self,s):
+            sparse_union(s,ids,ct,bad,n,m,c)
+        else:
+            union_compact[(tr.cdiv(n,vocab_tile),)](s['mask'],ids,ct,bad,n,m,row_tile,c,vocab_tile,num_warps=4)
         self.packed_count=ct
         flags=torch.empty(1,device=x.device,dtype=torch.bool)
         route_plan[(1,)](ct,s['ok'],self.force,bad,flags,n,(c,),num_warps=1)

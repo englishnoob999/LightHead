@@ -191,12 +191,10 @@ class DistributedStochasticProjection:
             local,gather_us,verify=(a.elapsed_time(b)*1000 for a,b in zip(events,events[1:]))
             detail=''
             state=getattr(path,'state',None) if replayed else None
-            if state is not None and 'tc_survivors' in state:
-                initial=float(state['initial'][:rows].float().mean().item())
-                survivors=float(state['tc_survivors'][:rows].float().mean().item())
-                union=int(state['tc_union'].sum().item())
-                overflow=int((state['tc_union']>32768).sum().item())
-                detail=f' initial_candidates_per_row={initial:.1f} tc_survivors_per_row={survivors:.1f} tc_union_total={union} tc_overflow_groups={overflow}'
+            if state is not None:
+                for key in ('fused_restore','spec_sparse_union'):
+                    flag=state.get(key,False)
+                    detail+=f' {key}_active={int(flag.item() if hasattr(flag,"item") else flag)}'
             print(f'[LightHead] TP2 spec timing M={rows} Q={path.m} local_us={local:.1f} gather_us={gather_us:.1f} packet_verify_us={verify:.1f} status={status}'+detail,flush=True)
         if merged is None:
             self.counts['spec_sampling_fallback_steps']+=1

@@ -32,18 +32,21 @@ class ServerBenchmarkTests(unittest.TestCase):
         return b.parser().parse_args(['--model','example/model','--out',d+'/out',
             '--input-dataset',str(p),'--concurrency','1','32','--repeats','3'])
 
-    def test_tc_refine_and_tp1_profile_env(self):
+    def test_fusion_ablation_and_tp1_profile_env(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)
-            a.tc_refine=True
+            a.fused_restore=True
+            a.spec_sparse_union=True
             a.draft_model='example/draft'
             a.spec_timing=True
             b.validate(a)
             lh=b.server_env(a,'lighthead',base={})
-            stock=b.server_env(a,'stock',base={'LIGHTHEAD_TC_REFINE':'1','LIGHTHEAD_SPEC_TIMING':'1'})
-            self.assertEqual(lh['LIGHTHEAD_TC_REFINE'],'1')
+            stock=b.server_env(a,'stock',base={'LIGHTHEAD_FUSED_RESTORE':'1','LIGHTHEAD_SPEC_SPARSE_UNION':'1','LIGHTHEAD_SPEC_TIMING':'1'})
+            self.assertEqual(lh['LIGHTHEAD_FUSED_RESTORE'],'1')
+            self.assertEqual(lh['LIGHTHEAD_SPEC_SPARSE_UNION'],'1')
             self.assertEqual(lh['LIGHTHEAD_SPEC_TIMING'],'1')
-            self.assertNotIn('LIGHTHEAD_TC_REFINE',stock)
+            self.assertNotIn('LIGHTHEAD_FUSED_RESTORE',stock)
+            self.assertNotIn('LIGHTHEAD_SPEC_SPARSE_UNION',stock)
             self.assertNotIn('LIGHTHEAD_SPEC_TIMING',stock)
             a.spec_shadow=True
             with self.assertRaises(ValueError):b.validate(a)
@@ -260,22 +263,24 @@ class ServerBenchmarkTests(unittest.TestCase):
 
             a.spec_shadow=False
             a.spec_timing=True
-            a.tc_refine=True
+            a.fused_restore=True
+            a.spec_sparse_union=True
             a.out=Path(d)/'profile'
             calls.clear()
             @contextlib.contextmanager
             def profile_server(arg,mode,log,*,witness_dir=None):
                 self.assertEqual(b.server_env(arg,mode,base={})['LIGHTHEAD_SPEC_TIMING'],'1')
-                self.assertEqual(b.server_env(arg,mode,base={})['LIGHTHEAD_TC_REFINE'],'1')
+                self.assertEqual(b.server_env(arg,mode,base={})['LIGHTHEAD_FUSED_RESTORE'],'1')
+                self.assertEqual(b.server_env(arg,mode,base={})['LIGHTHEAD_SPEC_SPARSE_UNION'],'1')
                 with spec_server(arg,mode,log,witness_dir=witness_dir):
                     with Path(log).open('a') as f:
-                        f.write('\n[LightHead] spec timing target Q=128 samples=8 mismatches=0 refine_us=200 tc_union_total=10000\n')
+                        f.write('\n[LightHead] spec timing target Q=128 samples=8 mismatches=0 refine_us=200 native_union_us=20\n')
                     yield
             with patch.object(b,'server',profile_server),patch.object(b,'run_client',client),patch.object(b,'capture_command',return_value='fake'),patch.object(b.shutil,'which',return_value='vllm'),patch.object(b,'checkpoint_metadata',return_value={'vocab_size':100}):
                 profile_root=b.run(a)
             self.assertEqual(calls,[('lighthead',False)])
             self.assertFalse((profile_root/'summary.csv').exists())
-            self.assertIn('tc_union_total=10000',(profile_root/'profile.log').read_text())
+            self.assertIn('native_union_us=20',(profile_root/'profile.log').read_text())
 
 
 

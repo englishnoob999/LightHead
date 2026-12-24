@@ -40,7 +40,10 @@ def parser():
     p.add_argument("--spec-shadow", action="store_true",
                    help="Untimed LightHead-only same-state speculative target audit, not a throughput benchmark")
     p.add_argument("--spec-timing", action="store_true", help="Untimed TP1 paired spec timing (standalone); TP2 timing requires --spec-shadow")
-    p.add_argument("--tc-refine", action="store_true", help="Experimental certified INT8 Tensor Core first-residual prefilter (FP16, M>=16)")
+    p.add_argument("--fused-restore", action="store_true",
+                   help="Fuse exact FP32 upper-bound restoration with residual refinement (experimental)")
+    p.add_argument("--spec-sparse-union", action="store_true",
+                   help="Compact Native rescue from sparse candidate lists in speculative target (experimental)")
     p.add_argument("--tp2-spec-legacy", action="store_true", help="Ablate TP2 row-local head and compact verifier (use Native union/packet sampler)")
     p.add_argument("--num-prompts", type=int, default=128)
     p.add_argument("--output-len", type=int, default=256)
@@ -81,8 +84,8 @@ def validate(a):
     if a.spec_timing and (not a.draft_model or a.reuse_stock or
                          (a.tp==2 and not a.spec_shadow) or (a.tp==1 and a.spec_shadow)):
         raise ValueError("--spec-timing: TP1 standalone, TP2 with --spec-shadow; no Stock reuse")
-    if a.tc_refine and a.dtype!="half":
-        raise ValueError("--tc-refine requires --dtype half")
+    if a.spec_sparse_union and not a.draft_model:
+        raise ValueError("--spec-sparse-union requires --draft-model")
     if a.tp2_spec_legacy and (not a.draft_model or a.tp!=2):
         raise ValueError("--tp2-spec-legacy requires TP2 speculative decoding")
     if a.draft_model:
@@ -145,7 +148,8 @@ def server_env(a, mode, witness_dir=None, base=None):
         env.update(LIGHTHEAD_MAX_M=str(max(a.concurrency)*(1+a.num_speculative_tokens if a.draft_model else 1)),LIGHTHEAD_PROGRESSIVE_BASE_BITS=str(a.base_bits),
                    LIGHTHEAD_TOP_K=str(a.top_k),LIGHTHEAD_TOP_P=str(a.top_p),
                    LIGHTHEAD_TEMPERATURE=str(a.temperature))
-        if a.tc_refine:env["LIGHTHEAD_TC_REFINE"]="1"
+        if a.fused_restore:env["LIGHTHEAD_FUSED_RESTORE"]="1"
+        if a.spec_sparse_union:env["LIGHTHEAD_SPEC_SPARSE_UNION"]="1"
         if a.draft_model:
             env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 else "0",
                        LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
@@ -404,7 +408,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_TC_REFINE")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,

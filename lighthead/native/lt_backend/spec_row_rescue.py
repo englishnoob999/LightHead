@@ -13,6 +13,7 @@ import triton.language as tl
 
 from lighthead.bounds.directed.kernels import native_rows
 from lighthead.bounds.screening.kernels import union_compact
+from lighthead.bounds.screening.sparse_union import compact as sparse_union,select_spec
 from lighthead.core.metadata.kernels import pack_union
 from .row_fallback import _plan_rows
 from .spec_sampling import certify_support,topk_equivalent
@@ -145,6 +146,7 @@ def execute_rowwise_sampling(path,if_body,state):
     row_tile=tr.next_power_of_2(m)
     vocab_tile=min(64,4096//row_tile) if m>16 else 256
     union_grid=(tr.cdiv(n,vocab_tile),)
+    use_sparse=select_spec(path,state)
     path.used_capacity.zero_()
 
     if spec_compact and path.spec_direct:
@@ -173,8 +175,12 @@ def execute_rowwise_sampling(path,if_body,state):
     if timing:timing.mark("direct")
 
     def compact(rows,group):
-        union_compact[union_grid](mask,ids,count,union_bad,n,m,row_tile,
-                                  capmax,vocab_tile,rows,group,num_warps=4)
+        if use_sparse:
+            sparse_union(state,ids,count,union_bad,n,m,capmax,path.spec_actual_m,
+                         rows=rows,group=group)
+        else:
+            union_compact[union_grid](mask,ids,count,union_bad,n,m,row_tile,
+                                      capmax,vocab_tile,rows,group,num_warps=4)
 
     def rescore(cap,rows,group):
         # Preserve the qualified original-M Native descriptor for candidate
