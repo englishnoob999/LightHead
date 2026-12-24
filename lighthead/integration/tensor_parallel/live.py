@@ -459,8 +459,15 @@ def install(runtime_config):
                         except Exception as exc:problem=str(exc);verifier=None
                         if agree(verifier is not None,w.device)==tp:
                             try:
-                                checks=[verifier.qualify(pk,ref) for pk,ref,sp in ((packet,reference,sparse),(packet2,ref2,sparse2)) if sp is not None]
+                                checks=[]
+                                issues=[]
+                                for pk,ref,sp in ((packet,reference,sparse),(packet2,ref2,sparse2)):
+                                    if sp is None:continue
+                                    ok=verifier.qualify(pk,ref)
+                                    checks.append(ok)
+                                    if not ok:issues.append(verifier.qualification_issue)
                                 qualified=bool(checks) and all(checks)
+                                if not qualified:problem=str(issues)
                             except Exception as exc:problem=str(exc);qualified=False
                             if agree(qualified,w.device)==tp:spec_verifiers[m]=verifier
                         if m not in spec_verifiers:
@@ -520,7 +527,7 @@ def install(runtime_config):
                 verification=DistributedStochasticProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,
                     n,stride,tp,self.speculator,spec_k,dispatch=spec_dispatch,verifiers=spec_verifiers,
                     compact_dispatch=compact_dispatch,timing=os.getenv('LIGHTHEAD_TP2_SPEC_TIMING')=='1')
-                print(f'[LightHead] TP2 speculative target_sampling row-local M={sorted(spec_rescue_shapes)}; direct M={spec_direct_shapes}; local rescue Q={spec_rescue_shapes}; compact M={sorted(spec_verifiers)}; compact actual M={sorted(compact_dispatch)}',flush=True)
+                print(f'[LightHead] TP2 speculative target_sampling row-local M={sorted(spec_rescue_shapes)}; direct M={spec_direct_shapes}; local rescue Q={spec_rescue_shapes}; compact M={sorted(spec_verifiers)}; compact actual M={sorted(compact_dispatch)}; sampler rescue Q={dict((m,v.rescue_sizes) for m,v in spec_verifiers.items())}',flush=True)
                 role='target_sampling'
             else:
                 spec_dispatch=qualify_distributed_padding(paths,stock,self.model_state.compute_sample_logits,

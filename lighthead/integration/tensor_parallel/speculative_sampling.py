@@ -94,6 +94,7 @@ def qualify_distributed_padding_sampling(paths, stock, full_projection, gather, 
         dev=path.x.device
         gen=torch.Generator(device=dev).manual_seed(27139+rows)
         qualified_packet=False
+        qualified_compact=False
         for scale in (.125,1.):
             real=torch.randn((rows,path.d),device=dev,dtype=path.x.dtype,generator=gen)*scale
             stage_speculative_input(path.x,real)
@@ -115,15 +116,22 @@ def qualify_distributed_padding_sampling(paths, stock, full_projection, gather, 
             if merged is not None:qualified_packet=True
             if verifiers is not None and path.m in verifiers and compact_dispatch is not None and rows in compact_dispatch:
                 verifier=verifiers[path.m]
-                try:ready=merged is not None and verifier.qualify(packet,reference)
-                except Exception as exc:
-                    ready=False
-                    print(f"[LightHead] TP2 speculative compact padding M={rows} unavailable: {exc}",flush=True)
-                if agree(ready,dev)!=tp:
-                    compact_dispatch.discard(rows)
+                # A rejected local packet is already a safe Stock route;
+                # it is not evidence against the compact sampler itself.
+                if merged is not None:
+                    try:
+                        ready=verifier.qualify(packet,reference)
+                        issue=verifier.qualification_issue
+                    except Exception as exc:
+                        ready=False;issue=str(exc)
+                    if agree(ready,dev)!=tp:
+                        print(f"[LightHead] TP2 speculative compact padding M={rows} Q={path.m} unavailable: {issue}",flush=True)
+                        compact_dispatch.discard(rows)
+                    else:qualified_compact=True
         if not qualified_packet:
             if compact_dispatch is not None:compact_dispatch.discard(rows)
             return False
+        if compact_dispatch is not None and not qualified_compact:compact_dispatch.discard(rows)
         return True
     plan=qualify_speculative_dispatch(paths,padding=padding,probe=probe)
     if padding:

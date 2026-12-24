@@ -58,17 +58,22 @@ def _filtered(Keys,Scaled,Good,Kth,Pth,Tie,Out,N:tl.constexpr,C:tl.constexpr,B:t
 
 
 @tr.jit
-def _plan(Head,Certain,Actual,Rows,Count,Small,Read,M:tl.constexpr,Q:tl.constexpr,B:tl.constexpr):
+def _plan(Head,Certain,Actual,Rows,Count,Flags,Read,M:tl.constexpr,QS:tl.constexpr,B:tl.constexpr):
     i=tl.arange(0,B);active=i<tl.load(Actual)
     head=tl.load(Head+i,i<M,False)
     direct=tl.load(Certain+i,i<M,False)&head&active
     bad=tl.sum((active&~head).to(tl.int32),0)
     pending=active&head&~direct
     count=tl.sum(pending.to(tl.int32),0)
-    take=(bad==0)&(count>0)&(count<=Q)
+    take=(bad==0)&(count>0)&(count<=QS[-1])
     order=tl.sort(tl.where(pending,i,M),descending=False)
-    tl.store(Rows+i,tl.where(take&(order<M),order,0).to(tl.int64),i<Q)
-    tl.store(Count,count);tl.store(Small,take)
+    tl.store(Rows+i,tl.where(take&(order<M),order,0).to(tl.int64),i<QS[-1])
+    tl.store(Count,count)
+    selected=tl.full((),False,tl.int1)
+    for j in tl.static_range(len(QS)):
+        use=take&~selected&(count<=QS[j])
+        tl.store(Flags+j,use)
+        selected |= use
     # 0: invalid/ineligible head; 1: all rows resolved; 2: native sampler
     # with valid sparse logits (large uncertain group). One host readback.
     tl.store(Read,tl.where(bad>0,0,tl.where((count==0)|take,1,2)))
@@ -79,7 +84,12 @@ def _plan(Head,Certain,Actual,Rows,Count,Small,Read,M:tl.constexpr,Q:tl.constexp
 class PacketVerifier:
     def __init__(self,m,vocab,stride,tp,k,w,device,fp64):
         self.m=m;self.n=vocab;self.stride=stride;self.tp=tp;self.spec_max_k=k
-        self.w=w;self.c=tp*w;self.fp64=fp64;self.q=min(4,m);self.device=device
+        self.w=w;self.c=tp*w;self.fp64=fp64;self.device=device
+        # Retain Q4 for the common case; larger batches need a bounded
+        # overflow bucket rather than discarding every certified row.
+        self.rescue_sizes=(min(m,4),) if m<32 else (4,8,16,32)
+        self.q=self.rescue_sizes[-1]
+        self.qualification_issue=None
         dev=device;c=self.c
         def tensor(shape,dtype,value):return torch.full(shape,value,device=dev,dtype=dtype)
         self.packet=tensor((m,tp*(w+1)),torch.int64,0)
@@ -100,6 +110,9 @@ class PacketVerifier:
         self.spec_token=tensor((m,),torch.int64,-1)
         self.certain=tensor((m,),torch.bool,False)
         self.force_rescue=tensor((m,),torch.bool,False)
+        self.rescue_flags=tensor((len(self.rescue_sizes),),torch.bool,False)
+        self.rescue_rows=tensor((self.q,),torch.int64,0)
+        self.rescue_count=tensor((),torch.int32,0)
         self.read=tensor((3,),torch.int32,0)
         self.spec_filter_buffers={}
         self.tie_policy=native_topk_tie_policy(vocab,str(dev))
@@ -110,7 +123,7 @@ class PacketVerifier:
         with torch.cuda.graph(self.graph):self.execute(lambda flag,body:capture_if(self.graph,flag,body))
 
     def execute(self,if_body):
-        m,c,w,q=self.m,self.c,self.w,self.q;dev=self.device
+        m,c,w=self.m,self.c,self.w;dev=self.device
         _decode[(m,)](self.packet,self.keys,self.raw,self.head,self.spec_actual_m,self.spec_k,
             self.spec_temperature,self.n,self.stride,w,self.tp,self.spec_max_k,tr.next_power_of_2(c),num_warps=4)
         self.scaled.copy_(self.raw)
@@ -130,23 +143,24 @@ class PacketVerifier:
         compact_verify(self.keys,self.filtered,self.spec_next_draft,self.spec_seeds,self.spec_positions,
             self.spec_temperature,self.good,self.n,self.fp64,out=(self.spec_accept,self.spec_token,self.certain))
         self.certain.logical_and_(~self.force_rescue)
-        rows=torch.empty(q,device=dev,dtype=torch.int64)
-        count=torch.empty((),device=dev,dtype=torch.int32)
-        small=torch.empty((),device=dev,dtype=torch.bool)
-        _plan[(1,)](self.head,self.certain,self.spec_actual_m,rows,count,small,self.read,
-            m,q,tr.next_power_of_2(m),num_warps=1)
-        def rescue():
-            # Compact raw candidate slots preserve original IDs for all
-            # native filter tie, rejection and RNG behavior.
-            dense=self.materialize_rows(rows)
-            live=(torch.arange(q,device=dev)<count)&small
-            dense[:,0].masked_fill_(~live,0.)
-            a,t=native_row_results(dense,self.spec_k[rows],self.spec_p[rows],
-                self.spec_temperature[rows],self.spec_next_draft[rows],self.spec_seeds[rows],
-                self.spec_positions[rows],self.fp64,owner=self)
-            _scatter_results[(1,)](rows,count,small,a,t,self.spec_accept,self.spec_token,
-                q,tr.next_power_of_2(q),num_warps=1)
-        if_body(small,rescue)
+        _plan[(1,)](self.head,self.certain,self.spec_actual_m,self.rescue_rows,
+            self.rescue_count,self.rescue_flags,self.read,
+            m,self.rescue_sizes,tr.next_power_of_2(m),num_warps=1)
+        for j,capacity in enumerate(self.rescue_sizes):
+            rows=self.rescue_rows[:capacity]
+            small=self.rescue_flags[j]
+            def rescue(rows=rows,small=small,capacity=capacity):
+                # Exactly one bucket runs. A larger bucket never adds work
+                # to a Q4 rescue other than its conditional node.
+                dense=self.materialize_rows(rows)
+                live=(torch.arange(capacity,device=dev)<self.rescue_count)&small
+                dense[:,0].masked_fill_(~live,0.)
+                a,t=native_row_results(dense,self.spec_k[rows],self.spec_p[rows],
+                    self.spec_temperature[rows],self.spec_next_draft[rows],self.spec_seeds[rows],
+                    self.spec_positions[rows],self.fp64,owner=self)
+                _scatter_results[(1,)](rows,self.rescue_count,small,a,t,self.spec_accept,self.spec_token,
+                    capacity,tr.next_power_of_2(capacity),num_warps=1)
+            if_body(small,rescue)
 
     def materialize_rows(self,rows=None,filtered=False):
         from lighthead.sampling.kernels import scatter
@@ -180,6 +194,7 @@ class PacketVerifier:
         No acceptance of a shape solely because it fell back.
         """
         from lighthead.native.lt_backend.spec_compact_path import filter_dense
+        self.qualification_issue=None
         self.spec_actual_m.fill_(packet.shape[0])
         self.stage_packet(packet)
         rows=packet.shape[0]
@@ -197,16 +212,26 @@ class PacketVerifier:
                 if forced:self.force_rescue[:1].fill_(True)
                 self.graph.replay()
                 status,direct,rescued=map(int,self.read.tolist())
-                if status!=1:return False
-                if not (torch.equal(a,self.spec_accept[:rows]) and
-                        torch.equal(t[~a],self.spec_token[:rows][~a])):return False
+                if status!=1:
+                    self.qualification_issue=(f"status={status} direct={direct}/{rows} "
+                        f"pending={int(self.rescue_count.item())} max_rescue={self.q} forced={forced}")
+                    return False
+                if not torch.equal(a,self.spec_accept[:rows]):
+                    self.qualification_issue=f"accept/reject mismatch forced={forced}"
+                    return False
+                if not torch.equal(t[~a],self.spec_token[:rows][~a]):
+                    self.qualification_issue=f"correction token mismatch forced={forced}"
+                    return False
                 # Check actual compact filtering for direct rows and the
                 # installed full-width filter for candidate-only rescue.
                 native=filter_dense(self.materialize_rows()[:rows],k,p,temp)
                 own=self.materialize_rows(filtered=True)[:rows]
                 own=torch.where(self.certain[:rows,None],own,native)
-                if not torch.equal(own,expected):return False
+                if not torch.equal(own,expected):
+                    self.qualification_issue=f"filtered support/values mismatch forced={forced}"
+                    return False
                 if not forced:passed=direct>0
                 else:passed=passed and rescued>0
+            if not passed:self.qualification_issue="no observed direct or forced rescue evidence"
             return passed
         finally:self.force_rescue.zero_()

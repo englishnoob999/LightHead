@@ -182,24 +182,73 @@ class StochasticPackets(unittest.TestCase):
         try:
             from .speculative_compact import PacketVerifier
         except ImportError as exc:self.skipTest(str(exc))
-        dev='cuda';m=8;n=1024;stride=n//2;k=20;w=64
-        gen=torch.Generator(device=dev).manual_seed(12701)
-        # Unique FP16 scores, shuffled per row across both ranks. Avoid
-        # depending on an unrecognized backend's cutoff tie policy.
-        rank_order=torch.rand((m,n),device=dev,generator=gen).argsort(dim=1)
-        reference=(rank_order.float()/64-8).half()
-        keys=torch.arange(stride,device=dev,dtype=torch.int32)[None,:].expand(m,-1).contiguous()
-        route=torch.ones((),device=dev,dtype=torch.int32)
-        packets=[pack_candidates(keys,reference[:,r*stride:(r+1)*stride].contiguous().float(),
-                                  route,stride,r*stride,n,k,w) for r in (0,1)]
-        packet=torch.cat(packets,1)
-        self.check_support(reference,merge_candidates(packet,n,stride,2,k,w),k)
-        v=PacketVerifier(m,n,stride,2,k,w,reference.device,False)
-        self.assertTrue(v.qualify(packet,reference))
-        # Corrupt one sender on a single row; compact cannot claim the step.
-        broken=packet.clone();broken[0,w+1].zero_()
-        v.stage_packet(broken);v.graph.replay()
-        self.assertEqual(v.read[0].item(),0)
+        from lighthead.native.lt_backend.spec_compact_path import native_row_results
+        for m in (8,64):
+            with self.subTest(m=m):
+                dev='cuda';n=1024;stride=n//2;k=20;w=64
+                gen=torch.Generator(device=dev).manual_seed(12701)
+                rank_order=torch.rand((m,n),device=dev,generator=gen).argsort(dim=1)
+                reference=(rank_order.float()/64-8).half()
+                keys=torch.arange(stride,device=dev,dtype=torch.int32)[None,:].expand(m,-1).contiguous()
+                route=torch.ones((),device=dev,dtype=torch.int32)
+                packets=[pack_candidates(keys,reference[:,r*stride:(r+1)*stride].contiguous().float(),
+                                          route,stride,r*stride,n,k,w) for r in (0,1)]
+                packet=torch.cat(packets,1)
+                self.check_support(reference,merge_candidates(packet,n,stride,2,k,w),k)
+                v=PacketVerifier(m,n,stride,2,k,w,reference.device,False)
+                self.assertTrue(v.qualify(packet,reference),v.qualification_issue)
+                if m==64:
+                    a,t=native_row_results(reference,v.spec_k,v.spec_p,v.spec_temperature,
+                        v.spec_next_draft,v.spec_seeds,v.spec_positions,v.fp64)
+                    for forced in (5,9,17):
+                        v.force_rescue.zero_();v.force_rescue[:forced].fill_(True)
+                        v.graph.replay()
+                        status,direct,rescued=v.read.tolist()
+                        self.assertEqual(status,1)
+                        self.assertGreaterEqual(rescued,forced)
+                        self.assertEqual(direct+rescued,m)
+                        self.assertTrue(torch.equal(a,v.spec_accept))
+                        self.assertTrue(torch.equal(t[~a],v.spec_token[~a]))
+                    v.force_rescue.fill_(True);v.graph.replay()
+                    self.assertEqual(v.read[0].item(),2)
+                    v.force_rescue.zero_()
+                # Corrupt one sender on a single row; compact cannot claim the step.
+                broken=packet.clone();broken[0,w+1].zero_()
+                v.stage_packet(broken);v.graph.replay()
+                self.assertEqual(v.read[0].item(),0)
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(),'requires CUDA')
+    def test_cuda_compact_sampler_buckets(self):
+        try:
+            from .speculative_compact import _plan
+            import triton as tr
+        except ImportError as exc:self.skipTest(str(exc))
+        m=128;dev='cuda';qs=(4,8,16,32)
+        head=torch.ones(m,device=dev,dtype=torch.bool)
+        certain=torch.ones_like(head)
+        actual=torch.full((),m,device=dev,dtype=torch.int32)
+        rows=torch.empty(qs[-1],device=dev,dtype=torch.int64)
+        count=torch.empty((),device=dev,dtype=torch.int32)
+        flags=torch.empty(len(qs),device=dev,dtype=torch.bool)
+        read=torch.empty(3,device=dev,dtype=torch.int32)
+        def execute():
+            _plan[(1,)](head,certain,actual,rows,count,flags,read,
+                       m,qs,tr.next_power_of_2(m),num_warps=1)
+        execute()
+        g=torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):execute()
+        for missing,q in ((0,0),(1,4),(5,8),(9,16),(17,32),(33,0)):
+            certain.fill_(True);certain[:missing].zero_();g.replay()
+            self.assertEqual(count.item(),missing)
+            self.assertEqual([v for v,ok in zip(qs,flags.tolist()) if ok],[q] if q else [])
+            self.assertEqual(read.tolist(),[2 if missing>32 else 1,m-missing,missing if q else 0])
+            if q:self.assertEqual(rows[:missing].tolist(),list(range(missing)))
+        # No padded row can trigger rescue and no invalid active head
+        # packet can be made valid by the candidate-only sampler.
+        actual.fill_(64);certain.fill_(True);certain[64:].zero_()
+        g.replay();self.assertEqual(read.tolist(),[1,64,0])
+        head[0].zero_();g.replay();self.assertEqual(read[0].item(),0)
+        self.assertFalse(flags.any().item())
 
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(),'requires CUDA')
     def test_cuda_graph_packet_and_replay(self):
