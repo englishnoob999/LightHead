@@ -82,20 +82,43 @@ class FusedRestoreGPU(unittest.TestCase):
         # Dyadic norms make reduction order immaterial; this isolates the
         # implementation from harmless outward-rounding tree differences.
         rand=lambda shape,high:torch.randint(0,high,shape,device=dev,generator=gen)
-        y=(torch.randn((m,n),device=dev,generator=gen)*.7).to(dtype)
         hp=((rand((m,d),17).float()-8)/16).to(dtype)
-        a=rand((m,g),32).float()/32;r=rand((n,g),32).float()/256
-        qn=torch.ones(n,device=dev);wn=qn.clone();hn=torch.ones(m,device=dev)
-        planes=[(rand((n,d//8),256).to(torch.uint8),
-                 rand((n,d//qg),16).half()/256,
-                 r/(4**i)) for i in (1,2,3)]
+        hp[0].zero_()
+        # Construct one coherent weight decomposition. Independent random
+        # radii are not a valid fixture: the original directed kernel will
+        # correctly flag inconsistent interval intersections.
+        base=(rand((n,d),17).float()-8)/32
+        j=torch.arange(d,device=dev)
+        payloads=[];digits=[]
+        for _ in range(3):
+            packed=rand((n,d//8),256).to(torch.uint8)
+            scale=rand((n,d//qg),16).half()/256
+            sign=((packed[:,j//8].int()>>(j%8))&1)*2-1
+            digit=sign.float()*scale[:,j//qg].float()
+            payloads.append((packed,scale));digits.append(digit)
+        # Group size is 16: 4*max(abs(group)) is a dyadic upper bound
+        # on its L2 norm. Each successive residual radius describes the
+        # actual remaining planes, keeping all intervals valid.
+        def group_bound(v):
+            return v.float().reshape(v.shape[0],g,d//g).abs().amax(dim=2)*4
+        a=group_bound(hp)
+        residual=sum(digits)
+        r=group_bound(residual)
+        planes=[(*payloads[i],group_bound(sum(digits[i+1:],torch.zeros_like(base)))) for i in range(3)]
+        stock=base+residual
+        hn=hp.float().abs().amax(dim=1)*16
+        qn=base.abs().amax(dim=1)*16
+        wn=stock.abs().amax(dim=1)*16
+        # All products are dyadic and FP64 sums exact in this domain.
+        # Native-style 16-bit round-to-nearest-even endpoints are compared
+        # to independently computed exact rounded logits.
+        y=(hp.double()@base.double().T).to(dtype)
+        exact=(hp.double()@stock.double().T).to(dtype)
         seed=torch.arange(s,device=dev,dtype=torch.int64)[None,:].expand(m,s).contiguous()
         sm=torch.zeros((m,n),device=dev,dtype=torch.bool);sm[:,:s]=True
-        t=torch.full((m,),.25,device=dev)
-        # Include an equality at the cutoff in the restored candidate list.
-        y[0,s]=.25;hp[0].zero_();a[0].zero_();hn[0]=0.;r[s].zero_()
-        # All residual interval increments are exactly zero for row 0, so
-        # threshold equality cannot remove this token.
+        t=torch.full((m,),.25,device=dev);t[0]=0.
+        # All logits in row zero are exactly zero: cutoff equality must
+        # survive every plane (including nonseed IDs).
         actual=torch.full((),m,device=dev,dtype=torch.int32)
         rq,rs=quantize_norms(r)
         ctas=32;acc=1e-5
@@ -144,15 +167,24 @@ class FusedRestoreGPU(unittest.TestCase):
         graph=torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):execute()
         for real,threshold in ((17,.25),(1,.25),(0,.25),(16,-.3),(17,1.),(17,.25)):
-            actual.fill_(real);t.fill_(threshold);graph.replay()
-            self.assertFalse(bool(ref['bad'].any()));self.assertFalse(bool(got['bad'].any()))
+            actual.fill_(real);t.fill_(threshold);t[0]=0.;graph.replay()
+            self.assertFalse(bool(ref['bad'].any()),f'original bad={ref["bad"].tolist()} real={real} cutoff={threshold}')
+            self.assertFalse(bool(got['bad'].any()),f'fused bad={got["bad"].tolist()} real={real} cutoff={threshold}')
             for key in ('coarse','initial','terminal','counts'):
                 self.assertTrue(torch.equal(ref[key],got[key]),key)
             self.assertTrue(torch.equal(ref['mask'][:real],got['mask'][:real]))
             live=ref['mask'][:real]
             for key in ('zl','zh','lo','hi'):
                 self.assertTrue(torch.equal(ref[key][:real][live],got[key][:real][live]),key)
-            if real and threshold==.25:self.assertTrue(bool(got['mask'][0,s]))
+            if real:
+                self.assertTrue(bool(got['mask'][0,s]))
+                # Independent correctness oracle: no token at or above the
+                # cutoff was pruned, and every live interval encloses the
+                # actual exact rounded logit.
+                z=exact[:real]
+                self.assertTrue(bool(((z<t[:real,None])|live).all()))
+                self.assertTrue(bool(((z[live]>=got['lo'][:real][live])&
+                                      (z[live]<=got['hi'][:real][live])).all()))
             for row in range(real):
                 c=int(got['terminal'][row].item())
                 self.assertTrue(torch.equal(ref['dst'][row,:c].sort().values,got['dst'][row,:c].sort().values))
