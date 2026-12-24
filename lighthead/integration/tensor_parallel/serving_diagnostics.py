@@ -15,10 +15,11 @@ def report(state,m,*,timing=False,force=False):
            'dense_fallback_rows','full_stock_rows','compact_sampler_rescue_rows')
     values=' '.join(f'{name}={s.get(name,0)}' for name in names)
     routes=' '.join(f'route{i}={s.get(f"timed_sampler_route{i}",0)}' for i in range(5))
+    reasons=' '.join(f'{k}={v}' for k,v in sorted(s.items()) if k.startswith('sampler_reason_'))
     meta=state.get('meta',{})
     print(f'[LightHead] TP2 serving routes M={m} seen_steps={steps} '
           f'bypass_steps={counts.get(f"bypass_m{m}",0)} '
-          f'query_mode={meta.get("tp2_query_mode","unknown")} {values} {routes}',flush=True)
+          f'query_mode={meta.get("tp2_query_mode","unknown")} {values} {routes} {reasons}',flush=True)
     if timing:
         prefix=f'M={m}/'
         for key,columns in state.get('profile_samples',{}).items():

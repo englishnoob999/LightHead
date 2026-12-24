@@ -5,6 +5,7 @@ THIS collective capture on every live sampler invocation, including bypass.
 Host dispatch of the original distributed fallback happens after one readback.
 """
 from datetime import timedelta
+import os
 from time import perf_counter
 import torch
 import triton as tr
@@ -47,6 +48,15 @@ class CollectiveHeadGraph:
         if self.query_fallback:
             path.actual_m=self.actual_m if skip_padding_rows else None
         self.readback=torch.empty(8 if self.query_fallback else 4,device=dev,dtype=torch.int32)
+        self.readback_mode=os.getenv('LIGHTHEAD_TP2_DECISION_READBACK','blocking')
+        if self.readback_mode not in ('blocking','pinned_event'):
+            raise ValueError('invalid LIGHTHEAD_TP2_DECISION_READBACK')
+        # Pinned host scratch is private to this fixed-shape graph. There is
+        # an explicit event wait before reading, and before another replay
+        # can overwrite it. This is not optimistic/nonblocking token return.
+        self.host_readback=(torch.empty(self.readback.shape,device='cpu',dtype=torch.int32,pin_memory=True)
+                            if self.readback_mode=='pinned_event' else None)
+        self.readback_event=torch.cuda.Event() if self.host_readback is not None else None
         self.graph=torch.cuda.CUDAGraph()
         self.events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if profile else None
         self.profile_start=torch.cuda.Event(enable_timing=True) if profile else None
@@ -114,12 +124,33 @@ class CollectiveHeadGraph:
         t1=perf_counter() if self.events else 0
         self.graph.replay()
         t2=perf_counter() if self.events else 0
-        # The only blocking host predicate read on the normal speed path.
-        result=self.readback.tolist()
+        # The decision must be available before CPU code can choose the
+        # original distributed Native fallback. A pinned transfer and event
+        # narrow the wait to the queued D2H, but do not remove the dependency
+        # on earlier transformer kernels or the common NCCL gather.
+        predecessor_pending=(not self.profile_start.query()) if self.events else False
+        if self.host_readback is not None:
+            self.host_readback.copy_(self.readback,non_blocking=True)
+            self.readback_event.record()
+            copy_enqueued=perf_counter() if self.events else 0
+            self.readback_event.synchronize()
+            copy_done=perf_counter() if self.events else 0
+            result=self.host_readback.tolist()
+        else:
+            copy_enqueued=copy_done=None
+            result=self.readback.tolist()
         if self.events:
             t3=perf_counter();e=self.events
             self.last_profile=dict(zip(('local_head_gpu','metadata_gpu','nccl_gpu','sampler_gpu','decision_gpu'),(a.elapsed_time(b)*1000 for a,b in zip(e,e[1:]))))
             self.last_profile.update(graph_gpu=e[0].elapsed_time(e[-1])*1000,pre_graph_gpu=self.profile_start.elapsed_time(e[0])*1000,head_span_gpu=self.profile_start.elapsed_time(e[-1])*1000,stage_host=(t1-t0)*1e6,replay_host=(t2-t1)*1e6,readback_wait_host=(t3-t2)*1e6,total_host=(t3-t0)*1e6)
+            # Pending event is sampled AFTER replay submission and BEFORE
+            # host readback. It shows if preceding stream work still hasn't
+            # retired; no synchronization inserted just to obtain the flag.
+            self.last_profile['predecessor_pending_count']=int(predecessor_pending)
+            if copy_enqueued is not None:
+                self.last_profile.update(decision_enqueue_host=(copy_enqueued-t2)*1e6,
+                    decision_event_wait_host=(copy_done-copy_enqueued)*1e6,
+                    decision_unpack_host=(t3-copy_done)*1e6)
         if self.query_fallback:
             if self.events:
                 qe=self.path.query_events

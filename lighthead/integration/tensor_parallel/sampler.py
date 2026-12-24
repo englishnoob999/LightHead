@@ -19,6 +19,12 @@ class DeferredSampler(BatchSampler):
         self.native_dtype=dtype;self.softcap=softcap;self.wire_actual_m=None
         self.query_fallback=query_fallback
         self.sampler_rescue=os.getenv("LIGHTHEAD_TP2_SAMPLER_RESCUE","1")!="0"
+        # Raw FP16 values remain strictly ordered throughout supported
+        # positive temperature scaling; unlike BF16/softcap there is no
+        # post-packing rounding collapse into newly omitted cutoff ties.
+        self.token_repair=(dtype==torch.float16 and softcap is None and
+            os.getenv("LIGHTHEAD_TP2_TOKEN_REPAIR","1")!="0")
+        self.rescue_diagnostics=any(os.getenv(k)=="1" for k in ("LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_DIAGNOSTICS","LIGHTHEAD_TP2_SERVING_SHADOW"))
         self.spec_filter_buffers={}
         self.native_tie_policy=0
         if query_fallback and dynamic:
@@ -73,7 +79,9 @@ class DeferredSampler(BatchSampler):
             # Softcap may collapse distinct raw values to one tie after packing;
             # BF16 subnormals can also merge after extreme temperature scaling.
             # Only the FP16/no-softcap wire admits the sorted truncation proof.
-            mark_incomplete(self.keys,self.scaled,kth,self.head_good,self.good,self.reason,self.local_cap,self.n,self.actual_m,tie_limit=tie_limit,row_kind=self.row_kind if self.softcap is None and self.native_dtype==torch.float16 else None,tie_policy=self.native_tie_policy)
+            self.query_incomplete=torch.empty_like(self.good) if self.rescue_diagnostics else None
+            self.query_truncated=torch.empty_like(self.good) if self.token_repair else None
+            mark_incomplete(self.keys,self.scaled,kth,self.head_good,self.good,self.reason,self.local_cap,self.n,self.actual_m,tie_limit=tie_limit,row_kind=self.row_kind if self.softcap is None and self.native_dtype==torch.float16 else None,tie_policy=self.native_tie_policy,incomplete=self.query_incomplete,truncated=self.query_truncated)
         else:self.certify_and_draw(self.keys,self.head_good)
         if self.query_fallback:
             self.finish_query_sampler(if_body)
@@ -100,6 +108,11 @@ class DeferredSampler(BatchSampler):
         # use the installed native filter, retaining the cache across capture.
         # opt-out goes to Stock, not the old unqualified compact PyTorch path.
         from .sync_kernels import query_sampler_plan,plan_sampler_rescue
+        self.query_token_repair=torch.empty_like(self.good) if self.token_repair else torch.zeros_like(self.good)
+        self.query_rescue_failure=torch.zeros_like(self.reason) if self.rescue_diagnostics else None
+        if self.token_repair:
+            from .sampler_token import repair_packet_tokens
+            repair_packet_tokens(self)
         retry=torch.empty_like(self.good)
         retry_flag=torch.empty((),device=self.good.device,dtype=torch.bool)
         query_sampler_plan(self.head_good,self.good,self.reason,retry,retry_flag,self.route)
@@ -118,7 +131,7 @@ class DeferredSampler(BatchSampler):
     def native_sampler_rescue(self,ids,count):
         from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
         from lighthead.native.lt_backend.spec_compact_path import filter_scaled
-        from .sync_kernels import check_rescue_support
+        from .sync_kernels import rescue_support_status
         q=ids.numel();dev=ids.device
         active=torch.arange(q,device=dev)<count
         keys=self.keys.index_select(0,ids)
@@ -136,7 +149,10 @@ class DeferredSampler(BatchSampler):
         dense.copy_(result)
         # A split cutoff tie can depend on full input ordering. Reject it,
         # as well as unsupported/non-prefix/native-modified filtered scores.
-        safe=check_rescue_support(keys,values,dense,active,self.n,native_k,self.native_tie_policy)
+        failure=rescue_support_status(keys,values,dense,active,self.n,native_k,self.native_tie_policy)
+        safe=failure==0
+        if self.query_rescue_failure is not None:
+            k.scatter_query_tokens[(1,)](ids,count,failure,self.query_rescue_failure,q,tr.next_power_of_2(q),num_warps=1)
         req=self.mapping.index_select(0,ids).long()
         seeds=self.seeds.index_select(0,req)
         positions=self.pos.index_select(0,ids)

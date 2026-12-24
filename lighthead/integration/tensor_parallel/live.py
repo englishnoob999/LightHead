@@ -702,6 +702,23 @@ def install(runtime_config):
                 ('full_stock_rows',m if fallback else 0),
                 ('compact_sampler_rescue_rows',0 if fallback else sampler_retry)):
                 stats[key]=stats.get(key,0)+value
+            # Diagnostic-only: distinguish incomplete head support from an
+            # unresolved native top-p tie. Never read row diagnostics during
+            # the throughput run or add a second normal-path CPU decision.
+            if serving_diag and state['rank']==0:
+                reasons=sampler.reason[:m]
+                failures=getattr(sampler,'query_rescue_failure',None)
+                incomplete=getattr(sampler,'query_incomplete',None)
+                repaired=getattr(sampler,'query_token_repair',None)
+                counts={'sampler_reason_unresolved':(reasons==1).sum(),
+                        'sampler_reason_malformed':(reasons==4).sum()}
+                if incomplete is not None:counts['sampler_reason_incomplete']=incomplete[:m].sum()
+                if repaired is not None:counts['sampler_reason_token_repair']=repaired[:m].sum()
+                if failures is not None:
+                    for code,label in ((1,'empty'),(2,'split_tie'),(3,'nonprefix'),(4,'changed')):
+                        counts['sampler_reason_rescue_'+label]=(failures[:m]==code).sum()
+                for key,value in zip(counts,torch.stack(tuple(counts.values())).tolist()):
+                    stats[key]=stats.get(key,0)+int(value)
         if dynamic and fallback:
             if serving_timing:
                 from .profiling import begin_fallback,end_fallback

@@ -12,6 +12,14 @@ from .query_fallback import _emit, _dense_packet, _plan_sparse, buckets
 
 
 @tr.jit
+def _effective_screen_rows(Force,Out,M:tl.constexpr,ActualM=None):
+    # A disabled local rank must not screen stale X, yet must still enter
+    # every NCCL node with the original wire geometry. Never change ActualM.
+    real=M if ActualM is None else tl.load(ActualM)
+    tl.store(Out,tl.where(tl.load(Force),0,real))
+
+
+@tr.jit
 def _tiled_terminal(X,Weight,Terminal,Count,RowBad,Packet,Vals,
                     N:tl.constexpr,D:tl.constexpr,S:tl.constexpr,C:tl.constexpr,
                     W:tl.constexpr,BD:tl.constexpr,T:tl.constexpr,CTA:tl.constexpr,ActualM=None):
@@ -143,6 +151,7 @@ class OptimizedQueryFallbackPath(LocalPath):
         self.rescue_cap=min(self.n,max(512,seed_count))
         self.row_fallback=True
         self.actual_m=None
+        self.screen_actual_m=torch.full((),self.m,device=x.device,dtype=torch.int32)
         self.query_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(4)] if profile else None
         if seed_mode not in ('native','rowwise','rowwise_splitk'):raise ValueError('unknown seed projection')
         self.seed_mode=seed_mode
@@ -173,11 +182,17 @@ class OptimizedQueryFallbackPath(LocalPath):
         h,x,m,n=self.head,self.x,self.m,self.n
         w=self.packet_cap;dev=x.device
         k=self.runtime_k if self.dynamic else self.fixed_k
+        # Only the head kernels see zero rows on local force/bypass. The
+        # shared cutoff still executes MAX unconditionally (force sends
+        # -inf), and the composite graph retains its real-M wire metadata.
+        # Existing candidate counters are initialized on every replay, so
+        # this also prevents stale candidate counts in timed diagnostics.
+        _effective_screen_rows[(1,)](self.force,self.screen_actual_m,m,self.actual_m,num_warps=1)
         s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,rowwise=True,
                                runtime_k=k if self.dynamic else None,
                                max_k=self.seed_count,if_body=if_body,seed_mode=self.seed_mode,seed_events=self.seed_events,
                                head_events=self.head_events,profile_counts=self.head_events is not None,
-                               threshold_reduce=self.reduce_threshold if self.global_threshold else None,actual_m=self.actual_m)
+                               threshold_reduce=self.reduce_threshold if self.global_threshold else None,actual_m=self.screen_actual_m)
         self.state=s;row_bad=s['bad'];self.bad=row_bad
         packet=torch.zeros((m,w+1),device=dev,dtype=torch.int64)
         mb=tr.next_power_of_2(m);bd=tr.next_power_of_2(self.d)

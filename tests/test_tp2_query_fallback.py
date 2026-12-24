@@ -158,3 +158,24 @@ def test_dense_prefix_and_combined_decision():
     decision(head,route,old,union,base);query_counts(kind,retry,base)
     query_decision(head,route,old,union,kind,retry,out)
     assert out.tolist()==base.tolist()==[1,0,0,-1,1,3,1,2]
+
+
+def test_force_masks_only_screen_rows_on_graph_replay():
+    from lighthead.integration.tensor_parallel.query_optimized import _effective_screen_rows
+    force=torch.zeros((),device='cuda',dtype=torch.bool)
+    actual=torch.tensor(3,device='cuda',dtype=torch.int32)
+    screen=torch.empty_like(actual)
+    full=torch.empty_like(actual)
+    def execute():
+        _effective_screen_rows[(1,)](force,screen,4,actual,num_warps=1)
+        _effective_screen_rows[(1,)](force,full,4,None,num_warps=1)
+    side=torch.cuda.Stream();side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):execute()
+    torch.cuda.current_stream().wait_stream(side);torch.cuda.synchronize()
+    g=torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):execute()
+    for forced,real in ((False,3),(True,3),(True,4),(False,2),(False,4)):
+        force.fill_(forced);actual.fill_(real);g.replay()
+        assert screen.item()==(0 if forced else real)
+        assert full.item()==(0 if forced else 4)
+        assert actual.item()==real  # collective wire metadata is immutable

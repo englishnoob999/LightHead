@@ -160,13 +160,14 @@ def query_decision(ready,route,local_route,union,kind,retry,out,actual_m=None):
 
 
 @tr.jit
-def _mark_incomplete(Keys,Values,Kth,Head,Good,Reason,W:tl.constexpr,N:tl.constexpr,B:tl.constexpr,ActualM=None,TieLimit=None,Kind=None,TIE_POLICY:tl.constexpr=0):
+def _mark_incomplete(Keys,Values,Kth,Head,Good,Reason,W:tl.constexpr,N:tl.constexpr,B:tl.constexpr,ActualM=None,TieLimit=None,Kind=None,TIE_POLICY:tl.constexpr=0,Incomplete=None,Truncated=None):
     row=tl.program_id(0)
     active=True if ActualM is None else row<tl.load(ActualM)
+    uncertain=tl.full((),False,tl.int1)
+    truncated=tl.full((),False,tl.int1)
     if active&tl.load(Head)&(tl.load(Reason+row)!=4):
         kth=tl.load(Kth+row)
         j=tl.arange(0,B)
-        uncertain=tl.full((),False,tl.int1)
         for rank in tl.static_range(2):
             key=tl.load(Keys+row*2*W+rank*W+j,j<W,N)
             v=tl.load(Values+row*2*W+rank*W+j,j<W,float('inf'))
@@ -174,6 +175,7 @@ def _mark_incomplete(Keys,Values,Kth,Head,Good,Reason,W:tl.constexpr,N:tl.conste
             full=tl.sum(valid.to(tl.int32),0)==W
             low=tl.min(tl.where(valid,v,float('inf')),0)
             uncertain_rank=full&(low>=kth)
+            truncated=truncated|uncertain_rank
             if TIE_POLICY==1 and TieLimit is not None and Kind is not None:
                 # Sparse packets are sorted by (score DESC, original ID ASC)
                 # after complete candidate rescore. Thus when their last tied
@@ -188,11 +190,13 @@ def _mark_incomplete(Keys,Values,Kth,Head,Good,Reason,W:tl.constexpr,N:tl.conste
         if uncertain:
             tl.store(Reason+row,4)
             tl.store(Good+row,False)
+    if Incomplete is not None:tl.store(Incomplete+row,uncertain)
+    if Truncated is not None:tl.store(Truncated+row,truncated)
 
 
-def mark_incomplete(keys,values,kth,head,good,reason,width,n,actual_m,*,tie_limit=None,row_kind=None,tie_policy=0):
+def mark_incomplete(keys,values,kth,head,good,reason,width,n,actual_m,*,tie_limit=None,row_kind=None,tie_policy=0,incomplete=None,truncated=None):
     """A shard filled to capacity may omit equal-valued kth ties."""
-    _mark_incomplete[(keys.shape[0],)](keys,values,kth,head,good,reason,width,n,tr.next_power_of_2(width),ActualM=actual_m,TieLimit=tie_limit,Kind=row_kind,TIE_POLICY=tie_policy,num_warps=1)
+    _mark_incomplete[(keys.shape[0],)](keys,values,kth,head,good,reason,width,n,tr.next_power_of_2(width),ActualM=actual_m,TieLimit=tie_limit,Kind=row_kind,TIE_POLICY=tie_policy,Incomplete=incomplete,Truncated=truncated,num_warps=1)
 
 
 @tr.jit
@@ -215,19 +219,45 @@ def plan_sampler_rescue(retry,enabled,ids,count,flags,sizes):
     _plan_sampler_rescue[(1,)](retry,enabled,ids,count,flags,m,tr.next_power_of_2(m),sizes,num_warps=1)
 
 
+@tr.jit
+def _rescue_support_status(Keys,Values,Dense,Active,K,Status,
+                           C:tl.constexpr,N:tl.constexpr,B:tl.constexpr,TIE_POLICY:tl.constexpr):
+    row=tl.program_id(0)
+    status=tl.full((),0,tl.int32)
+    if tl.load(Active+row):
+        i=tl.arange(0,B)
+        keys=tl.load(Keys+row*C+i,i<C,N)
+        v=tl.load(Values+row*C+i,i<C,-float('inf')).to(tl.float32)
+        valid=(i<C)&(keys>=0)&(keys<N)&(tl.abs(v)<float('inf'))
+        filtered=tl.load(Dense+row*N+keys,valid,-float('inf')).to(tl.float32)
+        kept=valid&(tl.abs(filtered)<float('inf'))
+        nk=tl.sum(kept.to(tl.int32),0)
+        low=tl.min(tl.where(kept,v,float('inf')),0)
+        high=tl.max(tl.where(valid&~kept,v,-float('inf')),0)
+        split_ok=tl.full((),False,tl.int1)
+        if TIE_POLICY==1:
+            max_kept=tl.max(tl.where(kept&(v==low),keys,-1),0)
+            min_dropped=tl.min(tl.where(valid&~kept&(v==low),keys,N),0)
+            split_ok=(nk==tl.load(K+row))&(max_kept<min_dropped)
+        safe_cut=(low>high)|((low==high)&split_ok)
+        changed=tl.sum((kept&(filtered!=v)).to(tl.int32),0)>0
+        invalid=tl.sum((valid&~kept&(filtered!=-float('inf'))).to(tl.int32),0)>0
+        status=tl.where(changed|invalid,4,tl.where(nk==0,1,tl.where(safe_cut,0,tl.where(low==high,2,3))))
+    tl.store(Status+row,status)
+
+
+def rescue_support_status(keys,values,dense,active,n,k=None,tie_policy=0):
+    """0 safe; 1 empty; 2 split tie; 3 nonprefix; 4 modified/nonfinite.
+
+    One Triton CTA per retry row replaces separate gathers, masks and
+    reductions. The native filter and correctness rule are unchanged.
+    """
+    q,c=keys.shape
+    out=torch.empty(q,device=keys.device,dtype=torch.int32)
+    _rescue_support_status[(q,)](keys,values,dense,active,k if k is not None else active,out,
+        c,n,tr.next_power_of_2(c),tie_policy if k is not None else 0,num_warps=4)
+    return out
+
+
 def check_rescue_support(keys,values,dense,active,n,k=None,tie_policy=0):
-    """Native re-filter may not split equal-valued ties or modify logits."""
-    valid=(keys>=0)&(keys<n)&torch.isfinite(values)
-    filtered=dense.gather(1,keys.long().clamp(0,n-1))
-    kept=valid&torch.isfinite(filtered)
-    low=values.masked_fill(~kept,torch.inf).min(dim=1).values
-    high=values.masked_fill(~(valid&~kept),-torch.inf).max(dim=1).values
-    split_ok=torch.zeros_like(active)
-    if tie_policy==1 and k is not None:
-        max_kept=torch.where(kept&(values==low[:,None]),keys,-1).max(dim=1).values
-        min_dropped=torch.where(valid&~kept&(values==low[:,None]),keys,n).min(dim=1).values
-        split_ok=(kept.sum(dim=1)==k)&(max_kept<min_dropped)
-    safe_cut=(low>high)|((low==high)&split_ok)
-    good=kept.any(dim=1)&safe_cut&(~kept|(filtered==values)).all(dim=1)
-    good=good&(~valid|kept|(filtered==-torch.inf)).all(dim=1)
-    return ~active|good
+    return rescue_support_status(keys,values,dense,active,n,k,tie_policy)==0

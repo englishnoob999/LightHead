@@ -125,6 +125,28 @@ class ServerBenchmarkTests(unittest.TestCase):
             cc=b.client_command(a,32)
             self.assertEqual(cc[cc.index('--num-prompts')+1],'128')
 
+    def test_scheduler_and_readback_ablations(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.tp=2;a.devices='0,1'
+            self.assertIn('--async-scheduling',b.server_command(a))
+            a.async_scheduling=False
+            self.assertIn('--no-async-scheduling',b.server_command(a))
+            self.assertNotIn('--async-scheduling',b.server_command(a))
+            a.tp2_decision_readback='pinned_event'
+            b.validate(a)
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_DECISION_READBACK'],'pinned_event')
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_TOKEN_REPAIR'],'1')
+            a.tp2_token_repair=False
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_TOKEN_REPAIR'],'0')
+            self.assertNotIn('LIGHTHEAD_TP2_TOKEN_REPAIR',b.server_env(a,'stock',base={}))
+            self.assertNotIn('LIGHTHEAD_TP2_DECISION_READBACK',b.server_env(a,'stock',base={'LIGHTHEAD_TP2_DECISION_READBACK':'pinned_event'}))
+            a.tp=1;a.devices='0'
+            with self.assertRaisesRegex(ValueError,'ordinary TP2'):b.validate(a)
+            a.tp2_decision_readback='blocking'
+            a.draft_model='example/draft';a.async_scheduling=None
+            self.assertNotIn('--async-scheduling',b.server_command(a))
+            self.assertNotIn('--no-async-scheduling',b.server_command(a))
+
     def test_speculative_commands_and_stochastic_target(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)

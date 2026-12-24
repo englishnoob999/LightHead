@@ -35,6 +35,10 @@ def parser():
     p.add_argument("--gpu-memory-utilization", type=float, default=.9)
     p.add_argument("--concurrency", type=int, nargs="+", default=[1,8,16,32])
     p.add_argument("--repeats", type=int, default=1)
+    p.add_argument("--async-scheduling", action=argparse.BooleanOptionalAction, default=None,
+                   help="Enable/disable asynchronous scheduling for BOTH timed arms; default on for plain decoding")
+    p.add_argument("--tp2-decision-readback", choices=("blocking","pinned_event"), default="blocking",
+                   help="Ordinary TP2 decision transfer ablation; pinned_event still waits for the verified predicate")
     p.add_argument("--draft-model", help="Enable EAGLE3 using this compatible draft checkpoint")
     p.add_argument("--num-speculative-tokens", type=int, default=3)
     p.add_argument("--spec-shadow", action="store_true",
@@ -48,6 +52,8 @@ def parser():
                    help="TP2 ordinary cutoff: shared global lower bound (default) or local-only ablation")
     p.add_argument("--tp2-sampler-rescue", action=argparse.BooleanOptionalAction, default=True,
                    help="Native candidate-only sampling rescue on complete TP2 packets (default on)")
+    p.add_argument("--tp2-token-repair", action=argparse.BooleanOptionalAction, default=True,
+                   help="Repair only incomplete sampler decisions with an invariant token proof (ordinary FP16 TP2)")
     p.add_argument("--tp2-serving-profile", action="store_true",
                    help="Untimed ordinary TP2 dynamic serving stage timing and fallback counters")
     p.add_argument("--tp2-serving-shadow", action="store_true",
@@ -101,6 +107,8 @@ def validate(a):
     if (a.tp2_serving_profile or a.tp2_serving_shadow) and (
             a.tp!=2 or a.draft_model or a.reuse_stock or (a.tp2_serving_profile and a.tp2_serving_shadow)):
         raise ValueError("TP2 serving profiling/shadow requires ordinary TP2, no Stock reuse; run separately")
+    if a.tp2_decision_readback!="blocking" and (a.tp!=2 or a.draft_model):
+        raise ValueError("--tp2-decision-readback pinned_event requires ordinary TP2")
     if a.tp2_spec_legacy and (not a.draft_model or a.tp!=2):
         raise ValueError("--tp2-spec-legacy requires TP2 speculative decoding")
     if a.draft_model:
@@ -134,7 +142,12 @@ def server_command(a):
           "--kv-cache-memory-bytes",str(int(a.kv_cache_gib*1024**3)),
           "--generation-config","vllm","--no-enable-prefix-caching",
           ]
-    if not a.draft_model:args+=["--async-scheduling"]
+    # Preserve the existing default and explicitly change both configurations
+    # only for a requested scheduler ablation. Spec retains its historical
+    # implicit scheduling default unless explicitly requested.
+    if a.async_scheduling is not None:
+        args+=["--async-scheduling" if a.async_scheduling else "--no-async-scheduling"]
+    elif not a.draft_model:args+=["--async-scheduling"]
     args+=["--compilation-config",compile_config]
     if a.draft_model:
         spec=dict(method="eagle3",model=a.draft_model,num_speculative_tokens=a.num_speculative_tokens,
@@ -173,7 +186,10 @@ def server_env(a, mode, witness_dir=None, base=None):
             if a.tp2_spec_legacy:env["LIGHTHEAD_TP2_SPEC_FAST"]="0"
         elif a.tp==2:
             env.update(LIGHTHEAD_TP2_QUERY_FALLBACK="1",LIGHTHEAD_TP2_QUERY_MODE=a.tp2_query_mode,
-                       LIGHTHEAD_TP2_SAMPLER_RESCUE="1" if a.tp2_sampler_rescue else "0")
+                       LIGHTHEAD_TP2_SAMPLER_RESCUE="1" if a.tp2_sampler_rescue else "0",
+                       LIGHTHEAD_TP2_TOKEN_REPAIR="1" if a.tp2_token_repair else "0")
+            if a.tp2_decision_readback!="blocking":
+                env["LIGHTHEAD_TP2_DECISION_READBACK"]=a.tp2_decision_readback
             if a.tp2_serving_profile:env["LIGHTHEAD_TP2_SERVING_PROFILE"]="1"
             if a.tp2_serving_shadow:env["LIGHTHEAD_TP2_SERVING_SHADOW"]="1"
     if witness_dir:
@@ -429,7 +445,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
