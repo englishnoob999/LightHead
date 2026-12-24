@@ -87,13 +87,13 @@ def _finalize(TempKeys,Lower,Upper,Count,Counts,ScreenBad,Force,Enabled,
     if TOPK:tl.store(Emitted+row,emitted)
 
 
-def direct_pack(path,state,if_body,keys,raw,row_bad,cap,*,emitted_count=None):
+def direct_pack(path,state,if_body,keys,raw,row_bad,cap,*,emitted_count=None,top_k=None,reuse_seed_bounds=False):
     """Fill a bounded [M,cap] complete raw packet for each certified row.
 
     Requires rowwise screening, qualified FP16, and its validated mask and
     survivor counts. `row_bad[i]==0` denotes a valid packet; failed rows get
     only N/-inf sentinels. The caller owns subsequent Native rescue/fallback.
-    With emitted_count (int32 [M]), use path.spec_k and retain exact potential
+    With emitted_count (int32 [M]), use top_k or path.spec_k and retain exact potential
     top-k members, including all ties; trailing slots are sentinels and
     emitted_count reports their compact prefix length (0 for a rejected row).
     The caller must compare the emitted cardinality, rather than the original
@@ -112,11 +112,12 @@ def direct_pack(path,state,if_body,keys,raw,row_bad,cap,*,emitted_count=None):
     if not all(t.is_contiguous() and t.device==x.device for t in (keys,raw,row_bad)):
         raise ValueError('invalid packet storage')
     topk=emitted_count is not None
+    k=path.spec_k if topk and top_k is None else top_k
     if topk:
         if (emitted_count.dtype!=torch.int32 or emitted_count.shape!=(m,)
             or emitted_count.device!=x.device or not emitted_count.is_contiguous()
-            or path.spec_k.dtype!=torch.int32 or path.spec_k.shape!=(m,)
-            or path.spec_k.device!=x.device or not path.spec_k.is_contiguous()):
+            or k.dtype!=torch.int32 or k.shape!=(m,)
+            or k.device!=x.device or not k.is_contiguous()):
             raise ValueError('invalid top-k packet count contract')
     dev=x.device
     temp=torch.empty_like(keys)
@@ -137,11 +138,11 @@ def direct_pack(path,state,if_body,keys,raw,row_bad,cap,*,emitted_count=None):
             state['seed_upper'],state['terminal_ids'],state['terminal'],
             state['counts'],state['mask'],state['lower'],state['upper'],
             state['bad'],done,path.force,enabled,temp,temp,lower,upper,
-            n,d,s,cap,head.acc,bd,tile,cta,False,
+            n,d,s,cap,head.acc,bd,tile,cta,False,REUSE_SEED=reuse_seed_bounds,
             num_warps=4,enable_fp_fusion=False)
     if_body(flag,direct)
     _finalize[(m,)](temp,lower,upper,state['terminal'],state['counts'],
         state['bad'],path.force,enabled,keys,raw,row_bad,
-        path.spec_k if topk else row_bad,emitted_count if topk else row_bad,
+        k if topk else row_bad,emitted_count if topk else row_bad,
         n,s,cap,tr.next_power_of_2(cap),topk,num_warps=4)
     return row_bad

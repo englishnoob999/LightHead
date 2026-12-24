@@ -38,8 +38,8 @@ def test_tp1_direct_fused_opt_in():
     from lighthead.integration.public_runtime import options
     with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'LIGHTHEAD_CACHE_DIR':d},clear=True):
         p=parser(False)
-        assert resolve_benchmark_defaults(p.parse_args(['--tp','1'])).tp1_rescore_mode=='native'
-        assert options(1,4)['tp1_rescore_mode']=='native'
+        assert resolve_benchmark_defaults(p.parse_args(['--tp','1'])).tp1_rescore_mode=='auto'
+        assert options(1,4)['tp1_rescore_mode']=='auto'
         args=['--tp1-rescore-mode','direct_fused']
         assert resolve_benchmark_defaults(p.parse_args(args)).tp1_rescore_mode=='direct_fused'
         for forbidden in (['--tp','2'],['--lighthead-mode','strict'],['--dtype','bfloat16'],['--split-int8-high-bits','5']):

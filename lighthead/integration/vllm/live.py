@@ -40,6 +40,7 @@ def stats_views(p,m):
 def route_metric(i,p=None):
     # Dynamic candidate-only rescue and diagnostic dense query rescue use
     # distinct row counters; both retain the same route=5 step accounting.
+    if i in (7,8):return ('exact_direct_head_rows','exact_native_union_rows')[i-7]
     if i==6:
         sampler=getattr(p,'sampler',None)
         return 'query_candidate_rows' if getattr(sampler,'candidate_query_rescue',False) else 'query_dense_rows'
@@ -108,7 +109,8 @@ def install(runtime_config):
     pad_m=bool(mode=='speed' and cfg.get('pad_m') and execution_mode=='performance' and not full_audit)
     mixed_prefill=fixed_mixed_prefill_enabled(cfg)
     skip_padding_rows=bool(pad_m and cfg.get('skip_padding_rows',True))
-    direct_fused=cfg.get('tp1_rescore_mode','native')=='direct_fused' and mode=='speed'
+    rescore_mode=cfg.get('tp1_rescore_mode','native')
+    direct_fused=rescore_mode=='direct_fused' and mode=='speed'
     query_rescue=bool(compact_memory and execution_mode=='performance' and cfg.get('tp1_query_rescue',True) and not full_audit)
     prune_bounds=bool(mode=='speed' and execution_mode=='performance' and cfg.get('tp1_prune_bounds',True) and not full_audit and not dynamic)
     if full_audit and (dynamic or mode!='speed'):
@@ -454,6 +456,12 @@ def install(runtime_config):
                 print(f'[LightHead] Stock only: BF16 metadata rejected: {e}',flush=True);return None
             raise
         h.sample_k=opt['k'];h.softcap=softcap;h.configure_initial_norms(not full_audit);del asset
+        from lighthead.native.lt_backend.seed_policy import performance_seed_mode,resolve_seed_mode
+        # The legacy explicit direct-fused rescore consumes point seed logits.
+        # Native union and interval/compact speculative consumers do not.
+        h.performance_seed_mode=performance_seed_mode(enabled=mode=='speed'
+            and execution_mode=='performance' and not full_audit and not direct_fused)
+        print(f'[LightHead] shared seed bounds mode={h.performance_seed_mode}',flush=True)
         print(f'[LightHead] INT8 norm screening metadata ready={h.norm_int8_metadata is not None} FP32 sparse restore={h.norm_int8_recheck}',flush=True)
         if metadata_guard is not None:
             metadata_guard.checkpoint('complete',force=True,report=True)
@@ -508,6 +516,10 @@ def install(runtime_config):
                 path_options['padding']=True
                 if skip_padding_rows and m>1 and m-1 not in paths:path_options['skip_padding_rows']=True
             if direct_fused and not greedy_logits:path_options['direct_fused']=True
+            from lighthead.integration.defaults import exact_direct_shape
+            if mode=='speed' and not greedy_logits and role is None and exact_direct_shape(rescore_mode,m,
+                    fp16=w.dtype==torch.float16,softcap=softcap is not None,signature_fallback=q.get('signature_policy')=='bitwise_fallback'):
+                path_options['direct_exact']=True
             if spec_sampling and m>1 and os.getenv('LIGHTHEAD_SPEC_TARGET_ROW_RESCUE','1')!='0':
                 from lighthead.native.lt_backend.spec_row_rescue import qualify_rescue_size
                 q_rescue=qualify_rescue_size(lambda t:projection(t,w),
@@ -526,6 +538,15 @@ def install(runtime_config):
                     fp16=w.dtype==torch.float16,mapped_draft=mapped_draft,rows=m)=='direct'
                 path_options['greedy_direct']=greedy_direct
                 path_options['greedy_seed_mode']=speculative_seed_mode(role,direct=greedy_direct)
+                # Explicit legacy draft ablations retain their original mode.
+                # Otherwise share the selected seed bound backend at larger M.
+                if greedy_direct and not (role=='draft' and 'LIGHTHEAD_SPEC_DRAFT_SEED' in os.environ):
+                    selected=resolve_seed_mode(h.performance_seed_mode,m)
+                    if h.performance_seed_mode=='native':
+                        path_options['greedy_seed_mode']='native'
+                    elif selected=='directed':
+                        path_options['greedy_seed_mode']='directed'
+
                 if (role=='draft' and mapped_draft and greedy_direct
                         and os.getenv('LIGHTHEAD_SPEC_DRAFT_ROW_RESCUE','1')!='0'
                         and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
@@ -683,7 +704,26 @@ def install(runtime_config):
                     p=capture_path(path_options)
                     check_greedy_path(p)
             else:
-                p=capture_path(path_options)
+                try:
+                    p=capture_path(path_options)
+                    if path_options.get('direct_exact'):
+                        from lighthead.native.lt_backend.spec_sampling import topk_equivalent
+                        ids=torch.arange(m,device=w.device,dtype=torch.int64)
+                        for probe in (x, z):
+                            actual=p.run(probe,ids,ids).clone()
+                            ref=stock_projection(probe)
+                            if int(p.route.item())==1 and not topk_equivalent(ref,p.head_output(),opt['k']):
+                                raise RuntimeError('exact direct packet support differs from stock')
+                            p.sampler.native(ref)
+                            if not torch.equal(actual,p.sampler.token):
+                                raise RuntimeError('exact direct token differs from native reference')
+                except Exception as exc:
+                    if not path_options.get('direct_exact'):raise
+                    print(f'[LightHead] TP1 M={m} exact direct unavailable: {exc}; trying Native union',flush=True)
+                    p=None
+                    torch.cuda.synchronize(w.device)
+                    path_options.pop('direct_exact')
+                    p=capture_path(path_options)
             enabled_by_m[str(m)]=enabled
             dispatch_by_m[str(m)]=dict(mode=dispatch_mode,planned=planned,enabled=enabled,conditional_nodes=node_count(dispatch_mode,enabled))
             if greedy_logits:
@@ -815,6 +855,9 @@ def install(runtime_config):
         plugin.LOADED['lighthead_runtime']['softcap']=softcap.cap if softcap is not None else None
         plugin.LOADED['lighthead_runtime']['tp1_rescore_mode']=cfg.get('tp1_rescore_mode','native')
         plugin.LOADED['lighthead_runtime']['direct_fused_ms']=[m for m,p in paths.items() if getattr(p,'direct_fused',False)]
+        plugin.LOADED['lighthead_runtime']['direct_exact_ms']=[m for m,p in paths.items() if getattr(p,'direct_exact',False)]
+        plugin.LOADED['lighthead_runtime']['seed_modes']={str(m):resolve_seed_mode(h.performance_seed_mode,m) for m in paths}
+        print(f"[LightHead] TP1 exact direct M={plugin.LOADED['lighthead_runtime']['direct_exact_ms']}; seed modes={plugin.LOADED['lighthead_runtime']['seed_modes']}",flush=True)
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         state['dispatch']=dispatch_shapes(paths,padding=pad_m)
         if mode=='speed' and not explicit:state['snapshots']=Snapshots({m:paths[b] for m,b in state['dispatch'].items()})

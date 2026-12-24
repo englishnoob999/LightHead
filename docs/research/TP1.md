@@ -279,7 +279,9 @@ CUDA_VISIBLE_DEVICES=0 python scripts/verify_same_state.py \
 
 ### Experimental direct fused rescore
 
-TP1 performance mode defaults to native union GEMM. Opt in to direct fused
+TP1 performance mode defaults to the guarded exact row-local path at eligible
+M>=16, with Native rescue; see [PLUGIN.md](../PLUGIN.md). The legacy empirical
+direct fused experiment remains available through explicit opt-in to direct fused
 rescore with `--tp1-rescore-mode direct_fused` or
 `LIGHTHEAD_TP1_RESCORE_MODE=direct_fused` for ordinary FP16 progressive
 serving. Short candidate lists fuse terminal dot products and compact

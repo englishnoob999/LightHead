@@ -45,7 +45,7 @@ def _bound_candidates(H, W, HN, WN, Seed, SeedLo, SeedHi,
                       N: tl.constexpr, D: tl.constexpr, S: tl.constexpr,
                       CAP: tl.constexpr, ACC: tl.constexpr,
                       BD: tl.constexpr, TILE: tl.constexpr, CTA: tl.constexpr,
-                      MAPPED: tl.constexpr):
+                      MAPPED: tl.constexpr, REUSE_SEED:tl.constexpr=False):
     row = tl.program_id(1)
     pid = tl.program_id(0)
     terminal = tl.load(Count+row)
@@ -65,8 +65,9 @@ def _bound_candidates(H, W, HN, WN, Seed, SeedLo, SeedHi,
             key = tl.where(seed_slot, sid, tid)
             valid = active & (key >= 0) & (key < N)
             keep = valid & tl.load(Mask+row*N+key, valid, False)
+            needed=keep&~seed_slot if REUSE_SEED else keep
             w = tl.load(W+key[:,None]*D+d[None,:],
-                        keep[:,None]&(d[None,:]<D), 0).to(tl.float32)
+                        needed[:,None]&(d[None,:]<D), 0).to(tl.float32)
             # Products of two finite FP16 operands are exactly representable
             # in FP32. Share the product and direct only the two reductions.
             prod=h[None,:]*w
@@ -83,6 +84,11 @@ def _bound_candidates(H, W, HN, WN, Seed, SeedLo, SeedHi,
                              tl.load(OldLo+row*N+key, keep&~seed_slot, 0.).to(tl.float32))
             old_u = tl.where(seed_slot, tl.load(SeedHi+row*S+slot, active&seed_slot, 0.),
                              tl.load(OldHi+row*N+key, keep&~seed_slot, 0.).to(tl.float32))
+            if REUSE_SEED:
+                # The directed seed interval is already a stock-rounded
+                # conservative bound from the same dot. Avoid rereading W.
+                lo=tl.where(seed_slot,old_l,lo)
+                hi=tl.where(seed_slot,old_u,hi)
             good = keep & finite(lo) & finite(hi) & finite(old_l) & finite(old_u)
             lo = tl.maximum(lo, old_l)
             hi = tl.minimum(hi, old_u)

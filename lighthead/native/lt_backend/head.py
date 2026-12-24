@@ -170,7 +170,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         stages=[(ml,mu,initial),(lo.clone(),hi.clone(),terminal.clone())] if snapshots else []
         return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=terminal,terminal_lists=list(dst.unbind(0)),terminal_ids=dst,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
 
-    def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,profile=None,actual_m=None,prune_bounds=False):
+    def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,profile=None,actual_m=None,prune_bounds=False,seed_mode=None):
         if prune_bounds and snapshots:raise ValueError('pruned bounds cannot be audited as dense intervals')
         m,d=x.shape;n=self.n;dev=x.device
         if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
@@ -190,14 +190,22 @@ class NativeRescoreHead(ProgressiveResidualHead):
         # Restore the hierarchical seed selector for M1 and FP16 top-k seed FP16 topk for M>1.
         seed=(select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:] if m==1 and self.seed_backend=='hierarchical' else y.topk(seed_count,dim=1).indices).contiguous()
         if profile:profile.mark('seed_prepare_end')
-        sw=self.seed_weights(seed_capacity,d,x)
-        seed_gather[(seed_capacity,)](self.w,seed,sw,n,d,m*seed_count,db,num_warps=4)
-        if profile:profile.mark('seed_gather_end')
-        values=self.native_linear(x,sw)
-        if profile:profile.mark('seed_gemm_end')
+        from .seed_policy import resolve_seed_mode
+        seed_mode=resolve_seed_mode(getattr(self,'performance_seed_mode','native') if seed_mode is None else seed_mode,m,snapshots=snapshots)
         sv=torch.empty((m,seed_count),device=dev,dtype=torch.float32);sl=torch.empty_like(sv);su=torch.empty_like(sv)
         t=torch.empty(m,device=dev,dtype=torch.float32);sm=self.dense_mask('seed_mask',m,n,dev,clear=True)
-        seed_interval[(m,)](values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),num_warps=4,enable_fp_fusion=False)
+        if seed_mode=='directed':
+            from .seed_rescore import directed_seed_bounds
+            directed_seed_bounds(x,self.w,seed,hn,self.wn,sv,sl,su,t,sm,bad,self.sample_k,self.acc)
+            if profile:
+                profile.mark('seed_gather_end');profile.mark('seed_gemm_end')
+        else:
+            sw=self.seed_weights(seed_capacity,d,x)
+            seed_gather[(seed_capacity,)](self.w,seed,sw,n,d,m*seed_count,db,num_warps=4)
+            if profile:profile.mark('seed_gather_end')
+            values=self.native_linear(x,sw)
+            if profile:profile.mark('seed_gemm_end')
+            seed_interval[(m,)](values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),num_warps=4,enable_fp_fusion=False)
         if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
         if getattr(self,'softcap',None) is not None:
             t.copy_(self.softcap.widen(t))
@@ -259,15 +267,17 @@ class NativeRescoreHead(ProgressiveResidualHead):
         if profile:result['counts']=counts
         return result
 
-    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None,seed_mode='native',seed_events=None,head_events=None,threshold_reduce=None,profile_counts=False,actual_m=None):
+    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None,seed_mode=None,seed_events=None,head_events=None,threshold_reduce=None,profile_counts=False,actual_m=None):
         m,d=x.shape;n=self.n;dev=x.device
         if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
         rows_per_seed_gemm=m if seed_rows is None else seed_rows
         if (not 1<=self.sample_k<=seed_count<=min(n,256)
                 or not 1<=rows_per_seed_gemm<=m or seed_capacity<rows_per_seed_gemm*seed_count):
             raise ValueError('seed geometry')
-        if seed_mode not in ('native','rowwise','rowwise_splitk') or (seed_mode!='native' and (not rowwise or seed_rows is not None or x.dtype!=torch.float16)):
-            raise ValueError('experimental seed mode requires rowwise FP16 screening without split seed GEMM')
+        from .seed_policy import resolve_seed_mode
+        seed_mode=resolve_seed_mode(getattr(self,'performance_seed_mode','native') if seed_mode is None else seed_mode,m,snapshots=snapshots,seed_rows=seed_rows)
+        if seed_mode in ('rowwise','rowwise_splitk') and (not rowwise or seed_rows is not None or x.dtype!=torch.float16):
+            raise ValueError('experimental point seed mode requires rowwise FP16 screening without split seed GEMM')
         if seed_events is not None and (len(seed_events)!=3 or seed_rows is not None):
             raise ValueError('seed timing requires three events and unsplit seed geometry')
         if rowwise and runtime_k is not None and max_k != seed_count:raise ValueError("rowwise screening requires K within the seed set")
@@ -314,6 +324,10 @@ class NativeRescoreHead(ProgressiveResidualHead):
                     runtime_k if runtime_k is not None else seed,runtime_k is not None,
                     rowwise,start,num_warps=4,enable_fp_fusion=False,
                 )
+        elif seed_mode=='directed':
+            from .seed_rescore import directed_seed_bounds
+            directed_seed_bounds(x,self.w,seed,hn,self.wn,sv,sl,su,t,sm,bad,self.sample_k,self.acc,runtime_k=runtime_k,rowwise=rowwise)
+            if seed_events is not None:seed_events[1].record()
         else:
             from .seed_rescore import seed_rescore
             values,layout,parts=seed_rescore(x,self.w,seed,seed_mode)

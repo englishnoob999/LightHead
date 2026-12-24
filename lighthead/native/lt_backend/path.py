@@ -49,12 +49,15 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
 
 
 class DynamicCapacityPath(ProgressiveSamplingPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False,direct_exact=False):
         self.policy=policy;self.layout=layout
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
         if not self.active_caps:raise ValueError('no enabled capacity')
         self.direct_fused=bool(direct_fused)
+        self.direct_exact=bool(direct_exact)
+        if self.direct_exact and (self.direct_fused or len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16 or getattr(head,'softcap',None) is not None):
+            raise ValueError('exact direct requires one qualified FP16 ordinary capacity without softcap')
         if self.direct_fused and (len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16):
             raise ValueError('TP1 direct fused requires a fixed-capacity qualified FP16 path')
         self.profile_timer=None
@@ -91,7 +94,8 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         self.reset_stats()
 
     def init_stats(self,x,caps,padding):
-        self.stats_width=7+2*(len(caps)+1)+2
+        self.stats_route_slots=9 if self.direct_exact else 7
+        self.stats_width=self.stats_route_slots+2*(len(caps)+1)+2
         self.stats_cap_slots=len(caps)+1
         m=x.shape[0]
         self.stats_m=torch.full((),m,device=x.device,dtype=torch.int32) if padding else None
@@ -102,7 +106,8 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
     def stats_views(self,m):
         row=self.stats_buffer[m if self.stats_m is not None else 0]
         l=self.stats_cap_slots
-        return row[:7],row[7:7+l],row[7+l:7+2*l],row[-2:-1],row[-1:]
+        r=self.stats_route_slots
+        return row[:r],row[r:r+l],row[r+l:r+2*l],row[-2:-1],row[-1:]
 
     def account_route(self,samp,uc):
         views=self.stats_views(0)
@@ -149,10 +154,15 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         if profile:candidate_options['profile']=profile
         if self.active_m is not None:candidate_options['actual_m']=self.active_m
         if self.prune_bounds:candidate_options['prune_bounds']=True
+        if self.direct_fused:candidate_options['seed_mode']='native'
         s=h.candidates(x,self.seed_cap,self.seed_count,**candidate_options)
         self.state=s;bad=s['bad'].clone();self.bad=bad
         self.route.zero_();self.used_capacity.zero_();samp.route.zero_();samp.reason.fill_(3)
-        if self.direct_fused:
+        if self.direct_exact:
+            from .ordinary_direct import execute_exact_direct
+            if profile:profile.mark('union_end')
+            uc=execute_exact_direct(self,s,bad,if_body)
+        elif self.direct_fused:
             from .direct_rescore import execute_direct
             if profile:profile.mark('union_end')
             uc=execute_direct(self,s,bad,if_body)

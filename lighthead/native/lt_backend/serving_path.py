@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0,direct_exact=False):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -48,6 +48,9 @@ class DynamicServingPath(DynamicCapacityPath):
         self.active_caps=sorted(set(caps if enabled is None else enabled))
         if not self.active_caps:raise ValueError('no enabled capacity')
         self.direct_fused=bool(direct_fused)
+        self.direct_exact=bool(direct_exact)
+        if self.direct_exact and (greedy_logits or self.direct_fused or len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16 or getattr(head,'softcap',None) is not None):
+            raise ValueError('exact direct requires one qualified FP16 ordinary capacity without softcap')
         if self.direct_fused and (len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16 or greedy_logits):
             raise ValueError('TP1 direct fused requires a fixed-capacity qualified FP16 sampling path')
         self.capmax=max(self.active_caps);m=x.shape[0];n=head.n;dev=x.device
@@ -155,7 +158,8 @@ class DynamicServingPath(DynamicCapacityPath):
             from .spec_row_rescue import execute_rowwise_sampling
             if self.spec_timing:self.spec_timing.mark('start')
             self.state=h.candidates_dynamic(x,self.seed_cap,self.seed_count,rowwise=True,actual_m=self.spec_actual_m,
-                head_events=self.spec_timing.head_events if self.spec_timing else None)
+                head_events=self.spec_timing.head_events if self.spec_timing else None,
+                seed_mode='native' if self.spec_direct and self.spec_direct_mode=='qualified' else None)
             if self.spec_timing:self.spec_timing.mark('screen')
             logits=execute_rowwise_sampling(self,if_body,self.state)
             count_greedy_route[(1,)](self.route,self.route_counts,num_warps=1)
@@ -167,11 +171,14 @@ class DynamicServingPath(DynamicCapacityPath):
         softcap=getattr(h,'softcap',None)
         # The original seed GEMM has its own independently qualified shape.
         # Final capacity may be smaller than M*seed_count when rows overlap.
-        s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,runtime_k=runtime_k,max_k=capmax,if_body=if_body,actual_m=self.active_m);self.state=s;bad=s['bad'].clone();self.bad=bad
+        s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,runtime_k=runtime_k,max_k=capmax,if_body=if_body,actual_m=self.active_m,seed_mode='native' if self.direct_fused else None);self.state=s;bad=s['bad'].clone();self.bad=bad
         self.route.zero_();self.used_capacity.zero_()
         if samp is not None:
             samp.route.zero_();samp.reason.fill_(3)
-        if self.direct_fused:
+        if self.direct_exact:
+            from .ordinary_direct import execute_exact_direct
+            uc=execute_exact_direct(self,s,bad,if_body)
+        elif self.direct_fused:
             from .direct_rescore import execute_direct
             uc=execute_direct(self,s,bad,if_body)
         else:

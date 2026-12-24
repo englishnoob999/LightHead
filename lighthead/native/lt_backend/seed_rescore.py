@@ -57,3 +57,48 @@ def seed_rescore(x,w,seed,mode):
     _seed_dot[(tr.cdiv(s,tile),m,parts)](x,w,seed,out,n,d,s,tile,bd,parts,True,
         num_warps=4,enable_fp_fusion=False)
     return out,2,parts
+
+@tr.jit
+def _finish_directed_seed(Seed,SL,SU,SV,T,SM,Bad,N:tl.constexpr,S:tl.constexpr,
+                          K:tl.constexpr,B:tl.constexpr,KPtr=None,
+                          DYNAMIC:tl.constexpr=False,ROW_BAD:tl.constexpr=False):
+    row=tl.program_id(0)
+    j=tl.arange(0,B);active=j<S
+    key=tl.load(Seed+row*S+j,active,N).to(tl.int64)
+    lo=tl.load(SL+row*S+j,active,-float('inf'))
+    hi=tl.load(SU+row*S+j,active,float('inf'))
+    valid=active&(key>=0)&(key<N)
+    good=valid&(tl.abs(lo)<float('inf'))&(tl.abs(hi)<float('inf'))&(lo<=hi)
+    ordered=tl.sort(tl.where(valid,key,N).to(tl.int32))
+    prev=tl.gather(ordered,tl.maximum(j-1,0),axis=0)
+    dup=(j>0)&(ordered<N)&(ordered==prev)
+    ok=(tl.sum((active&~good).to(tl.int32),0)==0)&(tl.sum(dup.to(tl.int32),0)==0)
+    lows=tl.sort(tl.where(good,lo,-float('inf')),descending=True)
+    if DYNAMIC:
+        k=tl.load(KPtr+row);ok=ok&(k>=1)&(k<=N)
+        kth=tl.where(k>S,float('inf'),tl.max(tl.where(j==k-1,lows,-float('inf')),0))
+    else:
+        kth=tl.max(tl.where(j==K-1,lows,-float('inf')),0)
+    # Not a native point value: poison rather than accidentally reuse in the
+    # final sampler. Native M1 paths and audit never select directed mode.
+    tl.store(SV+row*S+j,float('nan'),active)
+    if ok:
+        tl.store(T+row,kth);tl.store(SM+row*N+key,True,valid)
+    else:
+        tl.store(T+row,float('inf'));tl.atomic_or(Bad+(row if ROW_BAD else 0),1,sem='relaxed')
+
+
+def directed_seed_bounds(x,w,seed,hn,wn,sv,sl,su,t,sm,bad,k,acc,*,runtime_k=None,rowwise=False):
+    """Produce stock-rounded enclosing intervals, never approximate logits.
+
+    Existing native_rows uses outward PTX products/sums and the stock FP32
+    accumulation error allowance. This is valid for FP16 and the existing
+    guarded BF16 domain; callers keep their existing precision/domain gate.
+    """
+    from lighthead.bounds.directed.kernels import native_rows
+    m,d=x.shape;n=w.shape[0];s=seed.shape[1]
+    native_rows[(s,m)](x,w,wn,hn,seed,seed,sm,sv,sl,su,bad,n,d,s,acc,
+        tr.next_power_of_2(d),True,False,rowwise,num_warps=4,enable_fp_fusion=False)
+    _finish_directed_seed[(m,)](seed,sl,su,sv,t,sm,bad,n,s,k,tr.next_power_of_2(max(2,s)),
+        runtime_k if runtime_k is not None else seed,runtime_k is not None,rowwise,
+        num_warps=4,enable_fp_fusion=False)

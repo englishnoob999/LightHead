@@ -40,7 +40,9 @@ behind candidate screening. Disable it with `USE_LIGHTHEAD=0` or exclude
 - TP1 can rescue an inconclusive compact sampler with retained logits or
   recompute the full head inside the CUDA graph. TP2 uses a collective route
   decision and can rescue individual queries or fall back to the original runner.
-- Ordinary serving supports TP1 and TP2. TP2 uses `direct_fused` query-local
+- Ordinary serving supports TP1 and TP2. TP1 automatically attempts exact
+  row-local direct rescore at M>=16 for qualified FP16 heads without softcap;
+  unresolved rows use the original qualified Native union. TP2 uses `direct_fused` query-local
   fallback by default. Its compact sampler requires matching GPU/sampler
   contracts and exactly two world ranks.
 - The plugin leaves ordinary scheduler, prefix caching, async scheduling,
@@ -57,6 +59,31 @@ Check for `[LightHead] TP1 ready M=...` or
 `[LightHead] TP2 rank=... ready M=...`. A ready log confirms initialization;
 measure fast-path coverage to establish actual acceleration. See
 [verification and result interpretation](DEVELOPMENT.md#benchmark-results).
+
+### TP1 row-local rescore and seeds
+
+`LIGHTHEAD_TP1_RESCORE_MODE=auto` (default) uses the certified direct packet
+for eligible ordinary FP16 M>=16, plus a Native union containing only
+unresolved queries. The original full-head fallback and sampler certificate
+remain. The direct packet must prove the original stock FP16 value for every
+possible top-k member including ties; an uncertain candidate is omitted only
+when its upper bound is strictly below the certified cutoff. FP32 reduction
+order alone is not assumed equal. Softcap, BF16, strict mode, unqualified
+Native signatures, and small M retain the Native route. An unsuccessful
+capture or startup support/token probe retries Native. Set
+`LIGHTHEAD_TP1_RESCORE_MODE=native` to disable the exact direct attempt.
+Ordinary diagnostic output lists `direct_exact_ms` and
+`exact_direct_head_rows` / `exact_native_union_rows`.
+
+For TP1 performance mode, `LIGHTHEAD_SEED_MODE=auto` uses row-local outward
+seed dot intervals at M>=8 instead of constructing a cross-query seed GEMM.
+The seed cutoff is a kth lower interval bound, not an approximate score.
+The final projection re-evaluates or certifies each retained value.
+Native seed values are retained for M=1, strict/audit, and the legacy
+point-value direct-fused route (including the speculative qualified variant).
+The experimental TP2 rowwise seed controls remain independent.
+Set `LIGHTHEAD_SEED_MODE=native` for the old seed GEMM.
+Offline options are `--tp1-rescore-mode native` and `--seed-mode native`.
 
 ### Screening intermediate storage
 
