@@ -83,7 +83,7 @@ def certify_initial_fast(Keys,Lower,Upper,Count,Counts,ScreenBad,Force,Enabled,
         kth=tl.max(tl.where(j==k-1,ranked,-float('inf')),0)
         sp=seed_ok&(su>=kth)
         req=tl.load(Mapping+row);seed=tl.load(Seeds+req);pos=tl.load(Pos+row)
-        lscore,_=gumbel_noised_argmax(sl[None,:],tl.where(sp,sk,0)[None,:],
+        lscore,seed_argmax=gumbel_noised_argmax(sl[None,:],tl.where(sp,sk,0)[None,:],
                                     sp[None,:],seed,pos,temp,False,FP64,False)
         best=tl.max(tl.where(sp,lscore,-float('inf')),0)
         win=tl.min(tl.where(sp&(lscore==best),j,BS),0)
@@ -104,7 +104,7 @@ def certify_initial_fast(Keys,Lower,Upper,Count,Counts,ScreenBad,Force,Enabled,
         complete=(tl.sum(member.to(tl.int32),0)==count)&(tl.sum(seed_ok.to(tl.int32),0)==S)
         numeric=tl.sum((sp&~finite(lscore)).to(tl.int32),0)==0
         if complete&numeric&finite(kth)&finite(best)&(win<BS)&(r<k):
-            hscore,_=gumbel_noised_argmax(hi[None,:],tl.where(possible,keys,0)[None,:],
+            hscore,upper_argmax=gumbel_noised_argmax(hi[None,:],tl.where(possible,keys,0)[None,:],
                                         possible[None,:],seed,pos,temp,False,FP64,False)
             numeric=tl.sum((possible&~finite(hscore)).to(tl.int32),0)==0
             upper_other=tl.max(tl.where(other,hscore,-float('inf')),0)
