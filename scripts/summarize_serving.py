@@ -20,9 +20,12 @@ def main():
         if rows:
             runs.append(rows)
             concurrency.update(int(r["c"]) for r in rows)
+    if not runs:
+        print("No completed serving benchmark runs.")
+        return
     cs=sorted(concurrency)
-    print("| Platform | Model | TP | Stock sampler | "+" | ".join(f"C{c}" for c in cs)+" |")
-    print("|---|---|---:|---|"+"---:|"*len(cs))
+    print("| Platform | Model | TP | Decoding | Stock sampler | "+" | ".join(f"C{c}" for c in cs)+" |")
+    print("|---|---|---:|---|---|"+"---:|"*len(cs))
     for rows in runs:
         r=rows[0];by_c={int(z["c"]):z for z in rows}
         labels={z["stock_sampler"] for z in rows}
@@ -33,11 +36,17 @@ def main():
             if not z:cells.append("—");continue
             stock=float(z["stock_tok_s"]);lh=float(z["lighthead_tok_s"]);gain=float(z["gain_pct"])
             mark=r"\*" if z["stock_sampler"]=="stock_unverified" else ""
-            if not z["lighthead_qualified_shapes"]:mark+="†"
+            status=z.get("acceleration_status","")
+            if status=="unsupported_tp2_stochastic":mark+="‡"
+            elif z.get("decoding")=="eagle3":
+                if status!="target_and_draft_replay":mark+="†"
+            elif not z["lighthead_qualified_shapes"]:mark+="†"
             cells.append(f"{stock:.2f} → **{lh:.2f}** ({gain:+.2f}%){mark}")
-        print(f"| {r['platform']} | {r['model']} | {r['tp']} | {sampler} | "+" | ".join(cells)+" |")
+        decoding=("EAGLE3 ("+r["num_speculative_tokens"]+") / "+r["draft_model"] if r.get("decoding")=="eagle3" else "Plain")
+        print(f"| {r['platform']} | {r['model']} | {r['tp']} | {decoding} | {sampler} | "+" | ".join(cells)+" |")
     print("\n\\* Stock native Triton dispatch not established for this concurrency.")
-    print("† LightHead startup qualification not observed; inspect the server log.")
+    print("† Ordinary startup qualification or both speculative replay paths not observed; inspect the server log.")
+    print("‡ TP2 stochastic speculative acceleration unsupported; native/bypass data, not a LightHead gain.")
 
 
 if __name__=="__main__":main()

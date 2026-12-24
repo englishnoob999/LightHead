@@ -7,12 +7,12 @@ same-state token-agreement test. The [offline results](BENCHMARKS.md) and
 
 ## Method
 
-- Non-speculative decoding, temperature 0.6, top-k 20, top-p 0.95.
-- Spec-Bench, 128 requests, max output 256 tokens, concurrency 1/16/32/64.
-- Three repetitions per arm and concurrency, using median output token/s.
+- Plain decoding or EAGLE3 (greedy draft only), temperature 0.6, top-k 20, top-p 0.95 on the target.
+- Spec-Bench, 128 requests, max output 256 tokens, concurrency 1/8/16/32.
+- One repetition per arm and concurrency by default. Use `--repeats 3` for final reports (median output token/s).
   Record the range and request count; retain the original client/server logs.
 - Both timed arms use the same server command, CUDA Graph mode
-  `FULL_AND_PIECEWISE`, capture sizes, async scheduling, cache budgets,
+  `FULL_AND_PIECEWISE` and async scheduling for ordinary decoding; `PIECEWISE` and the installed engine's scheduling default for EAGLE3, cache budgets,
   checkpoint revision, dtype, device(s) and client parameters.
 - Both use `VLLM_USE_FLASHINFER_SAMPLER=0`. The stock arm runs with
   `USE_LIGHTHEAD=0`; the accelerated arm with `USE_LIGHTHEAD=1`.
@@ -45,8 +45,8 @@ python scripts/benchmark_serving.py \
 ```
 
 The default concurrency list and repeat count are as listed above. Use
-`--concurrency 1 16 32` for a smaller pilot if memory is limited; record
-that change and do not mix the results with a C64-capacity server run. A
+`--concurrency 1 16 32 64` to reproduce older C64-capacity runs; do not
+mix results across different server capacities. A
 pinned HF revision is resolved from the config when possible, without
 replacing the original model name in the reports. Local model paths remain
 supported. Optional flags are shown by `--help`.
@@ -65,11 +65,45 @@ python scripts/benchmark_serving.py \
   --out runs/server_l40s_int7/qwen35_9b_tp1
 ```
 
+Use the original run's explicit `--concurrency` if it differs from the current default.
 This skips both Stock startup and its untimed witness, copies the existing
 Stock measurements and dispatch evidence, and records their provenance in
 the new manifest. A changed workload, checkpoint, native sampler environment,
 or server configuration requires a fresh Stock run. Use a new output directory.
 For final controlled comparisons, prefer freshly measured pairs.
+
+## EAGLE3 serving benchmark
+
+Use a compatible draft checkpoint. The target stays stochastic; only the
+draft is greedy. The target captures up to `(1 + num_speculative_tokens) * max(C)`
+logits rows (128 for three draft tokens and C32). On TP1 both target and draft
+are enabled, using PIECEWISE graph mode to keep the draft sampler outside
+vLLM's full draft graph. Currently the progressive speculative path uses INT5.
+
+```bash
+MODEL=InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128
+DRAFT=BLR2/Eagle3-Qwen3.5-9B
+
+python scripts/benchmark_serving.py \
+  --model "$MODEL" --draft-model "$DRAFT" --devices 0 --tp 1 --dtype half \
+  --kv-cache-gib 8 --gpu-memory-utilization 0.9 --platform L40S \
+  --out runs/server_l40s_spec/qwen35_9b_tp1
+
+python scripts/benchmark_serving.py \
+  --model "$MODEL" --draft-model "$DRAFT" --devices 0,1 --tp 2 --dtype half \
+  --kv-cache-gib 8 --gpu-memory-utilization 0.9 --platform L40S \
+  --out runs/server_l40s_spec/qwen35_9b_tp2
+```
+
+TP2 EAGLE3 with stochastic target currently has no accelerated LightHead
+verification/draft path. It can be measured as native/bypass data, but is
+marked unsupported, not reported as a confirmed LightHead gain. Neither arm
+changes the target to greedy. A compatible vLLM draft/target TP configuration
+is required. The summary records the observed target/draft replay evidence
+separately from startup qualification; these are run-level observations,
+not a per-concurrency fast-path fraction. Use `--num-speculative-tokens` to
+change the proposal count and `--repeats 3` for final reporting. Keep Spec
+and plain runs separate when comparing gains.
 
 ## Measurement matrix
 

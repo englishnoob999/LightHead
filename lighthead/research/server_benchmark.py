@@ -33,8 +33,10 @@ def parser():
     p.add_argument("--base-bits", type=int, choices=(5,6,7), default=5)
     p.add_argument("--kv-cache-gib", type=float, default=8)
     p.add_argument("--gpu-memory-utilization", type=float, default=.9)
-    p.add_argument("--concurrency", type=int, nargs="+", default=[1,16,32,64])
-    p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--concurrency", type=int, nargs="+", default=[1,8,16,32])
+    p.add_argument("--repeats", type=int, default=1)
+    p.add_argument("--draft-model", help="Enable EAGLE3 using this compatible draft checkpoint")
+    p.add_argument("--num-speculative-tokens", type=int, default=3)
     p.add_argument("--num-prompts", type=int, default=128)
     p.add_argument("--output-len", type=int, default=256)
     p.add_argument("--input-dataset", type=Path, default=Path("spec_bench.jsonl"))
@@ -69,6 +71,14 @@ def validate(a):
         raise ValueError("invalid memory budget")
     if not a.input_dataset.is_file():
         raise ValueError(f"dataset missing: {a.input_dataset} (run scripts/prepare_bench.py or recreate compose)")
+    if a.draft_model:
+        if a.num_speculative_tokens<1:
+            raise ValueError("positive speculative token count required")
+        if a.base_bits!=5:
+            raise ValueError("speculative LightHead currently supports progressive INT5; use --base-bits 5")
+        # Default serving support is bounded by 128 verification rows.
+        if (1+a.num_speculative_tokens)*max(a.concurrency)>128:
+            raise ValueError("speculative target M exceeds 128; reduce concurrency or speculative tokens")
     if a.vocab_size is not None and a.vocab_size<1:
         raise ValueError("positive vocabulary size required")
 
@@ -78,8 +88,11 @@ def server_command(a):
     sizes=sorted(set([x for x in CANDIDATE_GRAPHS if x<=m]+a.concurrency))
     # Request sizes are shared by both arms. vLLM may pad intermediate
     # request counts to the next capture size.
-    compile_config=json.dumps(dict(cudagraph_mode="FULL_AND_PIECEWISE",
-        decode_cudagraph_capture_request_sizes=sizes),separators=(",",":"))
+    # EAGLE3 needs PIECEWISE so the draft sampler can call LightHead outside
+    # vLLM's full draft graph. Both measured arms use exactly the same mode.
+    graph_config=(dict(cudagraph_mode="PIECEWISE") if a.draft_model else
+                  dict(cudagraph_mode="FULL_AND_PIECEWISE",decode_cudagraph_capture_request_sizes=sizes))
+    compile_config=json.dumps(graph_config,separators=(",",":"))
     args=["vllm","serve",a.model,"--host","127.0.0.1","--port",str(a.port),
           "--dtype",a.dtype,"--tensor-parallel-size",str(a.tp),
           "--linear-backend","auto","--language-model-only",
@@ -88,7 +101,13 @@ def server_command(a):
           "--gpu-memory-utilization",str(a.gpu_memory_utilization),
           "--kv-cache-memory-bytes",str(int(a.kv_cache_gib*1024**3)),
           "--generation-config","vllm","--no-enable-prefix-caching",
-          "--async-scheduling","--compilation-config",compile_config]
+          ]
+    if not a.draft_model:args+=["--async-scheduling"]
+    args+=["--compilation-config",compile_config]
+    if a.draft_model:
+        spec=dict(method="eagle3",model=a.draft_model,num_speculative_tokens=a.num_speculative_tokens,
+                  draft_sample_method="greedy",rejection_sample_method="standard")
+        args+=["--speculative-config",json.dumps(spec,separators=(",",":"))]
     if a.revision:args+=["--revision",a.revision]
     return args
 
@@ -109,11 +128,15 @@ def server_env(a, mode, witness_dir=None, base=None):
                USE_LIGHTHEAD="1" if mode=="lighthead" else "0",
                VLLM_PLUGINS="lighthead" if mode=="lighthead" or witness_dir else "")
     if mode=="lighthead":
-        env.update(LIGHTHEAD_MAX_M=str(max(a.concurrency)),LIGHTHEAD_PROGRESSIVE_BASE_BITS=str(a.base_bits),
+        env.update(LIGHTHEAD_MAX_M=str(max(a.concurrency)*(1+a.num_speculative_tokens if a.draft_model else 1)),LIGHTHEAD_PROGRESSIVE_BASE_BITS=str(a.base_bits),
                    LIGHTHEAD_TOP_K=str(a.top_k),LIGHTHEAD_TOP_P=str(a.top_p),
                    LIGHTHEAD_TEMPERATURE=str(a.temperature))
-        if a.tp==2:
-            env.update(LIGHTHEAD_TP2_QUERY_FALLBACK="1",LIGHTHEAD_TP2_QUERY_MODE="direct_fused_global")
+        if a.draft_model:
+            env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 else "0",
+                       LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
+        elif a.tp==2:
+            # Global threshold is a diagnostic-only mode. Use live serving mode.
+            env.update(LIGHTHEAD_TP2_QUERY_FALLBACK="1",LIGHTHEAD_TP2_QUERY_MODE="direct_fused")
     if witness_dir:
         env["LIGHTHEAD_QRITA_WITNESS_DIR"]=str(witness_dir)
     return env
@@ -245,6 +268,27 @@ def witness_evidence(root,vocab,cs):
                 witness_not_in_timed_arms=True)
 
 
+def speculative_evidence(log,tp):
+    def role_shapes(role):
+        if tp==1:
+            matches=re.findall(r"\[LightHead\] TP1 speculative "+role+r" ready M=\[([^\]]*)\]",log)
+            return sorted(int(x) for x in matches[-1].split(",") if x.strip()) if matches else []
+        matches=re.findall(r"\[LightHead\] TP2 speculative "+role+r" rank=(\d+) ready M=\[([^\]]*)\]",log)
+        by_rank={int(rank):set(int(x) for x in shapes.split(",") if x.strip()) for rank,shapes in matches}
+        return sorted(set.intersection(*by_rank.values())) if len(by_rank)==tp else []
+    target_role="target_sampling" if tp==1 else "target"
+    target_shapes=role_shapes(target_role)
+    draft_shapes=role_shapes("draft")
+    target_replay=bool(re.search(r"\[LightHead\] TP"+str(tp)+r" speculative "+target_role+r" (?:replay|accelerated) M=",log))
+    draft_replay=bool(re.search(r"\[LightHead\] TP1 speculative draft replay M=",log))
+    status=("unsupported_tp2_stochastic" if tp==2 else
+            "target_and_draft_replay" if target_replay and draft_replay else
+            "target_replay_only" if target_replay else
+            "draft_replay_only" if draft_replay else "no_spec_replay_observed")
+    return dict(target_shapes=target_shapes,draft_shapes=draft_shapes,target_replay=target_replay,
+                draft_replay=draft_replay,status=status)
+
+
 def ready_shapes(log,tp):
     if tp==1:
         matches=re.findall(r"\[LightHead\] TP1 ready M=\[([^\]]*)\]",log)
@@ -255,7 +299,7 @@ def ready_shapes(log,tp):
     return sorted(set.intersection(*by_rank.values())) if len(by_rank)==tp else []
 
 
-def summary(rows,a,evidence,shapes):
+def summary(rows,a,evidence,shapes,spec_evidence=None):
     result=[]
     for c in a.concurrency:
         d={mode:[r["output_tok_s"] for r in rows if r["mode"]==mode and r["c"]==c] for mode in MODES}
@@ -264,6 +308,10 @@ def summary(rows,a,evidence,shapes):
         result.append(dict(model=a.model,platform=a.platform,tp=a.tp,c=c,stock_sampler=evidence["sampler"] if evidence["per_c_witness"].get(str(c),False) else "stock_unverified",
                            stock_dispatch_witnessed=evidence["per_c_witness"].get(str(c),False),
                            lighthead_qualified_shapes=";".join(map(str,shapes)),
+                           decoding="eagle3" if a.draft_model else "plain",
+                           draft_model=a.draft_model or "",num_speculative_tokens=a.num_speculative_tokens if a.draft_model else 0,
+                           acceleration_status=spec_evidence["status"] if spec_evidence else ("qualified" if shapes else "not_qualified"),
+                           draft_qualified_shapes=";".join(map(str,spec_evidence["draft_shapes"])) if spec_evidence else "",
                            stock_tok_s=s,lighthead_tok_s=l,gain_pct=100*(l/s-1),
                            stock_repeats=len(d["stock"]),lighthead_repeats=len(d["lighthead"]),
                            stock_min=min(d["stock"]),stock_max=max(d["stock"]),
@@ -339,7 +387,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
@@ -350,7 +398,9 @@ def run(a):
                   gpu_topology=capture_command(["nvidia-smi","topo","-m"]),
                   dataset_sha256=sha(a.input_dataset),
                   stock_sampler="stock_unverified",timed_witness=False)
-    rows=[];shapes=[]
+    rows=[];shapes=[];spec_evidence=None
+    if a.draft_model and a.tp==2:
+        print("[serving] WARNING: TP2 stochastic speculative acceleration is unsupported; native/bypass comparison only.",flush=True)
     evidence=dict(sampler="stock_unverified",per_c_witness={},full_vocab_dispatch_confirmed=False,
                   witness_not_in_timed_arms=True)
     if a.reuse_stock:
@@ -384,17 +434,26 @@ def run(a):
         print(f"[serving] starting timed {mode}",flush=True)
         with server(a,mode,folder/"server.log"):
             if mode=="lighthead":
-                shapes=ready_shapes((folder/"server.log").read_text(errors="replace"),a.tp)
-                if not shapes:print("[serving] WARNING: no LightHead ready shapes found; check server.log",flush=True)
+                log=(folder/"server.log").read_text(errors="replace")
+                if a.draft_model:
+                    spec_evidence=speculative_evidence(log,a.tp)
+                    shapes=spec_evidence["target_shapes"]
+                else:shapes=ready_shapes(log,a.tp)
+                if not shapes and not (spec_evidence and spec_evidence["draft_shapes"]):
+                    print("[serving] WARNING: no LightHead ready shapes found; check server.log",flush=True)
             for repeat in range(1,a.repeats+1):
                 for c in a.concurrency:
                     r=run_client(a,c,folder/f"c{c}_r{repeat}.log")
                     rows.append(dict(model=a.model,platform=a.platform,tp=a.tp,mode=mode,c=c,repeat=repeat,**r))
                     csvwrite(root/"speed.csv",rows)
                     print(f"[serving] {mode} C={c} repeat={repeat}: {r['output_tok_s']:.2f} tok/s",flush=True)
-        csvwrite(root/"summary.csv",summary(rows,a,evidence,shapes))
-    result=summary(rows,a,evidence,shapes)
-    manifest.update(complete=True,lighthead_qualified_shapes=shapes)
+        if mode=="lighthead" and a.draft_model:
+            spec_evidence=speculative_evidence((folder/"server.log").read_text(errors="replace"),a.tp)
+            shapes=spec_evidence["target_shapes"]
+            print("[serving] speculative LightHead:",spec_evidence,flush=True)
+        csvwrite(root/"summary.csv",summary(rows,a,evidence,shapes,spec_evidence))
+    result=summary(rows,a,evidence,shapes,spec_evidence)
+    manifest.update(complete=True,lighthead_qualified_shapes=shapes,speculative_evidence=spec_evidence)
     write(root/"manifest.json",manifest)
     print(f"Stock sampler: {evidence['sampler']} (per-C evidence in summary.csv)")
     print(f"{'C':>4} {'Stock tok/s':>14} {'LightHead tok/s':>17} {'Gain':>10}",flush=True)

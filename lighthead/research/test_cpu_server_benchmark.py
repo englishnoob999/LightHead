@@ -57,9 +57,48 @@ class ServerBenchmarkTests(unittest.TestCase):
             self.assertEqual(graphs['cudagraph_mode'],'FULL_AND_PIECEWISE')
             self.assertIn(32,graphs['decode_cudagraph_capture_request_sizes'])
             a.tp=2;a.devices='0,1'
-            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_QUERY_MODE'],'direct_fused_global')
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_QUERY_MODE'],'direct_fused')
             cc=b.client_command(a,32)
             self.assertEqual(cc[cc.index('--num-prompts')+1],'128')
+
+    def test_speculative_commands_and_stochastic_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d)
+            a.draft_model='example/draft';a.concurrency=[1,8,16,32]
+            b.validate(a)
+            sc=b.server_command(a)
+            spec=json.loads(sc[sc.index('--speculative-config')+1])
+            self.assertEqual(spec,dict(method='eagle3',model='example/draft',
+                num_speculative_tokens=3,draft_sample_method='greedy',rejection_sample_method='standard'))
+            self.assertEqual(json.loads(sc[sc.index('--compilation-config')+1])['cudagraph_mode'],'PIECEWISE')
+            lh=b.server_env(a,'lighthead',base={})
+            self.assertEqual(lh['LIGHTHEAD_MAX_M'],'128')
+            self.assertEqual(lh['LIGHTHEAD_SPEC_DRAFT'],'1')
+            self.assertEqual(lh['LIGHTHEAD_SPEC_TARGET_SAMPLING'],'stochastic')
+            self.assertNotIn('LIGHTHEAD_SPEC_DRAFT',b.server_env(a,'stock',base={}))
+            cc=b.client_command(a,32)
+            self.assertEqual(cc[cc.index('--temperature')+1],'0.6')
+            self.assertEqual(cc[cc.index('--top-k')+1],'20')
+            a.tp=2;a.devices='0,1'
+            b.validate(a)
+            lh=b.server_env(a,'lighthead',base={})
+            self.assertNotIn('LIGHTHEAD_TP2_QUERY_MODE',lh)
+            self.assertEqual(lh['LIGHTHEAD_SPEC_DRAFT'],'0')
+            self.assertEqual(lh['LIGHTHEAD_SPEC_TARGET_SAMPLING'],'stochastic')
+            a.base_bits=7
+            with self.assertRaisesRegex(ValueError,'INT5'):b.validate(a)
+
+    def test_speculative_evidence(self):
+        log="""[LightHead] TP1 speculative target_sampling ready M=[16, 32, 64, 128]
+[LightHead] TP1 speculative draft ready M=[1, 8, 16, 32]
+[LightHead] TP1 speculative draft replay M=32
+[LightHead] TP1 speculative target_sampling replay M=128"""
+        e=b.speculative_evidence(log,1)
+        self.assertEqual(e['status'],'target_and_draft_replay')
+        self.assertEqual(e['target_shapes'],[16,32,64,128])
+        self.assertEqual(e['draft_shapes'],[1,8,16,32])
+        self.assertEqual(b.speculative_evidence(log.split('\n[LightHead] TP1 speculative draft replay')[0],1)['status'],'no_spec_replay_observed')
+        self.assertEqual(b.speculative_evidence('',2)['status'],'unsupported_tp2_stochastic')
 
     def test_parse_and_missing_failures(self):
         self.assertEqual(b.parse_log(LOG,128)['output_tok_s'],1576.76)
@@ -150,6 +189,31 @@ class ServerBenchmarkTests(unittest.TestCase):
             self.assertEqual(b.read(new/'manifest.json')['stock_reused_from'],str(root))
             self.assertEqual(b.read(new/'qrita_evidence.json'),b.read(root/'qrita_evidence.json'))
             self.assertEqual((new/'summary.csv').read_text(),(root/'summary.csv').read_text())
+
+            # Spec target and draft logs are distinct from ordinary ready logs.
+            a.reuse_stock=None
+            a.out=Path(d)/'spec'
+            a.temperature=.6
+            a.draft_model='example/draft'
+            a.base_bits=5
+            calls.clear()
+            @contextlib.contextmanager
+            def spec_server(arg,mode,log,*,witness_dir=None):
+                with server(arg,mode,log,witness_dir=witness_dir):
+                    if mode=='lighthead':
+                        Path(log).write_text('[LightHead] TP1 speculative target_sampling ready M=[16, 128]\n'
+                            '[LightHead] TP1 speculative draft ready M=[1, 32]\n'
+                            '[LightHead] TP1 speculative target_sampling replay M=128\n'
+                            '[LightHead] TP1 speculative draft replay M=32')
+                    yield
+            with patch.object(b,'server',spec_server),patch.object(b,'run_client',client),patch.object(b,'capture_command',return_value='fake'),patch.object(b.shutil,'which',return_value='vllm'),patch.object(b,'checkpoint_metadata',return_value={'vocab_size':100}):
+                spec_root=b.run(a)
+            self.assertEqual(calls,[('stock',True),('stock',False),('lighthead',False)])
+            self.assertEqual(b.read(spec_root/'manifest.json')['speculative_evidence']['status'],'target_and_draft_replay')
+            with (spec_root/'summary.csv').open() as f:rows=list(csv.DictReader(f))
+            self.assertEqual(rows[0]['decoding'],'eagle3')
+            self.assertEqual(rows[0]['acceleration_status'],'target_and_draft_replay')
+
 
 
 
