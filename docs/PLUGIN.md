@@ -121,14 +121,16 @@ independent of coarse autotuning and disabled by default.
 
 Two additional ordinary TP1 diagnostics (disabled by default):
 - `LIGHTHEAD_SEED_COMPARE=1`: samples live hidden states, then replays
-  isolated screening graphs for S=32,48,64 with identical cached coarse
+  isolated screening graphs for S=32,48,64 by default (override with
+  `LIGHTHEAD_SEED_COMPARE_COUNTS=20,24,28,32`) with identical cached coarse
   logits, sampling K and active M. The reported `screen_us` excludes the
   common coarse GEMM, but includes norm, seed rescoring, initial bounds,
   refinement and validation. Candidate counts include and exclude seeds.
   The sampling controls are `LIGHTHEAD_SEED_COMPARE_MIN_M` (16),
   `LIGHTHEAD_SEED_COMPARE_EVERY` (128), `LIGHTHEAD_SEED_COMPARE_LIMIT`
   (4 samples per actual/capture M pair) and `LIGHTHEAD_SEED_COMPARE_REPEATS` (3).
-  It compares directed seeds for K<=32 and uses a separate scratch arena.
+  It requires all K to fit the smallest selected seed count and uses directed
+  seeds with a separate scratch arena.
 - `LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC=1`: uses the existing strict stochastic
   token certificate at the initial candidate-list stage (before refinement)
   on ordinary FP16, no-softcap, unfused paths. It reads all emitted candidates

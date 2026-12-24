@@ -14,15 +14,23 @@ from collections import defaultdict
 SEEDS=(32,48,64)
 
 
+def seed_counts(values):
+    if isinstance(values,str):values=values.split(',')
+    seeds=tuple(sorted({int(v) for v in values}))
+    if not seeds or any(not 1<=v<=256 for v in seeds):
+        raise ValueError('seed comparison requires counts within 1..256')
+    return seeds
+
+
 def enabled(env=None):
     env=os.environ if env is None else env
     return env.get('LIGHTHEAD_SEED_COMPARE')=='1'
 
 
-def eligible_geometry(m,q,n,base_k,ks):
-    return (2<=m<=q and q>=2 and n>=max(SEEDS)
-            and 1<=base_k<=min(SEEDS)
-            and len(ks)==q and all(1<=k<=min(SEEDS) for k in ks))
+def eligible_geometry(m,q,n,base_k,ks,seeds=SEEDS):
+    return (2<=m<=q and q>=2 and n>=max(seeds)
+            and 1<=base_k<=min(seeds)
+            and len(ks)==q and all(1<=k<=min(seeds) for k in ks))
 
 
 def candidate_metrics(seed,initial,terminal,retained):
@@ -38,11 +46,12 @@ def candidate_metrics(seed,initial,terminal,retained):
 
 
 class _GraphBundle:
-    def __init__(self,path,m,ks,dynamic):
+    def __init__(self,path,m,ks,dynamic,seeds=SEEDS):
         import torch
         from lighthead.native.lt_backend.workspace import SharedWorkspace
         from lighthead.integration.graph_runtime.conditional import capture_if
         self.q=path.m
+        self.seeds=seeds
         self.head=path.head
         self.dynamic=dynamic
         self.padded=getattr(path,'active_m',None) is not None
@@ -69,7 +78,7 @@ class _GraphBundle:
         self.head.shared_workspace=self.workspace
         self.head.norm_overlap=None
         try:
-            for seed in SEEDS:
+            for seed in self.seeds:
                 graph=torch.cuda.CUDAGraph()
                 events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)]
                 def run(if_body):
@@ -119,7 +128,7 @@ class _GraphBundle:
 
     def measure(self,m,repeats,rotation):
         reports={}
-        order=SEEDS[rotation:]+SEEDS[:rotation]
+        order=self.seeds[rotation:]+self.seeds[:rotation]
         # Rotate variant order to avoid a systematic cold-cache bias.
         # Each variant uses identical staged x, K, actual M and coarse logits.
         for seed in order:
@@ -144,10 +153,11 @@ class _GraphBundle:
 
 
 class SeedComparison:
-    def __init__(self,every=128,repeats=3,limit=4,min_m=16):
+    def __init__(self,every=128,repeats=3,limit=4,min_m=16,seeds=SEEDS):
         # limit is per real M / capture Q pair, not global.
         self.every=max(1,int(every));self.repeats=max(1,int(repeats))
         self.limit=max(1,int(limit));self.min_m=max(2,int(min_m))
+        self.seeds=seed_counts(seeds)
         self.bundle=None
         self.seen=defaultdict(int)
         self.groups={}
@@ -160,7 +170,8 @@ class SeedComparison:
         return cls(env.get('LIGHTHEAD_SEED_COMPARE_EVERY','128'),
                    env.get('LIGHTHEAD_SEED_COMPARE_REPEATS','3'),
                    env.get('LIGHTHEAD_SEED_COMPARE_LIMIT','4'),
-                   env.get('LIGHTHEAD_SEED_COMPARE_MIN_M','16'))
+                   env.get('LIGHTHEAD_SEED_COMPARE_MIN_M','16'),
+                   env.get('LIGHTHEAD_SEED_COMPARE_COUNTS',SEEDS))
 
     def reset(self):
         # Keep graph bundle warm; reset measurement accounting.
@@ -181,16 +192,16 @@ class SeedComparison:
             return
         dynamic=bool(getattr(path,'dynamic',False))
         ks=(path.sampler.K.tolist() if dynamic else [path.head.sample_k]*q)
-        if not eligible_geometry(m,q,path.head.n,path.head.sample_k,ks):
+        if not eligible_geometry(m,q,path.head.n,path.head.sample_k,ks,self.seeds):
             self.skipped['shape_or_K']+=1
             return
         try:
             if self.bundle is None or not self.bundle.compatible(path,dynamic):
                 self.bundle=None
-                self.bundle=_GraphBundle(path,m,ks,dynamic)
+                self.bundle=_GraphBundle(path,m,ks,dynamic,self.seeds)
             else:self.bundle.stage(path,m,ks)
             values=self.bundle.measure(m,self.repeats,
-                                       self.groups.get((m,q),{}).get('samples',0)%len(SEEDS))
+                                       self.groups.get((m,q),{}).get('samples',0)%len(self.seeds))
         except Exception as exc:
             self.bundle=None
             # A diagnostic capture/JIT/allocation failure is recoverable if
@@ -216,7 +227,7 @@ class SeedComparison:
             print(f'[LightHead] seed compare M={m} Q={q} S={seed} samples={g["samples"]} K={g["k_min"]}..{g["k_max"]} {view}',flush=True)
 
     def summary(self):
-        return dict(coarse_cached=True,repeats=self.repeats,limit_per_m_q=self.limit,min_m=self.min_m,skipped=dict(self.skipped),
+        return dict(coarse_cached=True,seed_counts=list(self.seeds),repeats=self.repeats,limit_per_m_q=self.limit,min_m=self.min_m,skipped=dict(self.skipped),
             shapes=[dict(m=m,capture_m=q,samples=g['samples'],k_min=g['k_min'],k_max=g['k_max'],
                 seeds={str(seed):{name:a['sums'][name]/a['counts'][name] for name in a['sums']}
                        for seed,a in sorted(g['values'].items())})

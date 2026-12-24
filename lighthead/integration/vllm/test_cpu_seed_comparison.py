@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import patch
-from .seed_comparison import SEEDS,SeedComparison,enabled,eligible_geometry,candidate_metrics
+from .seed_comparison import SEEDS,SeedComparison,enabled,eligible_geometry,candidate_metrics,seed_counts
 
 class TestComparison(unittest.TestCase):
     def test_default_disabled(self):
@@ -11,6 +11,15 @@ class TestComparison(unittest.TestCase):
         self.assertFalse(eligible_geometry(3,4,100,20,[20,33,20,20]))
         self.assertFalse(eligible_geometry(3,4,100,33,[20]*4))
         self.assertFalse(eligible_geometry(3,4,60,20,[20]*4))
+    def test_custom_seed_counts(self):
+        p=SeedComparison.from_env({'LIGHTHEAD_SEED_COMPARE_COUNTS':'32,20,24,28,20'})
+        self.assertEqual(p.seeds,(20,24,28,32))
+        self.assertTrue(eligible_geometry(32,32,100,20,[20]*32,p.seeds))
+        self.assertFalse(eligible_geometry(32,32,100,20,[21]*32,p.seeds))
+        self.assertEqual(p.summary()['seed_counts'],[20,24,28,32])
+        with self.assertRaises(ValueError):seed_counts('0,20')
+        with self.assertRaises(ValueError):seed_counts('257')
+        with self.assertRaises(ValueError):seed_counts('')
     def test_counts(self):
         v=candidate_metrics(32,[4,8],[1,3],[33,35])
         self.assertEqual(v['initial_nonseed'],6)
