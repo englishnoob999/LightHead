@@ -399,9 +399,24 @@ A recoverable qualification failure can disable a shape or trigger requalificati
 errors stop initialization.
 
 Startup needs no prompt capture, training, calibration, dispatch search or
-E2E-audited deployment profile. Humming autotuning and dispatch search remain
-research-only. Quantized payload construction and graph
+E2E-audited deployment profile. Quantized payload construction and graph
 capture still occur at startup. Use a trusted local cache.
+
+Optional experimental ordinary TP1 W5A16 coarse autotuning:
+`LIGHTHEAD_COARSE_TUNE=1` measures the loaded Humming layer with CUDA Graphs
+and selects per-capture-M configurations only when a repeated paired
+measurement beats the default. By default it searches M>=16, up to 24
+candidates per shape, using FP32 accumulation and no extra K-splits.
+`LIGHTHEAD_COARSE_TUNE_MIN_M`, `LIGHTHEAD_COARSE_TUNE_MAX_CANDIDATES` and
+`LIGHTHEAD_COARSE_TUNE_ITERS` control the search. No new weight format or
+bound is introduced. A fresh initial-interval check precedes selection;
+the ordinary graph's own startup checks still run and a rejected tuned
+capture retries the default. The locally cached result is rechecked on
+startup. Synthetic startup checks do not constitute all-input proof or
+replace real same-state validation. This is disabled by default and does
+not affect speculative, TP2, BF16 or strict/audit execution.
+The `coarse tuning` log reports isolated GEMM time and packed weight/scale
+bytes (payload-equivalent GB/s, not a hardware DRAM counter).
 
 TP1 performance uses compact graph storage and shared scratch by default.
 Scratch sharing relies on serialized graph replays, and the worker enforces

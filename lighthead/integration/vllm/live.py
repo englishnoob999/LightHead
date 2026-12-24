@@ -495,7 +495,18 @@ def install(runtime_config):
             plugin.LOADED['lighthead_runtime']['metadata_memory']=metadata_guard.summary()
             report_memory('Head metadata complete')
         plugin.LOADED['lighthead_runtime'].update(variant=cfg['variant'],hidden_size=h.d,coarse_hidden_size=getattr(h,'coarse_d',h.d))
-        plans={}
+        plans={};coarse_records={};coarse_tune_root=Path(cfg['cache_dir']).parent/'coarse_tuning'
+        from lighthead.tuning import live_coarse
+        if (live_coarse.enabled() and role is None and mode=='speed'
+                and execution_mode=='performance' and w.dtype==torch.float16
+                and not full_audit and not profile and not candidate_oracle):
+            # Only the ordinary experimental opt-in path. Tune before the
+            # persistent graph arena; default/native qualification is unchanged.
+            plans,coarse_records=live_coarse.tune(h,cfg['batch_sizes'],key,coarse_tune_root)
+            if plans:
+                from lighthead.tuning.runtime import bind
+                bind(h,plans)
+            plugin.LOADED['lighthead_runtime']['coarse_tuning']=coarse_records
         dispatch={};planned_fp64=bool(fp64)
         # Never alias speculative/verification buffers between independently
         # invoked projections. The ordinary TP1 runner owns serial replay.
@@ -593,8 +604,23 @@ def install(runtime_config):
                 # allocator blocks before building another persistent graph.
                 torch.cuda.synchronize(w.device);torch.cuda.empty_cache()
             memory_capture=report_memory(f'M={m} CUDA Graph capture start')
-            def capture_path(options):
-                return make_path(dispatch_mode,h,x,caps,cfg['seed_count'],cfg['policy'],'legacy',opt['p'],opt['temperature'],fp64,enabled=enabled,**options)
+            def capture_path(options,check=None):
+                def build():
+                    path=make_path(dispatch_mode,h,x,caps,cfg['seed_count'],cfg['policy'],'legacy',opt['p'],opt['temperature'],fp64,enabled=enabled,**options)
+                    if check is not None:check(path)
+                    return path
+                try:return build()
+                except Exception as exc:
+                    if str(m) not in plans:raise
+                    # Existing captured graphs own their kernel nodes. Remove
+                    # this M from the mutable bound config map and recapture
+                    # exactly the same path using the original default kernel.
+                    torch.cuda.synchronize(w.device)
+                    print(f'[LightHead] coarse tuning M={m} serving graph rejected: {exc}; retrying default',flush=True)
+                    plans.pop(str(m))
+                    coarse_records[str(m)]['serving_rejected']=str(exc)[:200]
+                    live_coarse.revoke_shape(coarse_tune_root,key,h,m)
+                return build()
 
             class SpecSamplingQualificationError(RuntimeError):
                 pass
@@ -754,13 +780,13 @@ def install(runtime_config):
                                 raise RuntimeError('exact direct token differs from native reference')
                 try:
                     try:
-                        p=capture_path(path_options);check_direct_path(p)
+                        p=capture_path(path_options,check_direct_path)
                     except Exception as exc:
                         if len(path_options.get('direct_rescue_caps',()))<=1:raise
                         print(f'[LightHead] TP1 M={m} small Native unavailable: {exc}; retaining full-cap rescue',flush=True)
                         p=None;torch.cuda.synchronize(w.device)
                         path_options['direct_rescue_caps']=(final,)
-                        p=capture_path(path_options);check_direct_path(p)
+                        p=capture_path(path_options,check_direct_path)
                 except Exception as exc:
                     if not path_options.get('direct_exact'):raise
                     print(f'[LightHead] TP1 M={m} exact direct unavailable: {exc}; trying Native union',flush=True)
@@ -921,7 +947,9 @@ def install(runtime_config):
         if query_rescue or prune_bounds:print(f"[LightHead] TP1 performance query rescue M={plugin.LOADED['lighthead_runtime']['query_rescue_ms']} pruned bounds M={plugin.LOADED['lighthead_runtime']['pruned_bounds_ms']}",flush=True)
         if active_rows_checked:print(f'[LightHead] active-row replay checks passed M={active_rows_checked}',flush=True)
         print(f'[LightHead] TP1 ready M={sorted(paths)}; mode={execution_mode}; padding={pad_m}; mixed_prefill={mixed_prefill}; skip_padding_rows={skip_padding_rows}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
-        plugin.LOADED['lighthead_runtime'].update(ready=True,paths=sorted(paths),fingerprint=key,qualification=qualification,native_signature_fallback_ms=[m for m in sorted(paths) if qualification[str(m)].get('signature_policy')=='bitwise_fallback'],selected_caps={str(m):p.native for m,p in paths.items()},additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,profiler_qualification=False,isolated_qualification=True,profiled_ms=profiled,cache_hit_ms=hits,missing_cache_ms=missing,fresh_selected_checks=checks,dynamic_capacity=True,lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(cfg.get("tuning_plan")),humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuned_configs=plans,dispatch_by_m=dispatch_by_m,dispatch_planned_fp64_gumbel=planned_fp64,dispatch_live_fp64_gumbel=bool(fp64),enabled_caps=enabled_by_m,seed_caps={str(m):p.seed_cap for m,p in paths.items()});flush();return None
+        active_plans={str(m):plans[str(m)] for m in paths if str(m) in plans}
+        for m,record in coarse_records.items():record['serving_selected']=m in active_plans
+        plugin.LOADED['lighthead_runtime'].update(ready=True,paths=sorted(paths),fingerprint=key,qualification=qualification,native_signature_fallback_ms=[m for m in sorted(paths) if qualification[str(m)].get('signature_policy')=='bitwise_fallback'],selected_caps={str(m):p.native for m,p in paths.items()},additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,profiler_qualification=False,isolated_qualification=True,profiled_ms=profiled,cache_hit_ms=hits,missing_cache_ms=missing,fresh_selected_checks=checks,dynamic_capacity=True,lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(active_plans),humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuned_configs=active_plans,dispatch_by_m=dispatch_by_m,dispatch_planned_fp64_gumbel=planned_fp64,dispatch_live_fp64_gumbel=bool(fp64),enabled_caps=enabled_by_m,seed_caps={str(m):p.seed_cap for m,p in paths.items()});flush();return None
     @functools.wraps(old_execute)
     def execute(self,*a,**kw):
         state['m'] = 0
