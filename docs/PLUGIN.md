@@ -108,17 +108,6 @@ conditional dispatch overhead; active-only rescue means are also reported. The p
 only sampled replays; do not treat this diagnostic run as production throughput.
 When disabled, it allocates no timing events and performs no host waits.
 
-Experimental ordinary TP1 `LIGHTHEAD_COARSE_NORM_OVERLAP=1` forks the
-hidden-state norm kernels onto an auxiliary CUDA stream before the
-coarse projection and joins before seed rescoring. By default it applies
-to capture M>=16 (`LIGHTHEAD_COARSE_NORM_MIN_M` overrides the minimum).
-Both paths use identical outward arithmetic and root-owned output buffers.
-A fresh serial-vs-parallel bitwise norm replay check precedes capture;
-a recoverable rejection retains the serial route for that M.
-With ordinary timing enabled, `coarse_us` includes the fork/join critical
-path and `seed_us` excludes the overlapped norms. This experiment is
-independent of coarse autotuning and disabled by default.
-
 Two additional ordinary TP1 diagnostics (disabled by default):
 - `LIGHTHEAD_SEED_COMPARE=1`: samples live hidden states, then replays
   isolated screening graphs for S=32,48,64 by default (override with
@@ -602,3 +591,55 @@ python -m unittest -v \
   lighthead.native.lt_backend.test_cuda_seed_tile \
   lighthead.native.lt_backend.test_cuda_direct_sampler_skip
 ```
+
+### High-M refinement experiments
+
+The original Coarse/Norm auxiliary-stream overlap experiment has been removed
+after showing no measurable improvement. Coarse autotuning remains independent
+and opt-in; grouped seed tiling and compact sampler skipping remain off by
+default. Compare the new experiments against tiled initial early exit alone,
+not against a run with unrelated changes enabled.
+
+- `LIGHTHEAD_REFINE_BALANCE=1`: replace the default two/three-plane
+  progressive refinement CTA grid at M>=16 with a GPU prefix-planned
+  queue of row-local candidate chunks. Each CTA owns an initial job and
+  atomically claims additional jobs. No host reads, no change to residual
+  arithmetic or cutoff decisions. Default pool 512 CTAs and chunk 4; for
+  small workloads the planner uses single-candidate chunks. Advanced knobs
+  `LIGHTHEAD_REFINE_BALANCE_CTAS` and `LIGHTHEAD_REFINE_BALANCE_CHUNK`.
+  Snapshots/stage-count profiles, split INT8 and small M remain on the
+  existing grid. Ordinary TP1 capture rejection retries the original grid.
+- `LIGHTHEAD_INITIAL_TOKEN_MID_EXIT=1` with tiled initial early exit:
+  after plane one, try an additional bounded full-list token proof on
+  unresolved rows (default cap 512 including seeds,
+  `LIGHTHEAD_MID_TOKEN_CAP` override at most 512). A certified row skips
+  subsequent residual planes and final direct rescore. Inconclusive,
+  oversized and unsafe rows continue the original refinement. No
+  speculative target probability shortcut. The split introduces an
+  additional kernel boundary, so a higher proof rate is not automatically
+  faster. If capture rejects the extra proof, retry the initial proof alone.
+
+Both switches are independent and default off. With both enabled, the
+remaining two-plane refinement uses the balanced queue. Benchmark each
+standalone and only then together (same client, no timing instrumentation):
+
+```bash
+# Reference: initial tiled proof only
+LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=256 serve_plain 1
+# A: queue only
+LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=256 LIGHTHEAD_REFINE_BALANCE=1 serve_plain 1
+# B: stage-one proof only
+LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=256 LIGHTHEAD_INITIAL_TOKEN_MID_EXIT=1 serve_plain 1
+# A+B
+LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=256 LIGHTHEAD_REFINE_BALANCE=1 LIGHTHEAD_INITIAL_TOKEN_MID_EXIT=1 serve_plain 1
+```
+
+Inspect `balanced refinement M=` and `first refinement token proof ready M=`
+at startup, and `first refinement token certificate` for actual proof and
+skipped-candidate counts. Ordinary timing's refinement span includes the
+new queue planner or the split and middle proof; do not compare only
+the cost of the residual kernel. The independent same-state harness
+supports `--verify-highm balance|mid|both` (see DEVELOPMENT.md) and records
+observed qualification, last-replay queue work and the newly proved rows.
+These experiments need GPU performance and same-state validation before
+enabling by default.

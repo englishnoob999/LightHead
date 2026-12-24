@@ -49,7 +49,7 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
 
 
 class DynamicCapacityPath(ProgressiveSamplingPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False,initial_token_diagnostic=False,initial_token_tile=None,skip_all_direct_sampler=None):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False,initial_token_diagnostic=False,initial_token_tile=None,skip_all_direct_sampler=None,initial_token_mid=None):
         self.policy=policy;self.layout=layout
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
@@ -102,7 +102,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         self.initial_certificate=None
         if initial_token_diagnostic:
             from .initial_certificate import make_initial_certificate
-            self.initial_certificate=make_initial_certificate(self,head,x,seed_count,tile=initial_token_tile)
+            self.initial_certificate=make_initial_certificate(self,head,x,seed_count,tile=initial_token_tile,mid=initial_token_mid)
         self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 else None
         self.sampler.actual_m=self.active_m
         self.prune_bounds=bool(prune_bounds and len(self.active_caps)==1)
@@ -178,6 +178,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         if self.prune_bounds:candidate_options['prune_bounds']=True
         if self.direct_fused:candidate_options['seed_mode']='native'
         if self.initial_certificate is not None:candidate_options['initial_probe']=self.initial_certificate.initial
+        if self.initial_certificate is not None and self.initial_certificate.mid_probe is not None:candidate_options['refinement_probe']=self.initial_certificate.after_first
         s=h.candidates(x,self.seed_cap,self.seed_count,**candidate_options)
         if timing:timing.mark('screen')
         self.state=s;bad=s['bad'].clone();self.bad=bad

@@ -5,8 +5,7 @@ arena, disjoint from serving. Warm/capture runs are excluded. The coarse
 projection is computed once per observed hidden-state batch and supplied as
 the same cached logits to all S variants. Reported GPU screen time excludes
 that coarse projection, but includes input permutation, norms, seed bounds,
-screen/refine/validate. The normal norm-overlap stream is disabled only in
-diagnostic capture (cached coarse projection makes its overlap irrelevant).
+screen/refine/validate.
 """
 import os
 from collections import defaultdict
@@ -74,9 +73,7 @@ class _GraphBundle:
         self.graphs={}
         had_workspace=hasattr(self.head,'shared_workspace')
         workspace=getattr(self.head,'shared_workspace',None)
-        overlap=getattr(self.head,'norm_overlap',None)
         self.head.shared_workspace=self.workspace
-        self.head.norm_overlap=None
         try:
             for seed in self.seeds:
                 graph=torch.cuda.CUDAGraph()
@@ -105,7 +102,6 @@ class _GraphBundle:
         finally:
             if had_workspace:self.head.shared_workspace=workspace
             else:del self.head.shared_workspace
-            self.head.norm_overlap=overlap
 
     def compatible(self,path,dynamic):
         return (self.head is path.head and self.q==path.m and self.dynamic==dynamic
