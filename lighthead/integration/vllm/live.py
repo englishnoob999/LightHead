@@ -131,7 +131,10 @@ def install(runtime_config):
     old_runner=GPUModelRunner.sample;old_sample=mod.Sampler.sample;old_load=GPUModelRunner.load_model;old_execute=GPUModelRunner.execute_model
     issue=runner_api_issue(GPUModelRunner,mod.Sampler)
     if issue:raise RuntimeError(f'LightHead incompatible vLLM {vllm.__version__}: {issue}')
-    if not dynamic:configure_reference_sampler()
+    # The dynamic same-state harness still uses the paired Native precision
+    # contract. Ordinary production serving must remain untouched.
+    if not dynamic or os.getenv('LIGHTHEAD_DEV_VERIFY_DYNAMIC')=='1':
+        configure_reference_sampler()
     state=dict(runner=None,paths={},dispatch={},m=0,verification=None,policy=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=dynamic,allow_mixed=mixed_prefill),snapshots=None)
     ordinary_profiler=None
     if mode=='speed' and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_ORDINARY_TIMING')=='1':
