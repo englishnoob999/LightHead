@@ -59,6 +59,7 @@ def worker(config):
     validate_variant_dtype(tp,a.get('dtype','half'),split_bits)
     os.environ['LIGHTHEAD_PROGRESSIVE_BASE_BITS']=str(progressive_bits)
     os.environ['LIGHTHEAD_PROGRESSIVE_REFINEMENTS']=str(refinements)
+    if mode=='speed' and a.get('tc_refine'):os.environ['LIGHTHEAD_TC_REFINE']='1'
     tp1_rescore=validate_tp1_rescore(a.get('tp1_rescore_mode','native'),tp=tp,
         performance=head_mode=='performance',split_bits=split_bits,dtype=a.get('dtype'))
     if tp1_rescore=='direct_fused' and a.get('tp1_candidate_oracle'):
@@ -372,6 +373,7 @@ def parser(verify, same_state=False):
     p.add_argument('--tp2-query-mode',choices=TP2_QUERY_MODES,default=None,help='default: direct_fused_global for ordinary TP2 progressive benchmarks')
     p.add_argument('--tp2-query-fallback',action=argparse.BooleanOptionalAction,default=None,help='TP2 query-local rescue (default: enabled for ordinary progressive TP2; --no-tp2-query-fallback for original batch fallback)')
     p.add_argument('--progressive-base-bits',type=int,choices=(5,6,7),default=BASE_BITS,help='TP1/TP2 progressive coarse bit width (default 5)')
+    p.add_argument('--tc-refine',action='store_true',help='Experimental certified Tensor Core residual prefilter (FP16, M>=16)')
     p.add_argument('--progressive-refinements',type=int,choices=(1,2,3),default=REFINEMENTS,help='TP1 progressive residual stages (default 3)')
     p.add_argument('--split-int8-high-bits',type=int,choices=range(3,9),help='FP16 TP1/TP2: 3..7 split; 8 direct. BF16 TP1: 8 direct only')
     p.add_argument('--split-int8-mode',choices=['split','fused','persistent'],default='split',help='Experimental screening/refinement launch strategy')

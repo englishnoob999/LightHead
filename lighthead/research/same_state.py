@@ -223,10 +223,12 @@ def main(argv=None):
         p.add_argument('--workspace',choices=['private','shared'],default=None,help='Override workspace mode; default inherits source benchmark')
         p.add_argument('--graph-memory',choices=['legacy','compact'],default=None,help='Override graph memory; default inherits source benchmark')
         p.add_argument('--lighthead-mode',choices=['performance','strict'],default=None,help='Override source execution mode; --audit-head always uses strict')
+        p.add_argument('--tc-refine',action='store_true',help='Enable experimental Tensor Core residual prefilter')
         a=p.parse_args(argv)
         workloads=source_workloads(a.from_run,a.batch_sizes)
-        if a.audit_head or a.workspace is not None or a.lighthead_mode is not None or a.graph_memory is not None:
+        if a.tc_refine or a.audit_head or a.workspace is not None or a.lighthead_mode is not None or a.graph_memory is not None:
             overrides={}
+            if a.tc_refine:overrides['tc_refine']=True
             if a.audit_head:overrides['audit_head']=True
             if a.workspace is not None:overrides['workspace']=a.workspace
             if a.lighthead_mode is not None:overrides['lighthead_mode']=a.lighthead_mode

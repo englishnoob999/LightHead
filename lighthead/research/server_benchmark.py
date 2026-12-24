@@ -39,7 +39,8 @@ def parser():
     p.add_argument("--num-speculative-tokens", type=int, default=3)
     p.add_argument("--spec-shadow", action="store_true",
                    help="Untimed LightHead-only same-state speculative target audit, not a throughput benchmark")
-    p.add_argument("--spec-timing", action="store_true", help="TP2 speculation substage timing during an untimed --spec-shadow audit")
+    p.add_argument("--spec-timing", action="store_true", help="Untimed TP1 paired spec timing (standalone); TP2 timing requires --spec-shadow")
+    p.add_argument("--tc-refine", action="store_true", help="Experimental certified INT8 Tensor Core first-residual prefilter (FP16, M>=16)")
     p.add_argument("--tp2-spec-legacy", action="store_true", help="Ablate TP2 row-local head and compact verifier (use Native union/packet sampler)")
     p.add_argument("--num-prompts", type=int, default=128)
     p.add_argument("--output-len", type=int, default=256)
@@ -77,8 +78,11 @@ def validate(a):
         raise ValueError(f"dataset missing: {a.input_dataset} (run scripts/prepare_bench.py or recreate compose)")
     if a.spec_shadow and (not a.draft_model or a.reuse_stock):
         raise ValueError("--spec-shadow needs --draft-model and does not reuse Stock")
-    if a.spec_timing and (not a.spec_shadow or a.tp!=2):
-        raise ValueError("--spec-timing requires TP2 --spec-shadow")
+    if a.spec_timing and (not a.draft_model or a.reuse_stock or
+                         (a.tp==2 and not a.spec_shadow) or (a.tp==1 and a.spec_shadow)):
+        raise ValueError("--spec-timing: TP1 standalone, TP2 with --spec-shadow; no Stock reuse")
+    if a.tc_refine and a.dtype!="half":
+        raise ValueError("--tc-refine requires --dtype half")
     if a.tp2_spec_legacy and (not a.draft_model or a.tp!=2):
         raise ValueError("--tp2-spec-legacy requires TP2 speculative decoding")
     if a.draft_model:
@@ -141,11 +145,12 @@ def server_env(a, mode, witness_dir=None, base=None):
         env.update(LIGHTHEAD_MAX_M=str(max(a.concurrency)*(1+a.num_speculative_tokens if a.draft_model else 1)),LIGHTHEAD_PROGRESSIVE_BASE_BITS=str(a.base_bits),
                    LIGHTHEAD_TOP_K=str(a.top_k),LIGHTHEAD_TOP_P=str(a.top_p),
                    LIGHTHEAD_TEMPERATURE=str(a.temperature))
+        if a.tc_refine:env["LIGHTHEAD_TC_REFINE"]="1"
         if a.draft_model:
             env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 else "0",
                        LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
             if a.spec_shadow:env["LIGHTHEAD_SPEC_TARGET_SHADOW"]="1"
-            if a.spec_timing:env["LIGHTHEAD_TP2_SPEC_TIMING"]="1"
+            if a.spec_timing:env["LIGHTHEAD_TP2_SPEC_TIMING" if a.tp==2 else "LIGHTHEAD_SPEC_TIMING"]="1"
             if a.tp2_spec_legacy:env["LIGHTHEAD_TP2_SPEC_FAST"]="0"
         elif a.tp==2:
             # Global threshold is a diagnostic-only mode. Use live serving mode.
@@ -399,7 +404,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_TC_REFINE")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
@@ -422,6 +427,23 @@ def run(a):
         print(f"[serving] reusing {len(rows)} Stock measurements from {a.reuse_stock}; timing LightHead only",flush=True)
     root.mkdir(parents=True,exist_ok=False)
     write(root/"manifest.json",manifest)
+    if a.spec_timing and a.tp==1:
+        manifest["diagnostic"]="spec_timing"
+        write(root/"manifest.json",manifest)
+        folder=root/"lighthead";folder.mkdir()
+        print("[serving] untimed TP1 paired speculative profiling; no throughput comparison",flush=True)
+        with server(a,"lighthead",folder/"server.log"):
+            for repeat in range(1,a.repeats+1):
+                for c in a.concurrency:
+                    run_client(a,c,folder/f"c{c}_r{repeat}.log")
+        lines=[line for line in (folder/"server.log").read_text(errors="replace").splitlines()
+               if "[LightHead] spec timing target" in line]
+        (root/"profile.log").write_text("\n".join(lines)+("\n" if lines else ""))
+        manifest.update(complete=bool(lines),profile_samples_observed=bool(lines))
+        write(root/"manifest.json",manifest)
+        if not lines:raise RuntimeError("no target timing evidence; see lighthead/server.log")
+        print("\n".join(lines[-8:]),flush=True)
+        return root
     if a.spec_shadow:
         manifest["diagnostic"]="spec_shadow"
         write(root/"manifest.json",manifest)

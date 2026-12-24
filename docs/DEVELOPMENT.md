@@ -445,3 +445,55 @@ are documented in [TP1 research](research/TP1.md#legacy-research-tools),
 The [technical report](TECHNICAL_REPORT.md) and
 [directed bounds proof](bounds_directed_proof.md) explain the underlying
 numerical assumptions.
+
+### Experimental Tensor Core residual prefilter (opt-in)
+
+`--tc-refine` in the offline and serving benchmark CLI (or
+`LIGHTHEAD_TC_REFINE=1` for manual serving) enables a shared FP16, M>=16
+first-plane prefilter on the progressive fused path. It uses two INT8
+activation digits and exact INT32 sign-plane dots over the union of
+16 queries' candidate IDs. The actual activation quantization residual
+is bounded by an outward L1 sum. Every residual-scale multiplication,
+group accumulation and final upper bound is outward rounded. A token
+can be removed only if its certified rounded upper bound is strictly
+below the existing seed cutoff and consistent with its initial interval.
+All remaining candidates retain the existing three-plane refinement;
+final Native/interval rescoring and sampling are unchanged.
+
+This experimental path is **off by default**. The extra workspace is one
+32-bit membership word per vocabulary ID per 16-query group, a bounded
+union list (32,768 IDs per group), two INT8 copies of the hidden state,
+and small group metadata. Residual weight bits are unpacked in the kernel;
+no expanded dense FP16 residual weights are saved. Union overflow keeps
+the original candidate list. Invalid list data still fails closed.
+BF16, split-INT8, full-head audit/snapshots and stage-count diagnostics
+use the original path. No performance improvement is assumed.
+
+GPU unit test:
+
+```bash
+python -m unittest -v lighthead.bounds.screening.test_cuda_tc_refine
+```
+
+TP1 paired speculative profile, identical target/draft and workload in
+both runs. The profile is untimed for throughput purposes; inspect
+`refine_us`, candidate counts, union size, overflow and mismatches:
+
+```bash
+for mode in base tc; do
+  extra=()
+  if [ "$mode" = tc ]; then extra+=(--tc-refine); fi
+  python scripts/benchmark_serving.py \
+    --model InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
+    --draft-model BLR2/Eagle3-Qwen3.5-9B \
+    --devices 0 --tp 1 --dtype half --platform L40S \
+    --spec-timing --concurrency 32 --num-prompts 64 --output-len 256 \
+    --out "runs/tc_refine_profile_${mode}" "${extra[@]}"
+done
+```
+
+For each profile inspect `profile.log`. The experimental log must show
+`tc_survivors_per_row` and `tc_union_total`; otherwise the path was not
+observed. Test end-to-end using `--spec-shadow --tc-refine` separately
+and run ordinary `verify_same_state.py --tc-refine --verify-dynamic-sampling`
+with the normal model/workload arguments before measuring throughput.

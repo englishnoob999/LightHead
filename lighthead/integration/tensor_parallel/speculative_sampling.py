@@ -152,11 +152,13 @@ class DistributedStochasticProjection:
         if sample_timing:
             events=[torch.cuda.Event(enable_timing=True) for _ in range(4)]
             events[0].record()
+        replayed=False
         if (hidden_states is not None and getattr(self.speculator,'draft_logits',None) is None and
                 hidden_states.shape[1:]==path.x.shape[1:] and 0<rows<=path.m and
                 hidden_states.dtype==path.x.dtype and hidden_states.device==path.x.device and
                 (self.scratch is None or self.scratch.admits(torch.cuda.current_stream(path.x.device)))):
             if hasattr(path,"spec_actual_m"):path.spec_actual_m.fill_(rows)
+            replayed=True
             if rows==path.m:packet=path.run(hidden_states)
             else:
                 stage_speculative_input(path.x,hidden_states)
@@ -187,7 +189,15 @@ class DistributedStochasticProjection:
         if sample_timing:
             events[3].record();events[3].synchronize()
             local,gather_us,verify=(a.elapsed_time(b)*1000 for a,b in zip(events,events[1:]))
-            print(f'[LightHead] TP2 spec timing M={rows} Q={path.m} local_us={local:.1f} gather_us={gather_us:.1f} packet_verify_us={verify:.1f} status={status}',flush=True)
+            detail=''
+            state=getattr(path,'state',None) if replayed else None
+            if state is not None and 'tc_survivors' in state:
+                initial=float(state['initial'][:rows].float().mean().item())
+                survivors=float(state['tc_survivors'][:rows].float().mean().item())
+                union=int(state['tc_union'].sum().item())
+                overflow=int((state['tc_union']>32768).sum().item())
+                detail=f' initial_candidates_per_row={initial:.1f} tc_survivors_per_row={survivors:.1f} tc_union_total={union} tc_overflow_groups={overflow}'
+            print(f'[LightHead] TP2 spec timing M={rows} Q={path.m} local_us={local:.1f} gather_us={gather_us:.1f} packet_verify_us={verify:.1f} status={status}'+detail,flush=True)
         if merged is None:
             self.counts['spec_sampling_fallback_steps']+=1
             self.counts['spec_sampling_fallback_rows']+=rows

@@ -63,6 +63,10 @@ class SpecTimingProbe:
                 for key in ('initial','terminal'):
                     if key in state:
                         values[key+'_candidates_per_row']=float(state[key][:self.m].float().mean().item())
+                if 'tc_survivors' in state:
+                    values['tc_survivors_per_row']=float(state['tc_survivors'][:self.m].float().mean().item())
+                    values['tc_union_total']=float(state['tc_union'].sum().item())
+                    values['tc_overflow_groups']=float((state['tc_union']>32768).sum().item())
         self.profiler.add(self.role,self.m,self.path.m,values,matched)
 
     def target(self,runner,batch,hidden,result):

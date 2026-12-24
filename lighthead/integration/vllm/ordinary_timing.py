@@ -122,6 +122,10 @@ class OrdinaryTiming:
             for key in ('initial','terminal'):
                 if key in state:
                     values[key+'_candidates_per_row']=float(state[key][:m].float().mean().item())
+            if 'tc_survivors' in state:
+                values['tc_survivors_per_row']=float(state['tc_survivors'][:m].float().mean().item())
+                values['tc_union_total']=float(state['tc_union'].sum().item())
+                values['tc_overflow_groups']=float((state['tc_union']>32768).sum().item())
         route=int(path.sampler.route.item())
         self.add(m,path.m,route,values,flags)
 

@@ -69,6 +69,32 @@ class NativeRescoreHead(ProgressiveResidualHead):
             # original path if the quantization geometry is not usable.
             if bool((s>0).all().item()):self.norm_int8_metadata=(q,s)
 
+        # Experimental independent prefilter; no changes to the default path.
+        self.tc_refine_metadata=None
+        if (serving and os.getenv('LIGHTHEAD_TC_REFINE')=='1'
+                and self.w.dtype==torch.float16
+                and getattr(self,'split_bits',None) is None
+                and getattr(self,'split_mode','split')=='split'
+                and getattr(self,'pipeline',None)=='optimized'
+                and self.planes and self.planes[0][4]==1
+                and self.g in (32,64,128,256,512) and self.d%self.g==0
+                and self.ng<=1024 and torch.cuda.get_device_capability(self.w.device)>=(7,5)):
+            from lighthead.bounds.screening.norm_int8 import quantize_norms
+            rq,rs=quantize_norms(self.planes[0][2])
+            if bool((rs>0).all().item()):
+                self.tc_refine_metadata=(rq,rs)
+                print('[LightHead] TC residual prefilter enabled: M>=16, two INT8 digits, groups of 16',flush=True)
+
+    def tc_refine_active(self,m,sparse,snapshots,profile_counts=False):
+        return bool(m>=16 and sparse and not snapshots and not profile_counts
+                    and getattr(self,'tc_refine_metadata',None) is not None)
+
+    def tc_prefilter(self,hp,an,hn,zh,lo,hi,t,src,ct,dst,nc,bad,*,rowwise,actual_m):
+        from lighthead.bounds.screening.tc_refine import prefilter
+        p,s=self.planes[0][:2]
+        return prefilter(hp,an,hn,self.wn,zh,lo,hi,t,src,ct,dst,nc,bad,
+            p,s,self.tc_refine_metadata,self.acc,qg=self.g,rowwise=rowwise,actual_m=actual_m)
+
     def norm_int8_active(self,m,sparse_store):
         return bool(sparse_store and m>=16 and getattr(self,'norm_int8_metadata',None) is not None)
 
@@ -247,6 +273,12 @@ class NativeRescoreHead(ProgressiveResidualHead):
         initial=ct if direct_int8 else ct.clone();stages=[]
         if profile:profile.mark('initial_end')
         if head_events is not None:head_events[3].record()
+        tc_union=tc_survivors=None
+        if self.tc_refine_active(m,sparse,snapshots):
+            tc_union=self.tc_prefilter(hp,an,hn,zh,lo,hi,t,src,ct,dst,nc,bad,
+                rowwise=False,actual_m=actual_m)
+            src,dst=dst,src;ct,nc=nc,ct;nc.zero_()
+            tc_survivors=ct
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
         if getattr(self,'split_bits',None)==(8,0):
             # Certified full INT8 screening is already the terminal list.
@@ -288,6 +320,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         if profile:profile.mark('validate_end')
         if head_events is not None:head_events[5].record()
         result=dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        if tc_union is not None:result.update(tc_union=tc_union,tc_survivors=tc_survivors)
         if profile:result['counts']=counts
         return result
 
@@ -414,6 +447,12 @@ class NativeRescoreHead(ProgressiveResidualHead):
             if_body(large_k_needed,large_k)
         initial=ct if direct_int8 else ct.clone();stages=[];stage_counts=[]
         if head_events is not None:head_events[3].record()
+        tc_union=tc_survivors=None
+        if self.tc_refine_active(m,sparse,snapshots,profile_counts):
+            tc_union=self.tc_prefilter(hp,an,hn,zh,lo,hi,t,src,ct,dst,nc,bad,
+                rowwise=rowwise,actual_m=actual_m)
+            src,dst=dst,src;ct,nc=nc,ct;nc.zero_()
+            tc_survivors=ct
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
         if getattr(self,'split_bits',None)==(8,0):
             # Certified full INT8 screening is already the terminal list.
@@ -457,4 +496,6 @@ class NativeRescoreHead(ProgressiveResidualHead):
             validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,ActualM=actual_m,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),rowwise,ActualM=actual_m,num_warps=4)
         if head_events is not None:head_events[5].record()
-        return dict(stage_counts=stage_counts,mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        result=dict(stage_counts=stage_counts,mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        if tc_union is not None:result.update(tc_union=tc_union,tc_survivors=tc_survivors)
+        return result
