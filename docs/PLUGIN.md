@@ -98,8 +98,13 @@ The ready log lists `Native rescue capacities`. Diagnostic counters
 For a separate serving profile, start with `LIGHTHEAD_ORDINARY_TIMING=1`
 and optionally `LIGHTHEAD_ORDINARY_TIMING_EVERY=16`. Root CUDA Graph events
 measure screen, direct certificate, unresolved union, small/large Native
-rescue, sampler and total graph time. They include conditional dispatch
-overhead; active-only rescue means are also reported. The profiler synchronizes
+rescue, sampler and total graph time. Screening is further broken down into
+`coarse_us` (permutation and coarse projection), `seed_us` (norms, selection
+and seed rescoring), `initial_bounds_us`, `refine_us`, and `validate_us`.
+A fused initial/refinement kernel reports `initial_refine_us` instead.
+Initial and terminal candidate counts per active row are reported separately
+from time (as `candidate_means` in diagnostic JSON). The timing spans include
+conditional dispatch overhead; active-only rescue means are also reported. The profiler synchronizes
 only sampled replays; do not treat this diagnostic run as production throughput.
 When disabled, it allocates no timing events and performs no host waits.
 For TP1 performance mode, `LIGHTHEAD_SEED_MODE=auto` uses row-local outward

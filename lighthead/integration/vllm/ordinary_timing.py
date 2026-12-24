@@ -24,6 +24,15 @@ SPAN_PAIRS=(
 )
 
 
+def screening_spans(events,fused=False):
+    """Elapsed root-graph spans; fused initial/refine is inseparable."""
+    pairs=[('coarse_us',0,1),('seed_us',1,2)]
+    if fused:pairs.append(('initial_refine_us',2,4))
+    else:pairs.extend((('initial_bounds_us',2,3),('refine_us',3,4)))
+    pairs.append(('validate_us',4,5))
+    return {name:events[a].elapsed_time(events[b])*1000 for name,a,b in pairs}
+
+
 def enabled(env=None):
     env=os.environ if env is None else env
     return env.get('LIGHTHEAD_ORDINARY_TIMING')=='1'
@@ -31,8 +40,10 @@ def enabled(env=None):
 
 class OrdinaryGraphTiming:
     """Each captured path owns events; never share between graphs/streams."""
-    def __init__(self):
+    def __init__(self,head_detail=False,fused_screen=False):
         import torch
+        self.head_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if head_detail else None
+        self.fused_screen=bool(fused_screen)
         self.events={name:torch.cuda.Event(enable_timing=True,external=True)
                      for name in MARKS+('union_start','native_start')}
         self.marks=[]
@@ -69,6 +80,8 @@ class OrdinaryGraphTiming:
             pairs.append(('native_rescue_us',self.marks[j-1],'native'))
         values={key:e[a].elapsed_time(e[b])*1000 for key,a,b in pairs
                 if a in marks and b in marks}
+        if self.head_events is not None:
+            values.update(screening_spans(self.head_events,self.fused_screen))
         if any(not math.isfinite(x) or x<0 for x in values.values()):
             raise RuntimeError('invalid ordinary GPU timing')
         flags={}
@@ -102,6 +115,13 @@ class OrdinaryTiming:
         if timer is None or not self.should_sample(m,path.m):
             return
         values,flags=timer.measure(m)
+        # Counts are read only after a sampled replay has completed. Exclude
+        # padding rows and preserve the same semantics as speculative timing.
+        state=getattr(path,'state',None)
+        if state is not None:
+            for key in ('initial','terminal'):
+                if key in state:
+                    values[key+'_candidates_per_row']=float(state[key][:m].float().mean().item())
         route=int(path.sampler.route.item())
         self.add(m,path.m,route,values,flags)
 
@@ -135,7 +155,8 @@ class OrdinaryTiming:
 
     def summary(self):
         return [dict(m=m,capture_m=q,route=route,samples=g['samples'],
-                     mean_us={name:g['total'][name]/g['count'][name] for name in g['total']},
+                     mean_us={name:g['total'][name]/g['count'][name] for name in g['total'] if name.endswith('_us')},
+                     candidate_means={name:g['total'][name]/g['count'][name] for name in g['total'] if name.endswith('_candidates_per_row')},
                      branch_totals=dict(g['flags']),
                      conditional_samples=dict(g['active_count']),
                      conditional_mean_us={name:g['active_total'][name]/count

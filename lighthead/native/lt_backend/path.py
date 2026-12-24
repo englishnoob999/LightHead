@@ -66,7 +66,8 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         self.ordinary_timing=None
         if ordinary_timing and self.direct_exact:
             from lighthead.integration.vllm.ordinary_timing import OrdinaryGraphTiming
-            self.ordinary_timing=OrdinaryGraphTiming()
+            self.ordinary_timing=OrdinaryGraphTiming(head_detail=True,
+                fused_screen=getattr(head,'split_mode','split')!='split')
         if self.direct_exact and (self.direct_fused or len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16 or getattr(head,'softcap',None) is not None):
             raise ValueError('exact direct requires one qualified FP16 ordinary capacity without softcap')
         if self.direct_fused and (len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16):
@@ -165,6 +166,7 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         # Final capacity may be smaller than M*seed_count when rows overlap.
         candidate_options={}
         if profile:candidate_options['profile']=profile
+        if timing:candidate_options['head_events']=timing.head_events
         if self.active_m is not None:candidate_options['actual_m']=self.active_m
         if self.prune_bounds:candidate_options['prune_bounds']=True
         if self.direct_fused:candidate_options['seed_mode']='native'

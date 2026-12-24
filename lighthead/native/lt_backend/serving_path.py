@@ -59,7 +59,8 @@ class DynamicServingPath(DynamicCapacityPath):
         self.ordinary_timing=None
         if ordinary_timing and self.direct_exact:
             from lighthead.integration.vllm.ordinary_timing import OrdinaryGraphTiming
-            self.ordinary_timing=OrdinaryGraphTiming()
+            self.ordinary_timing=OrdinaryGraphTiming(head_detail=True,
+                fused_screen=getattr(head,'split_mode','split')!='split')
         if self.direct_exact and (greedy_logits or self.direct_fused or len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16 or getattr(head,'softcap',None) is not None):
             raise ValueError('exact direct requires one qualified FP16 ordinary capacity without softcap')
         if self.direct_fused and (len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16 or greedy_logits):
@@ -184,7 +185,8 @@ class DynamicServingPath(DynamicCapacityPath):
         softcap=getattr(h,'softcap',None)
         # The original seed GEMM has its own independently qualified shape.
         # Final capacity may be smaller than M*seed_count when rows overlap.
-        s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,runtime_k=runtime_k,max_k=capmax,if_body=if_body,actual_m=self.active_m,seed_mode='native' if self.direct_fused else None);self.state=s;bad=s['bad'].clone();self.bad=bad
+        s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,runtime_k=runtime_k,max_k=capmax,if_body=if_body,actual_m=self.active_m,seed_mode='native' if self.direct_fused else None,
+            head_events=timing.head_events if timing else None);self.state=s;bad=s['bad'].clone();self.bad=bad
         if timing:timing.mark('screen')
         self.route.zero_();self.used_capacity.zero_()
         if samp is not None:

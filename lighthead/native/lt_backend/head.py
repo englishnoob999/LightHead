@@ -95,7 +95,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         """Native INT5 projection in the shard-specific channel order."""
         return self.layers[0](self.coarse_input(x))[:,:self.n].contiguous()
 
-    def _fused_candidates(self,x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,profile=None,actual_m=None):
+    def _fused_candidates(self,x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,profile=None,actual_m=None,head_events=None):
         """Shared fixed/dynamic single-launch screening and low-digit refinement.
 
         The large-k branch retains the existing full initial-order-statistic
@@ -159,6 +159,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
             fused()
             if_body(large,large_k)
         if profile:profile.mark('refinement_end')
+        if head_events is not None:head_events[4].record()
         if sparse:
             counts=sparse_validate_mask(lo,hi,sm,t,mask,dst,terminal,bad,seed_count,
                                         rowwise=rowwise,actual_m=actual_m)
@@ -167,10 +168,12 @@ class NativeRescoreHead(ProgressiveResidualHead):
             validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,ActualM=actual_m,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,terminal,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),rowwise,ActualM=actual_m,num_warps=4)
         if profile:profile.mark('validate_end')
+        if head_events is not None:head_events[5].record()
         stages=[(ml,mu,initial),(lo.clone(),hi.clone(),terminal.clone())] if snapshots else []
         return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=terminal,terminal_lists=list(dst.unbind(0)),terminal_ids=dst,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
 
-    def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,profile=None,actual_m=None,prune_bounds=False,seed_mode=None):
+    def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,profile=None,actual_m=None,prune_bounds=False,seed_mode=None,head_events=None):
+        if head_events is not None and len(head_events)!=6:raise ValueError('head timing requires six events')
         if prune_bounds and snapshots:raise ValueError('pruned bounds cannot be audited as dense intervals')
         m,d=x.shape;n=self.n;dev=x.device
         if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
@@ -180,10 +183,12 @@ class NativeRescoreHead(ProgressiveResidualHead):
             from lighthead.bounds.bf16 import sanitize
             x,domain_bad=sanitize(x)
         gb=tr.next_power_of_2(self.ng);db=tr.next_power_of_2(d)
+        if head_events is not None:head_events[0].record()
         hp=x.index_select(1,self.perm).contiguous();y=self.project_coarse(hp) if approximate_logits is None else approximate_logits
         if y.dtype!=x.dtype or y.ndim!=2 or y.shape[0]!=m or y.shape[1]<n:raise ValueError('Humming output contract')
         y=y[:,:n].contiguous()
         if profile:profile.mark('coarse_end')
+        if head_events is not None:head_events[1].record()
         hn=norm(x);bad=torch.zeros(1,device=dev,dtype=torch.int32)
         an=torch.empty((m,self.ng),device=dev,dtype=torch.float32)
         group_norm[(self.ng,m)](x,self.inv_diag,self.group_ids,an,bad,d,self.ng,self.group_width,tr.next_power_of_2(self.group_width),num_warps=4,enable_fp_fusion=False)
@@ -210,8 +215,9 @@ class NativeRescoreHead(ProgressiveResidualHead):
         if getattr(self,'softcap',None) is not None:
             t.copy_(self.softcap.widen(t))
         if profile:profile.mark('threshold_end')
+        if head_events is not None:head_events[2].record()
         if getattr(self,'split_mode','split')!='split':
-            return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,prune_bounds=prune_bounds,profile=profile,actual_m=actual_m)
+            return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,prune_bounds=prune_bounds,profile=profile,actual_m=actual_m,head_events=head_events)
         zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
         direct_int8=getattr(self,'split_bits',None)==(8,0)
         ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=ct if direct_int8 else torch.zeros_like(ct)
@@ -225,6 +231,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
             initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,False,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,num_warps=4,enable_fp_fusion=False)
         initial=ct if direct_int8 else ct.clone();stages=[]
         if profile:profile.mark('initial_end')
+        if head_events is not None:head_events[3].record()
         if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
         if getattr(self,'split_bits',None)==(8,0):
             # Certified full INT8 screening is already the terminal list.
@@ -255,6 +262,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
             src,ct=dst,nc
             if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
         if profile:profile.mark('refinement_end')
+        if head_events is not None:head_events[4].record()
         if mask is None:mask=self.dense_mask('mask',m,n,dev)
         if sparse:
             counts=sparse_validate_mask(lo,hi,sm,t,mask,src,ct,bad,seed_count,actual_m=actual_m)
@@ -263,6 +271,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
             validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,False,prune_bounds,ActualM=actual_m,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),ActualM=actual_m,num_warps=4)
         if profile:profile.mark('validate_end')
+        if head_events is not None:head_events[5].record()
         result=dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
         if profile:result['counts']=counts
         return result
@@ -282,7 +291,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
             raise ValueError('seed timing requires three events and unsplit seed geometry')
         if rowwise and runtime_k is not None and max_k != seed_count:raise ValueError("rowwise screening requires K within the seed set")
         if prune_bounds and (runtime_k is not None or snapshots):raise ValueError("pruned bounds require a fixed cutoff and no snapshots")
-        if (threshold_reduce is not None or head_events is not None or profile_counts) and (not rowwise or snapshots or getattr(self,'split_bits',None) is not None):
+        if (threshold_reduce is not None or profile_counts) and (not rowwise or snapshots or getattr(self,'split_bits',None) is not None):
             raise ValueError('TP2 stage diagnostics/threshold require rowwise progressive screening')
         if head_events is not None and len(head_events)!=6:raise ValueError('head timing requires six events')
         if profile_counts and len(self.planes)!=3:raise ValueError('stage counters require three refinement planes')
@@ -349,7 +358,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         if threshold_reduce is not None:threshold_reduce(t,bad)
         if head_events is not None:head_events[2].record()
         if getattr(self,'split_mode','split')!='split':
-            return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,runtime_k=runtime_k,max_k=max_k,if_body=if_body,rowwise=rowwise,prune_bounds=prune_bounds,actual_m=actual_m)
+            return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,runtime_k=runtime_k,max_k=max_k,if_body=if_body,rowwise=rowwise,prune_bounds=prune_bounds,actual_m=actual_m,head_events=head_events)
         zl,zh,lo,hi,src,dst=self.candidate_buffers(m,n,dev)
         direct_int8=getattr(self,'split_bits',None)==(8,0)
         ct=torch.zeros(m,device=dev,dtype=torch.int32);nc=ct if direct_int8 else torch.zeros_like(ct)
