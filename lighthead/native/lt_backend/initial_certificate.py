@@ -68,7 +68,7 @@ def _count(Done,Tokens,ActualToken,Bad,Overflow,Stats,InitialCount,
 
 class InitialCertificate:
     """Graph-local buffers. The caller skips refinement only on returned proofs."""
-    def __init__(self,path,x,cap=4096,*,fast=False,early_exit=False,tile=0,mid_cap=0,label="initial token certificate"):
+    def __init__(self,path,x,cap=4096,*,fast=False,early_exit=False,tile=0):
         if not 1<=path.seed_count<=cap<=4096:
             raise ValueError('initial diagnostic cap must fit seeds and be <=4096')
         self.path=path
@@ -99,29 +99,6 @@ class InitialCertificate:
         self.steps=0
         self.cached=[0]*8
         self.last_log=0
-        self.label=label
-        self.report_early_exit=self.early_exit or label=="first refinement token certificate"
-        self.mid_probe=None
-        if mid_cap:
-            if not self.early_exit or not path.seed_count<=mid_cap<=512:
-                raise ValueError('mid token cap must fit seeds and be <=512; requires initial early exit')
-            # A smaller complete-list certificate, not a second full-cap
-            # scan. No shared mutable buffers with the initial proof.
-            self.mid_probe=InitialCertificate(path,x,mid_cap,label="first refinement token certificate")
-
-    def after_first(self,x,seed,sl,su,t,sm,ids,count,lo,hi,screen_bad,rowwise,early):
-        """Try the exact ordinary certificate only on the still unresolved rows."""
-        if self.mid_probe is None or early is None or rowwise:
-            raise ValueError('first refinement token proof requires ordinary early exit')
-        prior_done,prior_tokens=early
-        # Existing production bad is batch-wide; use a private per-row
-        # diagnostic flag so already-proved rows cannot be recertified
-        # using only their seed-only list, or alter live bad state.
-        bad=screen_bad.reshape(1).expand(x.shape[0]) | prior_done.to(screen_bad.dtype)
-        self.mid_probe.initial(x,seed,sl,su,t,sm,ids,count,lo,hi,bad,True)
-        done=prior_done|self.mid_probe.done
-        tokens=torch.where(prior_done,prior_tokens,self.mid_probe.tokens)
-        return done,tokens
 
     def initial(self,x,seed,sl,su,t,sm,ids,count,lo,hi,screen_bad,rowwise):
         p=self.path
@@ -172,7 +149,6 @@ class InitialCertificate:
         p=self.path
         _count[(1,)](self.done,self.tokens,p.sampler.token,self.bad,self.overflow,
             self.stats,self.original_count,p.m,tr.next_power_of_2(p.m),p.stats_m,num_warps=4)
-        if self.mid_probe is not None:self.mid_probe.finish()
 
     def reset(self):
         if self.pending:
@@ -182,7 +158,6 @@ class InitialCertificate:
         self.steps=0
         self.cached=[0]*8
         self.last_log=0
-        if self.mid_probe is not None:self.mid_probe.reset()
 
     def poll(self):
         if self.pending and self.event.query():
@@ -198,18 +173,10 @@ class InitialCertificate:
             self.poll()
             values=self.cached
         rows,eligible,overflow,proven,mismatch,invalid,initial,proved_candidates=values
-        result=dict(cap=self.cap,tile=self.tile,fast=self.fast,early_exit=self.early_exit,rows=rows,eligible=eligible,overflow=overflow,
+        return dict(cap=self.cap,tile=self.tile,fast=self.fast,early_exit=self.early_exit,rows=rows,eligible=eligible,overflow=overflow,
             proven=proven,proven_pct=100*proven/max(1,rows),
             token_mismatch=mismatch,invalid=invalid,initial_candidates=initial,
-            proved_candidates=proved_candidates,skipped_candidates=proved_candidates if self.report_early_exit else 0)
-        if self.mid_probe is not None:
-            mid=self.mid_probe.summary(sync=sync)
-            result.update(mid_cap=mid['cap'],mid_attempted=max(0,mid['rows']-proven),
-                mid_proven=mid['proven'],mid_token_mismatch=mid['token_mismatch'],
-                mid_eligible=mid['eligible'],mid_overflow=mid['overflow'],
-                mid_invalid=max(0,mid['invalid']-proven),
-                mid_candidates=mid['initial_candidates'],mid_skipped_candidates=mid['proved_candidates'])
-        return result
+            proved_candidates=proved_candidates,skipped_candidates=proved_candidates if self.early_exit else 0)
 
     def observe(self):
         self.steps+=1
@@ -217,12 +184,11 @@ class InitialCertificate:
             self.last_log=self.steps
             rows,eligible,overflow,proven,mismatch,invalid,initial,proved_candidates=self.cached
             pct=100*proven/max(1,rows)
-            print(f'[LightHead] {self.label} Q={self.path.m} cap={self.cap} tile={self.tile} mode={"early_exit" if self.report_early_exit else "fast_shadow" if self.fast else "shadow"} rows={rows} eligible={eligible} overflow={overflow} invalid={invalid} proven={proven} ({pct:.2f}%) token_mismatch={mismatch} initial_candidates={initial} proved_candidates={proved_candidates} skipped_candidates={proved_candidates if self.report_early_exit else 0}',flush=True)
+            print(f'[LightHead] initial token certificate Q={self.path.m} cap={self.cap} tile={self.tile} mode={"early_exit" if self.early_exit else "fast_shadow" if self.fast else "shadow"} rows={rows} eligible={eligible} overflow={overflow} invalid={invalid} proven={proven} ({pct:.2f}%) token_mismatch={mismatch} initial_candidates={initial} proved_candidates={proved_candidates} skipped_candidates={proved_candidates if self.early_exit else 0}',flush=True)
         if not self.pending and (self.steps==1 or self.steps%16==0):
             self.buffer.copy_(self.stats,non_blocking=True)
             self.event.record()
             self.pending=True
-        if self.mid_probe is not None:self.mid_probe.observe()
 
 
 def initial_diagnostic_enabled(head,greedy_logits,x):
@@ -232,7 +198,7 @@ def initial_diagnostic_enabled(head,greedy_logits,x):
             and getattr(head,'split_mode','split')=='split')
 
 
-def make_initial_certificate(path,head,x,seed_count,greedy_logits=False,*,tile=None,mid=None):
+def make_initial_certificate(path,head,x,seed_count,greedy_logits=False,*,tile=None):
     """One policy for both fixed and dynamic ordinary paths."""
     from lighthead.bounds.screening.sparse_mask import sparse_mask_enabled
     early_requested=os.getenv('LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT')=='1'
@@ -244,12 +210,7 @@ def make_initial_certificate(path,head,x,seed_count,greedy_logits=False,*,tile=N
         return None
     # BatchPath initializes n/m later; only seed_count is required here.
     path.seed_count=seed_count
-    mid_requested=(os.getenv('LIGHTHEAD_INITIAL_TOKEN_MID_EXIT')=='1') if mid is None else bool(mid)
-    mid_eligible=early_requested and early_eligible and getattr(head,'split_bits',None) is None and len(getattr(head,'planes',()))>1
-    if mid_requested and not mid_eligible:
-        print('[LightHead] first refinement token exit unavailable: requires initial early exit and multi-plane progressive screening',flush=True)
     return InitialCertificate(path,x,int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_CAP','4096')),
         fast=early_requested or os.getenv('LIGHTHEAD_INITIAL_TOKEN_FAST')=='1',
         early_exit=early_requested and early_eligible,
-        tile=int(os.getenv("LIGHTHEAD_INITIAL_TOKEN_TILE","0")) if tile is None else tile,
-        mid_cap=int(os.getenv("LIGHTHEAD_MID_TOKEN_CAP","512")) if mid_requested and mid_eligible else 0)
+        tile=int(os.getenv("LIGHTHEAD_INITIAL_TOKEN_TILE","0")) if tile is None else tile)

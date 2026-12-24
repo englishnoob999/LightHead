@@ -230,24 +230,6 @@ individual GPU kernel tests to exercise grouped seeds, padding, overflow and
 mixed/direct compact sampler branches. Do not use `--audit-head` here: that
 strict mode disables the experimental token path.
 
-The high-M refinement experiments can be checked separately using the same
-command with `--verify-serving-optimizations` replaced by
-`--verify-highm balance`, `--verify-highm mid`, or `--verify-highm both`
-(mutually exclusive). These modes leave grouped seed tiling and all-direct
-sampler skip disabled, enable tiled initial early exit, and select the
-new refinement option. PASS requires independent Native token agreement
-and evidence of the requested path: positive last-replay queue jobs
-for balancing and newly proved rows for the middle certificate.
-An INCOMPLETE report with 100% match can mean an experimental option
-was rejected or simply did not execute useful work on the sampled replay.
-
-GPU regression tests (including graph replay):
-
-```bash
-python -m unittest -v lighthead.bounds.screening.test_cuda_refine_balance \
-  lighthead.native.lt_backend.test_cuda_mid_token
-```
-
 To reuse the exact source benchmark configuration and run same-state checks:
 
 ```bash

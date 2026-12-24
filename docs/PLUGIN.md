@@ -561,20 +561,54 @@ certificate or change the sampling contract.
   restoration unchanged. Mixed batches retain the compact sampler. Capture
   rejection retries without the skip.
 
-Suggested sequence (same server/client settings, vary one flag at a time,
-then test the combination):
+Use the ordinary direct-token + small Native rescue path as the common
+baseline. Leave coarse tuning, profiling and other experiments disabled.
+Run each arm separately with identical server parameters and client requests;
+restart the server between arms, wait for readiness, and repeat each client
+benchmark five times. Repeat the baseline at the end to detect drift.
+
+For an existing `serve_plain` shell function, the following wrapper
+explicitly resets the three independent experimental switches:
 
 ```bash
-LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=0 serve_plain 1
-LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=256 serve_plain 1
-LIGHTHEAD_DIRECTED_SEED_TILE=auto serve_plain 1
-LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER=1 serve_plain 1
+serve_ablation() {
+  local early=0 tile=0 seed=1 skip=0
+  case "$1" in
+    base|base_end) ;;
+    initial) early=1; tile=256 ;;
+    seed) seed=auto ;;
+    skip) skip=1 ;;
+    *) echo "Expected base, initial, seed, skip or base_end" >&2; return 2 ;;
+  esac
+  LIGHTHEAD_TP1_RESCORE_MODE=auto \
+  LIGHTHEAD_TP1_SMALL_NATIVE=1 \
+  LIGHTHEAD_SEED_MODE=auto \
+  LIGHTHEAD_COARSE_TUNE=0 \
+  LIGHTHEAD_ORDINARY_TIMING=0 \
+  LIGHTHEAD_SERVING_DIAGNOSTICS_FILE= \
+  LIGHTHEAD_SEED_COMPARE=0 \
+  LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC=0 \
+  LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT="$early" \
+  LIGHTHEAD_INITIAL_TOKEN_TILE="$tile" \
+  LIGHTHEAD_DIRECTED_SEED_TILE="$seed" \
+  LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER="$skip" \
+  serve_plain 1 2>&1 | tee "ablation_${1}.log"
+}
 
-# Combined experiment
-LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=256 \
-LIGHTHEAD_DIRECTED_SEED_TILE=auto LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER=1 \
-serve_plain 1 2>&1 | tee ordinary_next_opt.log
+# One server at a time; stop the previous server before starting the next.
+serve_ablation base
+serve_ablation initial
+serve_ablation seed
+serve_ablation skip
+serve_ablation base_end
 ```
+
+Compare the median, min/max and variability of the five throughput runs;
+do not select an optimization on a best-run result. If the two baseline
+medians drift comparably to the apparent gain, remeasure instead of
+claiming a speedup. Only test a combination of individually beneficial
+optimizations, and verify its same-state Native agreement before enabling
+it by default.
 
 Use the startup logs to confirm the actual enabled early-exit tile sizes
 and compact skip shapes. `exact_native_no_rescue_steps` in serving
@@ -591,55 +625,3 @@ python -m unittest -v \
   lighthead.native.lt_backend.test_cuda_seed_tile \
   lighthead.native.lt_backend.test_cuda_direct_sampler_skip
 ```
-
-### High-M refinement experiments
-
-The original Coarse/Norm auxiliary-stream overlap experiment has been removed
-after showing no measurable improvement. Coarse autotuning remains independent
-and opt-in; grouped seed tiling and compact sampler skipping remain off by
-default. Compare the new experiments against tiled initial early exit alone,
-not against a run with unrelated changes enabled.
-
-- `LIGHTHEAD_REFINE_BALANCE=1`: replace the default two/three-plane
-  progressive refinement CTA grid at M>=16 with a GPU prefix-planned
-  queue of row-local candidate chunks. Each CTA owns an initial job and
-  atomically claims additional jobs. No host reads, no change to residual
-  arithmetic or cutoff decisions. Default pool 512 CTAs and chunk 4; for
-  small workloads the planner uses single-candidate chunks. Advanced knobs
-  `LIGHTHEAD_REFINE_BALANCE_CTAS` and `LIGHTHEAD_REFINE_BALANCE_CHUNK`.
-  Snapshots/stage-count profiles, split INT8 and small M remain on the
-  existing grid. Ordinary TP1 capture rejection retries the original grid.
-- `LIGHTHEAD_INITIAL_TOKEN_MID_EXIT=1` with tiled initial early exit:
-  after plane one, try an additional bounded full-list token proof on
-  unresolved rows (default cap 512 including seeds,
-  `LIGHTHEAD_MID_TOKEN_CAP` override at most 512). A certified row skips
-  subsequent residual planes and final direct rescore. Inconclusive,
-  oversized and unsafe rows continue the original refinement. No
-  speculative target probability shortcut. The split introduces an
-  additional kernel boundary, so a higher proof rate is not automatically
-  faster. If capture rejects the extra proof, retry the initial proof alone.
-
-Both switches are independent and default off. With both enabled, the
-remaining two-plane refinement uses the balanced queue. Benchmark each
-standalone and only then together (same client, no timing instrumentation):
-
-```bash
-# Reference: initial tiled proof only
-LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=256 serve_plain 1
-# A: queue only
-LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=256 LIGHTHEAD_REFINE_BALANCE=1 serve_plain 1
-# B: stage-one proof only
-LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=256 LIGHTHEAD_INITIAL_TOKEN_MID_EXIT=1 serve_plain 1
-# A+B
-LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_TILE=256 LIGHTHEAD_REFINE_BALANCE=1 LIGHTHEAD_INITIAL_TOKEN_MID_EXIT=1 serve_plain 1
-```
-
-Inspect `balanced refinement M=` and `first refinement token proof ready M=`
-at startup, and `first refinement token certificate` for actual proof and
-skipped-candidate counts. Ordinary timing's refinement span includes the
-new queue planner or the split and middle proof; do not compare only
-the cost of the residual kernel. The independent same-state harness
-supports `--verify-highm balance|mid|both` (see DEVELOPMENT.md) and records
-observed qualification, last-replay queue work and the newly proved rows.
-These experiments need GPU performance and same-state validation before
-enabling by default.

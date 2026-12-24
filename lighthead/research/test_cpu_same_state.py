@@ -48,27 +48,6 @@ class SameStateTests(unittest.TestCase):
         self.z['serving_optimizations']['initial_token_certificate']['16'].update(tile=256,token_mismatch=1)
         write(self.root/'result.json',self.z)
         self.assertEqual(self.summary()['status'],'MISMATCH')
-    def test_highm_requires_balance_execution_and_mid_proof(self):
-        self.a.update(tp=1,verify_highm='both')
-        write(self.root/'config.json',dict(mode='speed',trace=True,shadow=True,settings=self.a))
-        cert=dict(early_exit=True,tile=256,proven=3,skipped_candidates=7,mid_proven=1,mid_skipped_candidates=5)
-        self.z['serving_optimizations']=dict(dynamic_sampling=True,
-            initial_token_certificate={'16':cert},refine_balance_ms=[16],refine_balance_last={'16':dict(jobs=0)})
-        write(self.root/'result.json',self.z)
-        self.assertEqual(self.summary()['status'],'INCOMPLETE')
-        self.z['serving_optimizations']['refine_balance_last']['16']['jobs']=13
-        write(self.root/'result.json',self.z)
-        r=self.summary()
-        self.assertEqual(r['status'],'PASS')
-        self.assertEqual(r['mid_proven_rows'],1)
-        self.assertEqual(r['balance_last_jobs'],13)
-        cert['mid_token_mismatch']=1
-        write(self.root/'result.json',self.z)
-        self.assertEqual(self.summary()['status'],'MISMATCH')
-        cert['mid_token_mismatch']=0
-        cert['mid_proven']=0
-        write(self.root/'result.json',self.z)
-        self.assertEqual(self.summary()['status'],'INCOMPLETE')
     def test_native_mismatch(self):
         self.records[0]['rows'][0]['native_token']=999;self.save(1)
         r=self.summary();self.assertEqual(r['status'],'MISMATCH');self.assertEqual(r['mismatched_tokens'],1);self.assertEqual(r['rank_disagreements'],1)

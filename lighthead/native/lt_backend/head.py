@@ -194,7 +194,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         stages=[(ml,mu,initial),(lo.clone(),hi.clone(),terminal.clone())] if snapshots else []
         return dict(mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=terminal,terminal_lists=list(dst.unbind(0)),terminal_ids=dst,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
 
-    def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,profile=None,actual_m=None,prune_bounds=False,seed_mode=None,head_events=None,initial_probe=None,refinement_probe=None):
+    def candidates(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,profile=None,actual_m=None,prune_bounds=False,seed_mode=None,head_events=None,initial_probe=None):
         if head_events is not None and len(head_events)!=6:raise ValueError('head timing requires six events')
         if prune_bounds and snapshots:raise ValueError('pruned bounds cannot be audited as dense intervals')
         m,d=x.shape;n=self.n;dev=x.device
@@ -245,7 +245,6 @@ class NativeRescoreHead(ProgressiveResidualHead):
         else:
             initial_emit[(tr.cdiv(n,64),m)](y,self.qn,self.wn,self.r0,an,hn,zl,zh,lo,hi,sm,t,src,ct,bad,n,self.ng,gb,self.acc,64,False,False,mask,prune_bounds,STORE_CENTER=not direct_int8,ActualM=actual_m,SEED_MASK_ONLY=sparse,SPARSE_STORE=sparse_store,num_warps=4,enable_fp_fusion=False)
         early=None
-        balance_state=None
         if initial_probe is not None:
             early=initial_probe(x,seed,sl,su,t,sm,src,ct,lo,hi,bad,False)
         initial=ct if direct_int8 and early is None else ct.clone();stages=[]
@@ -268,35 +267,6 @@ class NativeRescoreHead(ProgressiveResidualHead):
             refine_split_int8[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,ActualM=actual_m,SKIP_EMPTY=early is not None,num_warps=self.warps,enable_fp_fusion=False)
             src,ct=dst,nc
             if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
-        elif refinement_probe is not None:
-            if early is None or not sparse or snapshots or len(self.planes)<2:
-                raise ValueError('middle token proof requires ordinary initial early exit and multi-plane screening')
-            p,s,r,_,b,_mul=self.planes[0]
-            nc.zero_()
-            refine_emit[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,False,ActualM=actual_m,SKIP_EMPTY=True,num_warps=self.warps,enable_fp_fusion=False)
-            src,dst=dst,src;ct,nc=nc,ct
-            early=refinement_probe(x,seed,sl,su,t,sm,src,ct,lo,hi,bad,False,early)
-            ct.masked_fill_(early[0],0)
-            planes=self.planes[1:]
-            # No changes to the residual kernels or their arithmetic. Only
-            # the proof-enabled path splits off the first residual stage.
-            if self.pipeline=='split' or len(planes)==1:
-                for p,s,r,_,b,_mul in planes:
-                    nc.zero_()
-                    refine_emit[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,False,ActualM=actual_m,SKIP_EMPTY=True,num_warps=self.warps,enable_fp_fusion=False)
-                    src,dst=dst,src;ct,nc=nc,ct
-            else:
-                ps=[p[:3] for p in planes];np=len(ps);ps+=ps[-1:]*(3-np)
-                nc.zero_()
-                from lighthead.bounds.screening.refine_balance_policy import balance_config
-                balance=balance_config(m,n) if getattr(self,"refine_balance_enabled",True) else None
-                if balance is not None and np in (2,3):
-                    from lighthead.bounds.screening.refine_balance import launch_balanced
-                    balance_state=launch_balanced(self,hp,an,hn,src,ct,planes,zl,zh,lo,hi,t,dst,nc,bad,
-                        actual_m=actual_m,config=balance)
-                else:
-                    refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],self.wn,zl,zh,lo,hi,t,dst,nc,bad,bad,bad,bad,bad,bad,bad,bad,bad,n,d,self.g,self.ng,self.acc,db,gb,self.ctas,False,np,False,False,ActualM=actual_m,SKIP_EMPTY=True,num_warps=self.warps,enable_fp_fusion=False)
-                src,ct=dst,nc
         elif self.pipeline=='split':
             for p,s,r,_,b,_mul in self.planes:
                 nc.zero_()
@@ -309,14 +279,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 ml=lo.clone();mu=hi.clone();mi=torch.empty_like(src);mc=torch.zeros_like(ct)
                 ml2=lo.clone();mu2=hi.clone();mi2=torch.empty_like(src);mc2=torch.zeros_like(ct)
             else:ml=mu=mi=mc=ml2=mu2=mi2=mc2=bad
-            from lighthead.bounds.screening.refine_balance_policy import balance_config
-            balance=balance_config(m,n,snapshots=snapshots) if getattr(self,"refine_balance_enabled",True) else None
-            if balance is not None and np in (2,3):
-                from lighthead.bounds.screening.refine_balance import launch_balanced
-                balance_state=launch_balanced(self,hp,an,hn,src,ct,self.planes,zl,zh,lo,hi,t,dst,nc,bad,
-                    actual_m=actual_m,config=balance)
-            else:
-                refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],self.wn,zl,zh,lo,hi,t,dst,nc,ml,mu,mi,mc,ml2,mu2,mi2,mc2,bad,n,d,self.g,self.ng,self.acc,db,gb,self.ctas,snapshots,np,ActualM=actual_m,SKIP_EMPTY=early is not None,num_warps=self.warps,enable_fp_fusion=False)
+            refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],self.wn,zl,zh,lo,hi,t,dst,nc,ml,mu,mi,mc,ml2,mu2,mi2,mc2,bad,n,d,self.g,self.ng,self.acc,db,gb,self.ctas,snapshots,np,ActualM=actual_m,SKIP_EMPTY=early is not None,num_warps=self.warps,enable_fp_fusion=False)
             if snapshots:
                 stages.append((ml,mu,mc))
                 if np==3:stages.append((ml2,mu2,mc2))
@@ -333,11 +296,11 @@ class NativeRescoreHead(ProgressiveResidualHead):
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),ActualM=actual_m,num_warps=4)
         if profile:profile.mark('validate_end')
         if head_events is not None:head_events[5].record()
-        result=dict(early_tokens=early,refine_balance=balance_state,mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        result=dict(early_tokens=early,mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=bad[0]==0,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
         if profile:result['counts']=counts
         return result
 
-    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None,seed_mode=None,seed_events=None,head_events=None,threshold_reduce=None,profile_counts=False,actual_m=None,initial_probe=None,refinement_probe=None):
+    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None,seed_mode=None,seed_events=None,head_events=None,threshold_reduce=None,profile_counts=False,actual_m=None,initial_probe=None):
         m,d=x.shape;n=self.n;dev=x.device
         if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
         rows_per_seed_gemm=m if seed_rows is None else seed_rows
@@ -459,7 +422,6 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 reemit_large[(tr.cdiv(n,256),m)](hi,sm,t,runtime_k,src,ct,bad,n,seed_count,256,ActualM=actual_m,num_warps=4)
             if_body(large_k_needed,large_k)
         early=None
-        balance_state=None
         if initial_probe is not None:
             early=initial_probe(x,seed,sl,su,t,sm,src,ct,lo,hi,bad,rowwise)
         initial=ct if direct_int8 and early is None else ct.clone();stages=[];stage_counts=[]
@@ -481,35 +443,6 @@ class NativeRescoreHead(ProgressiveResidualHead):
             refine_split_int8[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,rowwise,ActualM=actual_m,SKIP_EMPTY=early is not None,num_warps=self.warps,enable_fp_fusion=False)
             src,ct=dst,nc
             if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
-        elif refinement_probe is not None:
-            if early is None or not sparse or snapshots or len(self.planes)<2:
-                raise ValueError('middle token proof requires ordinary initial early exit and multi-plane screening')
-            p,s,r,_,b,_mul=self.planes[0]
-            nc.zero_()
-            refine_emit[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,rowwise,ActualM=actual_m,SKIP_EMPTY=True,num_warps=self.warps,enable_fp_fusion=False)
-            src,dst=dst,src;ct,nc=nc,ct
-            early=refinement_probe(x,seed,sl,su,t,sm,src,ct,lo,hi,bad,rowwise,early)
-            ct.masked_fill_(early[0],0)
-            planes=self.planes[1:]
-            # No changes to the residual kernels or their arithmetic. Only
-            # the proof-enabled path splits off the first residual stage.
-            if self.pipeline=='split' or len(planes)==1:
-                for p,s,r,_,b,_mul in planes:
-                    nc.zero_()
-                    refine_emit[(self.ctas,m)](hp,an,hn,src,ct,p,s,r,self.wn,zl,zh,lo,hi,t,dst,nc,bad,n,d,self.g,self.ng,b,self.acc,db,gb,self.ctas,rowwise,ActualM=actual_m,SKIP_EMPTY=True,num_warps=self.warps,enable_fp_fusion=False)
-                    src,dst=dst,src;ct,nc=nc,ct
-            else:
-                ps=[p[:3] for p in planes];np=len(ps);ps+=ps[-1:]*(3-np)
-                nc.zero_()
-                from lighthead.bounds.screening.refine_balance_policy import balance_config
-                balance=balance_config(m,n,profile_counts=profile_counts) if getattr(self,"refine_balance_enabled",True) else None
-                if balance is not None and np in (2,3):
-                    from lighthead.bounds.screening.refine_balance import launch_balanced
-                    balance_state=launch_balanced(self,hp,an,hn,src,ct,planes,zl,zh,lo,hi,t,dst,nc,bad,
-                        rowwise=rowwise,actual_m=actual_m,config=balance)
-                else:
-                    refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],self.wn,zl,zh,lo,hi,t,dst,nc,bad,bad,bad,bad,bad,bad,bad,bad,bad,n,d,self.g,self.ng,self.acc,db,gb,self.ctas,False,np,rowwise,False,ActualM=actual_m,SKIP_EMPTY=True,num_warps=self.warps,enable_fp_fusion=False)
-                src,ct=dst,nc
         elif self.pipeline=='split':
             for p,s,r,_,b,_mul in self.planes:
                 nc.zero_()
@@ -526,14 +459,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 ml=mu=mi=ml2=mu2=mi2=bad
                 mc=torch.zeros_like(ct) if profile_counts else bad
                 mc2=torch.zeros_like(ct) if profile_counts else bad
-            from lighthead.bounds.screening.refine_balance_policy import balance_config
-            balance=balance_config(m,n,snapshots=snapshots,profile_counts=profile_counts) if getattr(self,"refine_balance_enabled",True) else None
-            if balance is not None and np in (2,3):
-                from lighthead.bounds.screening.refine_balance import launch_balanced
-                balance_state=launch_balanced(self,hp,an,hn,src,ct,self.planes,zl,zh,lo,hi,t,dst,nc,bad,
-                    rowwise=rowwise,actual_m=actual_m,config=balance)
-            else:
-                refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],self.wn,zl,zh,lo,hi,t,dst,nc,ml,mu,mi,mc,ml2,mu2,mi2,mc2,bad,n,d,self.g,self.ng,self.acc,db,gb,self.ctas,snapshots,np,rowwise,profile_counts,ActualM=actual_m,SKIP_EMPTY=early is not None,num_warps=self.warps,enable_fp_fusion=False)
+            refine_three[(self.ctas,m)](hp,an,hn,src,ct,*[z for p in ps for z in p],self.wn,zl,zh,lo,hi,t,dst,nc,ml,mu,mi,mc,ml2,mu2,mi2,mc2,bad,n,d,self.g,self.ng,self.acc,db,gb,self.ctas,snapshots,np,rowwise,profile_counts,ActualM=actual_m,SKIP_EMPTY=early is not None,num_warps=self.warps,enable_fp_fusion=False)
             if snapshots:
                 stages.append((ml,mu,mc))
                 if np==3:stages.append((ml2,mu2,mc2))
@@ -549,4 +475,4 @@ class NativeRescoreHead(ProgressiveResidualHead):
             validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,ActualM=actual_m,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),rowwise,ActualM=actual_m,num_warps=4)
         if head_events is not None:head_events[5].record()
-        return dict(early_tokens=early,refine_balance=balance_state,stage_counts=stage_counts,mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        return dict(early_tokens=early,stage_counts=stage_counts,mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)

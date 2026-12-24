@@ -207,14 +207,6 @@ def install(runtime_config):
         if seed_comparison is not None and 'lighthead_runtime' in plugin.LOADED:
             plugin.LOADED['lighthead_runtime']['seed_comparison']=seed_comparison.summary()
         flush_initial_certificate(sync=True)
-        if 'lighthead_runtime' in plugin.LOADED and os.getenv('LIGHTHEAD_REFINE_BALANCE')=='1':
-            last={}
-            for q,p in state['paths'].items():
-                b=getattr(p,'state',{}).get('refine_balance')
-                if b is not None:
-                    last[str(q)]=dict(jobs=int(b['jobs'].item()),queue=int(b['queue'].item()),
-                                      chunk=int(b['chunk'].item()),pool=b['pool'])
-            plugin.LOADED['lighthead_runtime']['refine_balance_last']=last
         prev_flush()
         return dict(mode=mode,scope='timed_waves')
     _flush_worker=flush_rpc
@@ -552,9 +544,7 @@ def install(runtime_config):
             scratch=SharedWorkspace(w,max(cfg['batch_sizes']),max(c for cs,_ in startup_shapes.values() for c in cs),budget,dense_scratch=compact)
             h.shared_workspace=scratch
         paths={};qualification={};hits=[];profiled=[];missing=[];checks={};enabled_by_m={};dispatch_by_m={};shape_memory={};replay_probes={};active_rows_checked=[]
-        balance_requested=os.getenv('LIGHTHEAD_REFINE_BALANCE')=='1' and execution_mode=='performance' and not full_audit and not profile and not candidate_oracle
         for m in cfg['batch_sizes']:
-            h.refine_balance_enabled=balance_requested and m>=16
             memory_start=report_memory(f'M={m} Native restore start')
             requested,final=startup_shapes[m]
             backend,q,caps,hit,fresh=native_startup(cfg['cache_dir'],key,lib,w,m,requested,cfg['seed_count'],cfg['probes'],raw_projection,budget,algos,final,prepared=prepared,scratch=scratch,allow_signature_fallback=signature_fallback,optional_caps=optional_by_m.get(m,()))
@@ -590,8 +580,6 @@ def install(runtime_config):
             if initial_token_requested and not greedy_logits and m>=initial_token_min_m:
                 path_options['initial_token_diagnostic']=True
                 path_options['initial_token_tile']=int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_TILE','0'))
-                if os.getenv('LIGHTHEAD_INITIAL_TOKEN_MID_EXIT')=='1':
-                    path_options['initial_token_mid']=True
             if pad_m and not greedy_logits:
                 path_options['padding']=True
                 if skip_padding_rows and m>1 and m-1 not in paths:path_options['skip_padding_rows']=True
@@ -655,16 +643,6 @@ def install(runtime_config):
                 while True:
                     try:return build()
                     except Exception as exc:
-                        if options.get('initial_token_mid'):
-                            torch.cuda.synchronize(w.device)
-                            print(f'[LightHead] first refinement proof M={m} graph rejected: {exc}; retrying initial proof only',flush=True)
-                            options['initial_token_mid']=False
-                            continue
-                        if h.refine_balance_enabled:
-                            torch.cuda.synchronize(w.device)
-                            print(f'[LightHead] balanced refinement M={m} graph rejected: {exc}; retrying original grid',flush=True)
-                            h.refine_balance_enabled=False
-                            continue
                         if options.get('initial_token_diagnostic') and options.get('initial_token_tile',0):
                             torch.cuda.synchronize(w.device)
                             print(f'[LightHead] tiled initial token M={m} graph rejected: {exc}; retrying single-row proof',flush=True)
@@ -996,8 +974,6 @@ def install(runtime_config):
         plugin.LOADED['lighthead_runtime']['softcap']=softcap.cap if softcap is not None else None
         plugin.LOADED['lighthead_runtime']['tp1_rescore_mode']=cfg.get('tp1_rescore_mode','native')
         plugin.LOADED['lighthead_runtime']['dynamic_sampling']=dynamic
-        plugin.LOADED['lighthead_runtime']['refine_balance_ms']=[m for m,p in paths.items() if getattr(p,'state',{}).get('refine_balance') is not None]
-        if balance_requested:print(f"[LightHead] balanced refinement M={plugin.LOADED['lighthead_runtime']['refine_balance_ms']}",flush=True)
         plugin.LOADED['lighthead_runtime']['direct_fused_ms']=[m for m,p in paths.items() if getattr(p,'direct_fused',False)]
         plugin.LOADED['lighthead_runtime']['direct_exact_ms']=[m for m,p in paths.items() if getattr(p,'direct_exact',False)]
         plugin.LOADED['lighthead_runtime']['direct_token_ms']=[m for m,p in paths.items() if getattr(p,'direct_token',False)]
@@ -1027,8 +1003,6 @@ def install(runtime_config):
             exit_ms=[q for q in early_ms if paths[q].initial_certificate.early_exit]
             tiles={q:paths[q].initial_certificate.tile for q in early_ms}
             print(f'[LightHead] initial token certificate ready M={early_ms}; early exit M={exit_ms}; tiles={tiles}',flush=True)
-            mid_ms=[q for q in exit_ms if paths[q].initial_certificate.mid_probe is not None]
-            if os.getenv('LIGHTHEAD_INITIAL_TOKEN_MID_EXIT')=='1':print(f'[LightHead] first refinement token proof ready M={mid_ms}',flush=True)
         active_plans={str(m):plans[str(m)] for m in paths if str(m) in plans}
         for m,record in coarse_records.items():record['serving_selected']=m in active_plans
         plugin.LOADED['lighthead_runtime'].update(ready=True,paths=sorted(paths),fingerprint=key,qualification=qualification,native_signature_fallback_ms=[m for m in sorted(paths) if qualification[str(m)].get('signature_policy')=='bitwise_fallback'],selected_caps={str(m):p.native for m,p in paths.items()},additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,profiler_qualification=False,isolated_qualification=True,profiled_ms=profiled,cache_hit_ms=hits,missing_cache_ms=missing,fresh_selected_checks=checks,dynamic_capacity=True,lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(active_plans),humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuned_configs=active_plans,dispatch_by_m=dispatch_by_m,dispatch_planned_fp64_gumbel=planned_fp64,dispatch_live_fp64_gumbel=bool(fp64),enabled_caps=enabled_by_m,seed_caps={str(m):p.seed_cap for m,p in paths.items()});flush();return None

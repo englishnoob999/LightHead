@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False,initial_token_diagnostic=False,initial_token_tile=None,skip_all_direct_sampler=None,initial_token_mid=None):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False,initial_token_diagnostic=False,initial_token_tile=None,skip_all_direct_sampler=None):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -138,7 +138,7 @@ class DynamicServingPath(DynamicCapacityPath):
         self.initial_certificate=None
         if initial_token_diagnostic and not greedy_logits:
             from .initial_certificate import make_initial_certificate
-            self.initial_certificate=make_initial_certificate(self,head,x,seed_count,greedy_logits,tile=initial_token_tile,mid=initial_token_mid)
+            self.initial_certificate=make_initial_certificate(self,head,x,seed_count,greedy_logits,tile=initial_token_tile)
         self.active_m=self.stats_m if skip_padding_rows and m>1 and len(self.active_caps)==1 and not greedy_logits else None
         self.query_rescue=bool(query_rescue and self.compact_memory and not greedy_logits and m>=16 and getattr(head,'softcap',None) is None)
         if not greedy_logits:
@@ -192,8 +192,7 @@ class DynamicServingPath(DynamicCapacityPath):
         # The original seed GEMM has its own independently qualified shape.
         # Final capacity may be smaller than M*seed_count when rows overlap.
         s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,runtime_k=runtime_k,max_k=capmax,if_body=if_body,actual_m=self.active_m,seed_mode='native' if self.direct_fused else None,
-            head_events=timing.head_events if timing else None,initial_probe=self.initial_certificate.initial if self.initial_certificate is not None else None,
-            refinement_probe=self.initial_certificate.after_first if self.initial_certificate is not None and self.initial_certificate.mid_probe is not None else None);self.state=s;bad=s['bad'].clone();self.bad=bad
+            head_events=timing.head_events if timing else None,initial_probe=self.initial_certificate.initial if self.initial_certificate is not None else None);self.state=s;bad=s['bad'].clone();self.bad=bad
         if timing:timing.mark('screen')
         self.route.zero_();self.used_capacity.zero_()
         if samp is not None:
