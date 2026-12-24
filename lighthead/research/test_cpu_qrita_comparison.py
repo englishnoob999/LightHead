@@ -53,6 +53,18 @@ class QritaTests(unittest.TestCase):
         self.assertIs(nested.apply_top_k_top_p_triton,fake_qrita)
         self.assertTrue(w.evidence(32,100)['confirmed'])
 
+    def test_cleanup_without_flat_sampler_reexport(self):
+        nested=NS(apply_top_k_top_p_triton=fake_qrita)
+        ops=NS(HAS_TRITON=True,topk_topp_triton=nested)
+        torch=NS(float32='f32',cuda=NS(is_current_stream_capturing=lambda:False))
+        w=DispatchWitness(ops,torch)
+        w.arm('startup')
+        w.restore_if_armed()
+        self.assertIs(nested.apply_top_k_top_p_triton,fake_qrita)
+        # Normal warmup has already restored the function before timing.
+        w.restore_if_armed()
+        self.assertIs(nested.apply_top_k_top_p_triton,fake_qrita)
+
     def test_vendor_source_without_attribution(self):
         ops=NS(HAS_TRITON=True,apply_top_k_top_p_triton=fake_qrita)
         torch=NS(float32='f32',cuda=NS(is_current_stream_capturing=lambda:False))

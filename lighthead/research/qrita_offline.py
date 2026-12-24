@@ -63,6 +63,12 @@ class DispatchWitness:
             raise RuntimeError('Qrita witness unexpectedly replaced')
         self.ops.apply_top_k_top_p_triton = self.original
 
+    def restore_if_armed(self):
+        # Cleanup uses the same resolved owner as arm/restore, including
+        # module-qualified dispatch that has no flat sampler re-export.
+        if self.ops.apply_top_k_top_p_triton is self.wrapped:
+            self.restore()
+
     def evidence(self, c, vocab):
         phase = f'warmup_c{c}'
         # A graph replay does not call Python. Accept actual warmup dispatch or
@@ -136,6 +142,6 @@ def worker(cfg):
         try:
             evaluate_case(case,llm,SamplingParams,kw,flush,[],[],[],root,progress)
         finally:
-            if ops.apply_top_k_top_p_triton is witness.wrapped:witness.restore()
+            witness.restore_if_armed()
         result=read(cr/'result.json');result.update(sampler='qrita' if witness.qrita_source_marker else 'native_triton_top_k_top_p',
                       qrita_dispatch_confirmed=True);write(cr/'result.json',result)
