@@ -993,6 +993,7 @@ def install(runtime_config):
         state['softcap']=softcap;state['raw_projection']=raw_projection
         plugin.LOADED['lighthead_runtime']['softcap']=softcap.cap if softcap is not None else None
         plugin.LOADED['lighthead_runtime']['tp1_rescore_mode']=cfg.get('tp1_rescore_mode','native')
+        plugin.LOADED['lighthead_runtime']['dynamic_sampling']=dynamic
         plugin.LOADED['lighthead_runtime']['direct_fused_ms']=[m for m,p in paths.items() if getattr(p,'direct_fused',False)]
         plugin.LOADED['lighthead_runtime']['direct_exact_ms']=[m for m,p in paths.items() if getattr(p,'direct_exact',False)]
         plugin.LOADED['lighthead_runtime']['direct_token_ms']=[m for m,p in paths.items() if getattr(p,'direct_token',False)]

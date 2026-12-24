@@ -30,6 +30,24 @@ class SameStateTests(unittest.TestCase):
     def summary(self):return summarize(self.root,2,1)[0]
     def test_tp2_pass_counts_unique_positions(self):
         r=self.summary();self.assertEqual(r['status'],'PASS');self.assertEqual(r['matching_tokens'],6);self.assertEqual(r['exact_sequences'],2);self.assertTrue(r['same_input_verified'])
+    def test_experimental_serving_requires_observed_early_exit(self):
+        self.a.update(tp=1,verify_serving_optimizations=True)
+        write(self.root/'config.json',dict(mode='speed',trace=True,shadow=True,settings=self.a))
+        self.assertEqual(self.summary()['status'],'INCOMPLETE')
+        self.z['serving_optimizations']=dict(dynamic_sampling=True,
+            initial_token_certificate={'16':dict(early_exit=True,tile=256,proven=3,skipped_candidates=7)},
+            direct_skip_compact_sampler_ms=[16],directed_seed_tile_requested={'16':4})
+        write(self.root/'result.json',self.z)
+        r=self.summary()
+        self.assertEqual(r['status'],'PASS')
+        self.assertEqual(r['early_proven_rows'],3)
+        self.assertEqual(r['experimental_shapes'],'16')
+        self.z['serving_optimizations']['initial_token_certificate']['16']['tile']=0
+        write(self.root/'result.json',self.z)
+        self.assertEqual(self.summary()['status'],'INCOMPLETE')
+        self.z['serving_optimizations']['initial_token_certificate']['16'].update(tile=256,token_mismatch=1)
+        write(self.root/'result.json',self.z)
+        self.assertEqual(self.summary()['status'],'MISMATCH')
     def test_native_mismatch(self):
         self.records[0]['rows'][0]['native_token']=999;self.save(1)
         r=self.summary();self.assertEqual(r['status'],'MISMATCH');self.assertEqual(r['mismatched_tokens'],1);self.assertEqual(r['rank_disagreements'],1)

@@ -78,7 +78,10 @@ def options(tp, max_m=None, *, decode_widths=None):
     from lighthead.integration.defaults import validate_tp1_rescore
     cfg['tp1_rescore_mode']=validate_tp1_rescore(os.getenv('LIGHTHEAD_TP1_RESCORE_MODE','auto'),
         tp=tp,performance=policy=='performance',speculative=speculative,split_bits=split_bits)
-    cfg['serving_dynamic']=not bool(diag)
+    verify_dynamic=os.getenv('LIGHTHEAD_DEV_VERIFY_DYNAMIC')=='1'
+    if verify_dynamic and (not diag or mode!='speed' or tp!=1 or speculative or audit or policy!='performance'):
+        raise ValueError('dynamic verification requires ordinary TP1 performance diagnostic speed path')
+    cfg['serving_dynamic']=not bool(diag) or verify_dynamic
     cfg['profile']=bool(diag and os.getenv('LIGHTHEAD_DEV_TP_PROFILE')=='1')
     if cfg['profile'] and (speculative or audit):raise ValueError('timed profiling requires ordinary non-audit diagnostic sampling')
     cfg['execution_mode']=policy

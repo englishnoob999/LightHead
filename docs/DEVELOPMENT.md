@@ -205,6 +205,31 @@ CUDA_VISIBLE_DEVICES=0 python3 scripts/verify_same_state.py \
   --tp 1 --batch-sizes 16 --max-model-len 1024 --waves 4 --output-len 512
 ```
 
+For the experimental ordinary TP1 serving optimizations (tiled early token
+certificate, grouped directed seeds, and all-direct compact sampler skip),
+use the explicit verification switch. The worker resets ambient LightHead
+environment variables, so setting those switches in the shell alone does not
+enable them in a same-state run.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/verify_same_state.py \
+  --model InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 --dtype half --tp 1 \
+  --batch-sizes 16 32 --max-m 32 --fixed-m --input-len 1024 \
+  --output-len 256 --waves 2 --max-model-len 8192 \
+  --gpu-memory-utilization 0.9 --kv-cache-memory-bytes 8589934592 \
+  --temperature 0.6 --sample-k 20 --top-p 0.95 --assume-rn \
+  --verify-serving-optimizations --out runs/verify_serving_opt
+```
+
+The switch tests dynamic sampling in the untimed offline trace harness.
+It does not reproduce server scheduling or measure throughput. The report is
+incomplete if no tiled early-exit row was actually proved with a qualified
+compact skip shape and a requested grouped seed tile. Check
+`experimental_shapes`, `early_proven_rows`, and Native agreement; also run the
+individual GPU kernel tests to exercise grouped seeds, padding, overflow and
+mixed/direct compact sampler branches. Do not use `--audit-head` here: that
+strict mode disables the experimental token path.
+
 To reuse the exact source benchmark configuration and run same-state checks:
 
 ```bash

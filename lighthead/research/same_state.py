@@ -88,6 +88,16 @@ def summarize(folder, c, repeat):
     accounting_bad = sum(s['accounting_bad'] + s['api_bad'] + s['input_bad'] for s in stats)
     mismatch = bool(diffs or rank_bad or any(s['shadow_bad'] or s['accounting_bad'] or s['api_bad'] or s['input_bad'] for s in stats))
     complete = complete and checked == total and not missing_ms and z['compact_fast_tokens'] > 0
+    optimization_status={}
+    if a.get('verify_serving_optimizations'):
+        o=z.get('serving_optimizations',{})
+        cert=o.get('initial_token_certificate',{})
+        exercised=[int(m) for m,v in cert.items() if v.get('early_exit') and v.get('tile')==256 and v.get('proven',0)>0 and v.get('skipped_candidates',0)>0]
+        qualified=[m for m in exercised if m in o.get('direct_skip_compact_sampler_ms',[]) and o.get('directed_seed_tile_requested',{}).get(str(m),1)>1]
+        proof_rows=sum(cert[str(m)]['proven'] for m in qualified)
+        optimization_status=dict(dynamic_sampling=bool(o.get('dynamic_sampling')),experimental_shapes=';'.join(map(str,sorted(qualified))),early_proven_rows=proof_rows)
+        complete=complete and optimization_status['dynamic_sampling'] and bool(qualified)
+        mismatch=mismatch or any(v.get('token_mismatch',0) for v in cert.values())
     status = 'MISMATCH' if mismatch else 'PASS' if complete else 'INCOMPLETE'
     result = dict(c=c, tp=tp, repeat=repeat, status=status, same_input_verified=checked == total and all(s['same_input_checked']==total and not s['same_input_bad'] for s in stats),
                   expected_tokens=total, checked_tokens=checked, matching_tokens=matched,
@@ -96,6 +106,7 @@ def summarize(folder, c, repeat):
                   compact_fast_tokens=z['compact_fast_tokens'], attempted_tokens=z['attempted_tokens'],
                   missing_fast_ms=';'.join(map(str, missing_ms)), rank_disagreements=rank_bad,
                   accounting_or_api_bad=accounting_bad)
+    result.update(optimization_status)
     result['rescore_backend']=z.get('rescore_backend','lt')
     if tp==1:result['tp1_rescore_mode']=z.get('tp1_rescore_mode','native')
     result['workspace']=z.get('workspace','private')
@@ -236,6 +247,8 @@ def main(argv=None):
             from lighthead.integration.shape_policy import shapes,padding_enabled
             a.head_shapes=sorted(set(shapes(a.max_m,padding=padding_enabled(a.lighthead_mode,a.tp,audit=a.audit_head)))|set(a.batch_sizes))
         if a.tp!=1 and a.audit_head:p.error('Detailed head audit requires --tp 1')
+        if a.verify_serving_optimizations and (a.tp!=1 or a.dtype!='half' or a.audit_head or a.lighthead_mode!='performance' or min(a.batch_sizes)<16):
+            p.error('--verify-serving-optimizations requires TP1 --dtype half, performance, C>=16, no --audit-head')
         if a.tp!=2 and (a.tp2_assets or a.tp2_capacity or a.tp2_capacity_policy!='reference'):p.error('TP2 options require --tp 2')
         if a.tp2_assets and not (a.tp2_assets/'manifest.json').is_file():p.error('missing rank assets manifest')
         if a.tp2_capacity and a.tp2_capacity<max(a.sample_k,max(a.batch_sizes)*a.seed_count):p.error('TP2 capacity too small for seed union')
