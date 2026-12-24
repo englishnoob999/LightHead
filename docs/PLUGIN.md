@@ -328,17 +328,22 @@ and draft combination that vLLM supports at the chosen TP size, standard
 rejection sampling and vLLM's unsharded sampler. For TP2 stochastic
 verification each rank certifies its local top-K support, including all tied
 values at the cutoff. A global top-K value must be in its local top-K support.
-Ranks exchange bounded original-vocabulary-ID/FP16-value packets, then
-scatter into sparse-filled logits of the original vocabulary shape and call
-the unmodified native stochastic rejection sampler. No approximate rejection
-probabilities or new RNG are used. Packet overflow, malformed candidates, or
-any rank's failed certificate triggers a common full native fallback. The
-initial implementation uses a batch-wide fallback and native full-width
-filtering/rejection, not TP1's fused compact rejection kernel. Native FP16
+Ranks exchange bounded original-vocabulary-ID/FP16-value packets. Performance
+mode uses row-local direct rescore for qualified large shapes, Native union
+only for remaining rows, and qualified small-M local dense rescue. The
+qualified compact verifier shares TP1's finite-support filtering and native
+RNG/accepted-prefix assembly. Inconclusive sampler rows use full-width native
+filter/rejection on only those rows when the rescue capacity suffices; a
+larger uncertain group reuses the complete packet with the ordinary native
+sampler. Head packet overflow or malformed/incomplete rows that cannot be
+rescued trigger the common full native fallback. Native FP16
 rescore and padded M equivalence are empirically startup-qualified;
 `LIGHTHEAD_SPEC_TARGET_SHADOW=1` checks actual filtered distributions,
 accepted/rejected counts and sampled tokens against the same-state native
-reference, with a shared TP2 fallback vote on mismatch.
+reference, with a shared TP2 fallback vote on mismatch. Set
+`LIGHTHEAD_TP2_SPEC_FAST=0` to ablate row-local/compact routes.
+`LIGHTHEAD_TP2_SPEC_TIMING=1` enables sampled diagnostic timings; leave it
+off during throughput measurements.
 
 The greedy-only target mode (`LIGHTHEAD_SPEC_TARGET_SAMPLING=greedy`) exchanges
 one best certified token per logits row. Physical vocabulary padding is

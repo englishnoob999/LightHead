@@ -1,0 +1,212 @@
+"""Graph-replayed compact stochastic verifier after a TP vocabulary all-gather.
+
+Only complete sharded head packets are admitted. Native RNG and prefix
+assembly are shared with TP1. Uncertain sampler rows use the installed native
+filter/rejection on the original vocabulary layout; good rows stay compact.
+If the head packet itself is incomplete, all ranks use the original runner.
+"""
+import torch
+import triton as tr
+import triton.language as tl
+from lighthead.integration.graph_runtime.conditional import capture_if
+from lighthead.integration.vllm.compact_verifier import compact_verify
+from lighthead.native.lt_backend.spec_compact_path import (
+    stage_extra,native_topk_tie_policy,native_row_results,_scatter_results)
+from lighthead.native.lt_backend.spec_sampling import stage_sampling
+from lighthead.sampling.sampler_kernels import certify_rows
+from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
+
+
+@tr.jit
+def _decode(Packet,Keys,Raw,Head,Actual,K,T,
+            N:tl.constexpr,STRIDE:tl.constexpr,W:tl.constexpr,TP:tl.constexpr,
+            MAXK:tl.constexpr,B:tl.constexpr):
+    row=tl.program_id(0);real=tl.load(Actual)
+    j=tl.arange(0,B)
+    rk=j//W;slot=j%W
+    live=j<TP*W
+    base=row*TP*(W+1)+rk*(W+1)
+    p=tl.load(Packet+base+slot+1,live,-1)
+    status=tl.load(Packet+base,live,0)
+    key=p>>16
+    z=(p&65535).to(tl.int16).to(tl.float16,bitcast=True)
+    v=(key>=rk*STRIDE)&(key<(rk+1)*STRIDE)&(key<N)&(tl.abs(z.to(tl.float32))<float('inf'))
+    pad=(key==N)&(z==-float('inf'))
+    # Each sender sorts by original IDs and pads after the valid IDs.
+    prev=tl.load(Packet+base+slot,live&(slot>0),0)>>16
+    ordered=(slot==0)|(key>prev)|((key==N)&(prev==N))
+    ok=tl.sum((live&((status!=1)|~(v|pad)|~ordered)).to(tl.int32),0)==0
+    for r in tl.static_range(TP):
+        ok &= tl.sum((live&(rk==r)&v).to(tl.int32),0)>=MAXK
+    # Head validity must depend only on the identical gathered bytes;
+    # request-specific sampler eligibility is checked separately below.
+    active=row<real
+    tl.store(Head+row,ok&active)
+    tl.store(Keys+row*TP*W+j,tl.where(v&active,key,N).to(tl.int32),live)
+    tl.store(Raw+row*TP*W+j,tl.where(v&active,z,-float('inf')),live)
+
+
+@tr.jit
+def _filtered(Keys,Scaled,Good,Kth,Pth,Tie,Out,N:tl.constexpr,C:tl.constexpr,B:tl.constexpr):
+    r=tl.program_id(0);j=tl.arange(0,B)
+    key=tl.load(Keys+r*C+j,j<C,N)
+    z=tl.load(Scaled+r*C+j,j<C,-float('inf'))
+    k=tl.load(Kth+r);p=tl.load(Pth+r);tie=tl.load(Tie+r)
+    live=(j<C)&(key>=0)&(key<N)&(tl.abs(z)<float('inf'))
+    keep=live&tl.load(Good+r)&(z>=p)&((z>k)|((z==k)&(key<=tie)))
+    tl.store(Out+r*C+j,tl.where(keep,z,-float('inf')),j<C)
+
+
+@tr.jit
+def _plan(Head,Certain,Actual,Rows,Count,Small,Read,M:tl.constexpr,Q:tl.constexpr,B:tl.constexpr):
+    i=tl.arange(0,B);active=i<tl.load(Actual)
+    head=tl.load(Head+i,i<M,False)
+    direct=tl.load(Certain+i,i<M,False)&head&active
+    bad=tl.sum((active&~head).to(tl.int32),0)
+    pending=active&head&~direct
+    count=tl.sum(pending.to(tl.int32),0)
+    take=(bad==0)&(count>0)&(count<=Q)
+    order=tl.sort(tl.where(pending,i,M),descending=False)
+    tl.store(Rows+i,tl.where(take&(order<M),order,0).to(tl.int64),i<Q)
+    tl.store(Count,count);tl.store(Small,take)
+    # 0: invalid/ineligible head; 1: all rows resolved; 2: native sampler
+    # with valid sparse logits (large uncertain group). One host readback.
+    tl.store(Read,tl.where(bad>0,0,tl.where((count==0)|take,1,2)))
+    tl.store(Read+1,tl.sum(direct.to(tl.int32),0))
+    tl.store(Read+2,tl.where(take,count,0))
+
+
+class PacketVerifier:
+    def __init__(self,m,vocab,stride,tp,k,w,device,fp64):
+        self.m=m;self.n=vocab;self.stride=stride;self.tp=tp;self.spec_max_k=k
+        self.w=w;self.c=tp*w;self.fp64=fp64;self.q=min(4,m);self.device=device
+        dev=device;c=self.c
+        def tensor(shape,dtype,value):return torch.full(shape,value,device=dev,dtype=dtype)
+        self.packet=tensor((m,tp*(w+1)),torch.int64,0)
+        self.spec_actual_m=tensor((),torch.int32,m)
+        self.spec_k=tensor((m,),torch.int32,k);self.spec_p=tensor((m,),torch.float32,.95)
+        self.spec_temperature=tensor((m,),torch.float32,.6)
+        self.spec_next_draft=tensor((m,),torch.int64,-1)
+        self.spec_positions=torch.arange(m,device=dev,dtype=torch.int64)+19
+        self.spec_seeds=torch.arange(m,device=dev,dtype=torch.int64)*12701+13
+        self.mapping=torch.arange(m,device=dev,dtype=torch.int32)
+        self.keys=tensor((m,c),torch.int32,vocab);self.raw=tensor((m,c),torch.float16,-torch.inf)
+        self.scaled=tensor((m,c),torch.float32,-torch.inf);self.filtered=torch.empty_like(self.scaled)
+        self.head=tensor((m,),torch.bool,False);self.good=torch.empty_like(self.head)
+        self.reason=tensor((m,),torch.int32,0)
+        self.kth=tensor((m,),torch.float32,0.);self.pth=torch.empty_like(self.kth)
+        self.tie=tensor((m,),torch.int32,vocab);self.force=tensor((),torch.bool,False)
+        self.spec_accept=tensor((m,),torch.bool,False)
+        self.spec_token=tensor((m,),torch.int64,-1)
+        self.certain=tensor((m,),torch.bool,False)
+        self.force_rescue=tensor((m,),torch.bool,False)
+        self.read=tensor((3,),torch.int32,0)
+        self.spec_filter_buffers={}
+        self.tie_policy=native_topk_tie_policy(vocab,str(dev))
+        side=torch.cuda.Stream(device=dev);side.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(side):self.execute(lambda flag,body:body())
+        torch.cuda.current_stream(dev).wait_stream(side);torch.cuda.synchronize(dev)
+        self.graph=torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):self.execute(lambda flag,body:capture_if(self.graph,flag,body))
+
+    def execute(self,if_body):
+        m,c,w,q=self.m,self.c,self.w,self.q;dev=self.device
+        _decode[(m,)](self.packet,self.keys,self.raw,self.head,self.spec_actual_m,self.spec_k,
+            self.spec_temperature,self.n,self.stride,w,self.tp,self.spec_max_k,tr.next_power_of_2(c),num_warps=4)
+        self.scaled.copy_(self.raw)
+        apply_temperature(self.scaled,self.mapping,self.spec_temperature)
+        # Distinct binary16 values preserve strict order under bounded
+        # FP32 temperature scaling. Unusual parameters go to native filtering,
+        # never a rank-local decision to enter the distributed full head.
+        eligible=(self.head&(self.spec_k>=1)&(self.spec_k<=self.spec_max_k)&
+                  (self.spec_temperature>=2.**-20)&(self.spec_temperature<=2.**20))
+        certify_rows[(m,)](self.scaled,self.keys,eligible,self.force,self.pth,self.good,self.reason,
+            c,self.n,self.spec_max_k,1.,0.,tr.next_power_of_2(c),self.spec_k,self.spec_p,True,
+            ROW_HEAD=True,TopKThreshold=self.kth,TOPK_TIE_POLICY=self.tie_policy,TopKTieLimit=self.tie,
+            num_warps=4,enable_fp_fusion=False)
+        _filtered[(m,)](self.keys,self.scaled,self.good,self.kth,self.pth,self.tie,self.filtered,
+            self.n,c,tr.next_power_of_2(c),num_warps=4)
+        self.certain.zero_()
+        compact_verify(self.keys,self.filtered,self.spec_next_draft,self.spec_seeds,self.spec_positions,
+            self.spec_temperature,self.good,self.n,self.fp64,out=(self.spec_accept,self.spec_token,self.certain))
+        self.certain.logical_and_(~self.force_rescue)
+        rows=torch.empty(q,device=dev,dtype=torch.int64)
+        count=torch.empty((),device=dev,dtype=torch.int32)
+        small=torch.empty((),device=dev,dtype=torch.bool)
+        _plan[(1,)](self.head,self.certain,self.spec_actual_m,rows,count,small,self.read,
+            m,q,tr.next_power_of_2(m),num_warps=1)
+        def rescue():
+            # Compact raw candidate slots preserve original IDs for all
+            # native filter tie, rejection and RNG behavior.
+            dense=self.materialize_rows(rows)
+            live=(torch.arange(q,device=dev)<count)&small
+            dense[:,0].masked_fill_(~live,0.)
+            a,t=native_row_results(dense,self.spec_k[rows],self.spec_p[rows],
+                self.spec_temperature[rows],self.spec_next_draft[rows],self.spec_seeds[rows],
+                self.spec_positions[rows],self.fp64,owner=self)
+            _scatter_results[(1,)](rows,count,small,a,t,self.spec_accept,self.spec_token,
+                q,tr.next_power_of_2(q),num_warps=1)
+        if_body(small,rescue)
+
+    def materialize_rows(self,rows=None,filtered=False):
+        from lighthead.sampling.kernels import scatter
+        keys=self.keys if rows is None else self.keys.index_select(0,rows)
+        raw=self.filtered if filtered else self.raw
+        raw=raw if rows is None else raw.index_select(0,rows)
+        dense=torch.full((raw.shape[0],self.n),-torch.inf,device=self.device,dtype=raw.dtype)
+        scatter[(tr.cdiv(self.c,128),raw.shape[0])](keys,raw,dense,self.n,self.c,128,num_warps=4)
+        return dense
+
+    def stage_packet(self,packet):
+        from lighthead.integration.vllm.speculative import stage_speculative_input
+        stage_speculative_input(self.packet,packet)
+
+    def stage_metadata(self,runner,batch,rows):
+        from lighthead.integration.vllm.spec_sampling import get_compact_metadata
+        draft,pos,local,seeds=get_compact_metadata(runner,batch)
+        st=runner.sampler.sampling_states
+        stage_sampling(self,rows,batch.expanded_idx_mapping,st.top_k.gpu,st.top_p.gpu,st.temperature.gpu)
+        stage_extra(self,rows,batch.expanded_idx_mapping,draft,pos,local,seeds)
+
+    def replay(self,packet,runner,batch):
+        self.stage_packet(packet);self.stage_metadata(runner,batch,packet.shape[0])
+        self.graph.replay()
+        return tuple(self.read.tolist())
+
+    def qualify(self,packet,reference):
+        """Compare actual compact filtered values and native row outputs.
+
+        Test nominal and forced sampler-rescue routes on identical metadata.
+        No acceptance of a shape solely because it fell back.
+        """
+        from lighthead.native.lt_backend.spec_compact_path import filter_dense
+        self.spec_actual_m.fill_(packet.shape[0])
+        self.stage_packet(packet)
+        rows=packet.shape[0]
+        self.spec_next_draft[:rows].copy_(reference.argmax(1))
+        self.spec_next_draft[::2].fill_(-1)
+        raw_ref=reference.contiguous()
+        k,p,temp=(t[:rows] for t in (self.spec_k,self.spec_p,self.spec_temperature))
+        expected=filter_dense(raw_ref,k,p,temp)
+        a,t=native_row_results(raw_ref,k,p,temp,self.spec_next_draft[:rows],
+            self.spec_seeds[:rows],self.spec_positions[:rows],self.fp64)
+        passed=False
+        try:
+            for forced in (False,True):
+                self.force_rescue.zero_()
+                if forced:self.force_rescue[:1].fill_(True)
+                self.graph.replay()
+                status,direct,rescued=map(int,self.read.tolist())
+                if status!=1:return False
+                if not (torch.equal(a,self.spec_accept[:rows]) and
+                        torch.equal(t[~a],self.spec_token[:rows][~a])):return False
+                # Check actual compact filtering for direct rows and the
+                # installed full-width filter for candidate-only rescue.
+                native=filter_dense(self.materialize_rows()[:rows],k,p,temp)
+                own=self.materialize_rows(filtered=True)[:rows]
+                own=torch.where(self.certain[:rows,None],own,native)
+                if not torch.equal(own,expected):return False
+                if not forced:passed=direct>0
+                else:passed=passed and rescued>0
+            return passed
+        finally:self.force_rescue.zero_()

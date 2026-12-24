@@ -59,7 +59,7 @@ def install(runtime_config):
     from .path import LocalPath
     from .sampler import DeferredSampler
     from .speculative import DistributedGreedyProjection,merge_winners,shard_range,target_capacities,target_supported,qualify_distributed_padding
-    from .speculative_sampling import DistributedStochasticProjection,merge_candidates,qualify_distributed_padding_sampling
+    from .speculative_sampling import DistributedStochasticProjection,DistributedCompactOutput,merge_candidates,qualify_distributed_padding_sampling
     from lighthead.integration.vllm.spec_sampling import target_sampling_enabled,target_sampling_k,native_verify
     cfg=runtime_config
     if not cfg.get('public_startup') or cfg.get('strategy')!=STRATEGY:
@@ -263,7 +263,7 @@ def install(runtime_config):
         key=fingerprint(w,wh,fixed,old_sample,old_runner);key['lt_version']=int(lib.lib.hs_version());key['rank']=rank;key['fp64_gumbel']=bool(self.sampler.use_fp64_gumbel);key['dispatch_env']={k:v for k,v in os.environ.items() if k.startswith(('CUBLAS_','TORCH_CUBLAS_','PYTORCH_CUDA_','NVIDIA_TF32_','VLLM_MARLIN_'))};key['tp']=tp;key['asset_sha256']=r['sha256'];key['projection_sha']=sha(inspect.getsourcefile(old_apply));key['quant_method_sha']=sha(inspect.getsourcefile(type(lm.quant_method)));key['model_state_sha']=sha(inspect.getsourcefile(type(self.model_state).compute_sample_logits));key['tensor_parallel_sources']={p.name:sha(p) for p in Path(__file__).parent.glob('*.py')};key['precision']={'tf32':torch.backends.cuda.matmul.allow_tf32,'fp16_reduced':torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,'fp16_accum':getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',None),'bf16_reduced':torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction}
         key['tensor_layout']=dict(shape=list(w.shape),stride=list(w.stride()),dtype=str(w.dtype))
         if softcap is not None:key['softcap']=dict(cap=softcap.cap,source=sha(inspect.getsourcefile(type(lp))),adapter=sha(inspect.getsourcefile(type(softcap))))
-        if spec_target:key['vocab_shard']=[start,end,stride];key['spec_sampling_k']=spec_k
+        if spec_target:key['vocab_shard']=[start,end,stride];key['spec_sampling_k']=spec_k;key['spec_fast']=os.getenv('LIGHTHEAD_TP2_SPEC_FAST','1')
         # Canonical JSON normalizes any tuples before evidence comparison.
         if not spec_target:key['collective_graph_contract']=dict(nccl=str(torch.cuda.nccl.version()),backend='dedicated_nccl_group',environment={k:v for k,v in os.environ.items() if k.startswith(('NCCL_','TORCH_NCCL_'))})
         signature_fallback=bool(compatible and mode=='speed')
@@ -302,6 +302,12 @@ def install(runtime_config):
         print(f'[LightHead] TP{tp} INT8 norm screening metadata ready={h.norm_int8_metadata is not None} FP32 sparse restore={h.norm_int8_recheck}',flush=True)
         grid=None if spec_target else capacity_grid(s,h.sample_k,cfg['seed_count'],max(shape_ms),limit=2048)
         paths={};shapes={};samplers={}
+        spec_verifiers={};spec_direct_shapes=[];spec_rescue_shapes={}
+        if spec_k is not None:
+            from lighthead.integration.vllm.spec_sampling import compact_enabled
+            spec_fast=compatible and cfg.get('execution_mode')=='performance' and os.getenv('LIGHTHEAD_TP2_SPEC_FAST','1')!='0'
+            spec_compact=spec_fast and compact_enabled(self)
+        else:spec_fast=spec_compact=False
         configs={}
         if not spec_target:
             from .collective_graph import new_graph_group,CollectiveHeadGraph
@@ -374,24 +380,70 @@ def install(runtime_config):
                 policy='interval' if seed_rows is not None else cfg['policy']
                 if spec_k is not None:
                     from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection
-                    path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
-                                   policy,rank=rank,dynamic=True,seed_rows=seed_rows,
-                                   spec_vocab_start=start,spec_vocab=n)
-                    path.force.fill_(rank==0)
-                    try:
-                        forced=merge_candidates(tensor_model_parallel_all_gather(path.run(test),dim=-1),
-                                                n,stride,tp,spec_k,path.spec_wire_cap)
-                    finally:path.force.zero_()
-                    sparse=merge_candidates(tensor_model_parallel_all_gather(path.run(test),dim=-1),
-                                            n,stride,tp,spec_k,path.spec_wire_cap)
-                    correct=forced is None and (sparse is None or validate_sampling_projection(reference,sparse,spec_k,support_only=True))
-                    # Exercise a different distribution as well; a failed
-                    # packet intentionally takes the identical native path.
+                    def make_local(optimized):
+                        if optimized:
+                            from .speculative_local import StochasticLocalPath
+                            from lighthead.native.lt_backend.spec_row_rescue import qualify_rescue_size
+                            rescue=qualify_rescue_size(lambda a:stock(a)[:,:s].contiguous(),
+                                (x,test),spec_k)
+                            return StochasticLocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],
+                                stock,policy,rank=rank,seed_rows=seed_rows,spec_vocab_start=start,
+                                spec_vocab=n,rescue_q=rescue)
+                        return LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
+                            policy,rank=rank,dynamic=True,seed_rows=seed_rows,
+                            spec_vocab_start=start,spec_vocab=n)
                     probe=torch.randn(x.shape,device=w.device,dtype=w.dtype,generator=gen)
                     ref2=self.model_state.compute_sample_logits(probe)
-                    sparse2=merge_candidates(tensor_model_parallel_all_gather(path.run(probe),dim=-1),
-                                             n,stride,tp,spec_k,path.spec_wire_cap)
-                    correct=correct and (sparse2 is None or validate_sampling_projection(ref2,sparse2,spec_k,support_only=True))
+                    optimized=spec_fast and m>=16
+                    # All ranks follow the same ordered probes and vote before
+                    # replacing an optimized path with the legacy Native union.
+                    for attempt in ((True,False) if optimized else (False,)):
+                        problem=None
+                        try:path=make_local(attempt)
+                        except Exception as exc:problem=str(exc);path=None
+                        if agree(path is not None,w.device)!=tp:
+                            print(f'[LightHead] TP2 speculative M={m} local route unavailable: {problem or "peer failed"}',flush=True)
+                            accepted=False
+                            if path is not None:del path
+                            continue
+                        path.force.fill_(rank==0)
+                        try:
+                            forced=merge_candidates(tensor_model_parallel_all_gather(path.run(test),dim=-1),
+                                                    n,stride,tp,spec_k,path.spec_wire_cap)
+                        finally:path.force.zero_()
+                        packet=tensor_model_parallel_all_gather(path.run(test),dim=-1).clone()
+                        sparse=merge_candidates(packet,n,stride,tp,spec_k,path.spec_wire_cap)
+                        packet2=tensor_model_parallel_all_gather(path.run(probe),dim=-1)
+                        sparse2=merge_candidates(packet2,n,stride,tp,spec_k,path.spec_wire_cap)
+                        correct=(forced is None and
+                            (sparse is None or validate_sampling_projection(reference,sparse,spec_k,support_only=True)) and
+                            (sparse2 is None or validate_sampling_projection(ref2,sparse2,spec_k,support_only=True)))
+                        if attempt:correct=correct and (sparse is not None or sparse2 is not None)
+                        accepted=agree(correct,w.device)==tp
+                        if accepted:
+                            if attempt:
+                                spec_direct_shapes.append(m);spec_rescue_shapes[m]=path.rescue_q
+                            break
+                        del path
+                        if attempt:print(f'[LightHead] TP2 speculative M={m} row-local qualification failed; trying Native union',flush=True)
+                    if not accepted:
+                        b.close();missing.append(m);continue
+                    if spec_compact and (sparse is not None or sparse2 is not None):
+                        from .speculative_compact import PacketVerifier
+                        problem=None
+                        try:verifier=PacketVerifier(m,n,stride,tp,spec_k,path.spec_wire_cap,w.device,bool(self.sampler.use_fp64_gumbel))
+                        except Exception as exc:problem=str(exc);verifier=None
+                        if agree(verifier is not None,w.device)==tp:
+                            try:
+                                checks=[verifier.qualify(pk,ref) for pk,ref,sp in ((packet,reference,sparse),(packet2,ref2,sparse2)) if sp is not None]
+                                qualified=bool(checks) and all(checks)
+                            except Exception as exc:problem=str(exc);qualified=False
+                            if agree(qualified,w.device)==tp:spec_verifiers[m]=verifier
+                        if m not in spec_verifiers:
+                            print(f'[LightHead] TP2 speculative M={m} compact verifier unavailable: {problem or "qualification failed"}; native packet sampler',flush=True)
+                            del verifier
+                    # The common acceptance vote was already performed.
+                    correct=True
                 else:
                     path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
                                    policy,rank=rank,dynamic=True,greedy_vocab_start=start,
@@ -426,10 +478,15 @@ def install(runtime_config):
             state['disabled']=True;state['meta']['startup_rejection']='no common Native-qualified shape';print(f'[LightHead] TP{tp} Stock only: no common Native-qualified shape',flush=True);save();return result
         if spec_target:
             if spec_k is not None:
+                compact_dispatch=set(range(1,max(paths)+1))
                 spec_dispatch=qualify_distributed_padding_sampling(paths,stock,self.model_state.compute_sample_logits,
-                    tensor_model_parallel_all_gather,agree,n,stride,tp,spec_k,padding=pad_m)
+                    tensor_model_parallel_all_gather,agree,n,stride,tp,spec_k,padding=pad_m,
+                    verifiers=spec_verifiers,compact_dispatch=compact_dispatch)
+                compact_dispatch={m for m in compact_dispatch if spec_dispatch.get(m) in spec_verifiers}
                 verification=DistributedStochasticProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,
-                    n,stride,tp,self.speculator,spec_k,dispatch=spec_dispatch)
+                    n,stride,tp,self.speculator,spec_k,dispatch=spec_dispatch,verifiers=spec_verifiers,
+                    compact_dispatch=compact_dispatch,timing=os.getenv('LIGHTHEAD_TP2_SPEC_TIMING')=='1')
+                print(f'[LightHead] TP2 speculative target_sampling row-local M={spec_direct_shapes}; local rescue Q={spec_rescue_shapes}; compact M={sorted(spec_verifiers)}; compact actual M={sorted(compact_dispatch)}',flush=True)
                 role='target_sampling'
             else:
                 spec_dispatch=qualify_distributed_padding(paths,stock,self.model_state.compute_sample_logits,
@@ -496,9 +553,25 @@ def install(runtime_config):
                 # peer into a different collective when processor state differs.
                 if reason is not None and state['rank']==0:
                     log_spec_bypass(state['counts'],'target_sampling',m,reason,prefix=f"TP{state['meta']['tp']}")
+                # The number of draft tokens is replicated scheduler metadata.
+                # There is no speculative verification on an empty draft step.
+                # Avoid a sentinel collective for this common native bypass.
+                if not ib.num_draft_tokens:return old_runner(self,hidden_states,ib,grammar_output)
                 if m in verification.dispatch:
                     sample_hidden=hidden_states[ib.logits_indices] if reason is None else None
-                    logits=verification.project(sample_hidden,rows=m)
+                    logits=verification.project(sample_hidden,rows=m,runner=self,batch=ib)
+                    if isinstance(logits,DistributedCompactOutput):
+                        from lighthead.integration.vllm.spec_compact_assembly import assemble
+                        verifier=logits.verifier
+                        result=assemble(verifier,ib,self.sampler,self.rejection_sampler.num_speculative_steps)
+                        if os.getenv('LIGHTHEAD_SPEC_TARGET_SHADOW')=='1':
+                            raw=verifier.materialize_rows()[:m]
+                            def actual_filter(native):
+                                actual=verifier.materialize_rows(filtered=True)[:m]
+                                return torch.where(verifier.certain[:m,None],actual,native)
+                            return native_verify(self,raw,ib,sample_hidden,state['counts'],shadow_agree=agree,
+                                result_override=result,filtered_override=actual_filter)
+                        return result,result.num_sampled,result.num_rejected
                     if logits is not None:
                         return native_verify(self,logits,ib,sample_hidden,state['counts'],shadow_agree=agree)
             elif reason is None:

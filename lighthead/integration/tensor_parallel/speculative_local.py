@@ -1,0 +1,189 @@
+"""TP2 stochastic local projection: row certificates and compact wire packets.
+
+Native union is restricted to unresolved rows. A small qualified local dense
+projection rescues failed rows before the collective. Every possible local
+top-k tie is retained, including for uneven physical vocabulary shards.
+"""
+import torch
+import triton as tr
+import triton.language as tl
+from .path import LocalPath
+from lighthead.bounds.screening.kernels import union_compact
+from lighthead.bounds.directed.kernels import native_rows
+from lighthead.core.metadata.kernels import pack_union
+from lighthead.native.lt_backend.row_fallback import _plan_rows
+
+
+@tr.jit
+def _pack_rows(Keys,Values,Eligible,Expected,Packet,Force,
+               N:tl.constexpr,START:tl.constexpr,VOCAB:tl.constexpr,
+               K:tl.constexpr,C:tl.constexpr,W:tl.constexpr,B:tl.constexpr,SCALAR:tl.constexpr=False):
+    row=tl.program_id(0)
+    # The output is preinitialized to status=0. Never overwrite a valid row
+    # with a subsequent Native rescue result (including eager warmup).
+    eligible=tl.load(Eligible)==1 if SCALAR else tl.load(Eligible+row)
+    forced=tl.full((),False,tl.int1) if Force is None else tl.load(Force)
+    if eligible&~forced&(tl.load(Packet+row*(W+1))==0):
+        i=tl.arange(0,B)
+        ids=tl.load(Keys+row*C+i,i<C,N).to(tl.int32)
+        f=tl.load(Values+row*C+i,i<C,-float('inf')).to(tl.float32)
+        native=f.to(tl.float16,fp_downcast_rounding='rtne')
+        valid=(i<C)&(ids>=0)&(ids<N)&(tl.abs(f)<float('inf'))&(native.to(tl.float32)==f)
+        pad=(i<C)&(ids==N)&(f==-float('inf'))
+        count=tl.sum(valid.to(tl.int32),0)
+        complete=(count>=K)&(tl.sum(((i<C)&~(valid|pad)).to(tl.int32),0)==0)
+        if Expected is not None:complete=complete&(count==tl.load(Expected+row))
+        if complete:
+            # Verify uniqueness independently of the rank-local list builder.
+            sorted_ids=tl.sort(tl.where(valid,ids,N),descending=False)
+            prev=tl.gather(sorted_ids,tl.maximum(i-1,0),axis=0)
+            duplicate=tl.sum(((i>0)&(sorted_ids<N)&(sorted_ids==prev)).to(tl.int32),0)>0
+            ranked=tl.sort(tl.where(valid,f,-float('inf')),descending=True)
+            kth=tl.max(tl.where(i==K-1,ranked,-float('inf')),0)
+            keep=valid&(f>=kth)
+            kept=tl.sum(keep.to(tl.int32),0)
+            if ~duplicate&(kept>=K)&(kept<=W):
+                # Sort only metadata, preserving raw FP16 bits (including -0).
+                bits=native.to(tl.int16,bitcast=True).to(tl.int64)&65535
+                payload=tl.where(keep,((ids.to(tl.int64)+START)<<16)|bits,(VOCAB<<16)|64512)
+                payload=tl.sort(payload,descending=False)
+                tl.store(Packet+row*(W+1)+1+i,payload,i<W)
+                tl.store(Packet+row*(W+1),1)
+
+
+@tr.jit
+def _finish_dense_packet(Indices,Logits,Finite,Rows,Count,Small,Packet,
+                         N:tl.constexpr,START:tl.constexpr,VOCAB:tl.constexpr,
+                         K:tl.constexpr,W:tl.constexpr,T:tl.constexpr,B:tl.constexpr):
+    slot=tl.program_id(0)
+    if tl.load(Small)&(slot<tl.load(Count))&tl.load(Finite+slot):
+        row=tl.load(Rows+slot)
+        # W+1 native topk values prove whether a cutoff tie would overflow.
+        i=tl.arange(0,B)
+        ids=tl.load(Indices+slot*T+i,i<T,N)
+        z=tl.load(Logits+slot*T+i,i<T,-float('inf'))
+        kth=tl.load(Logits+slot*T+K-1)
+        extra=tl.load(Logits+slot*T+W)
+        if (tl.abs(kth)<float('inf'))&(extra<kth):
+            keep=(i<W)&(ids>=0)&(ids<N)&(z>=kth)
+            bits=z.to(tl.float16).to(tl.int16,bitcast=True).to(tl.int64)&65535
+            payload=tl.where(keep,((ids.to(tl.int64)+START)<<16)|bits,(VOCAB<<16)|64512)
+            sorted_payload=tl.sort(payload,descending=False)
+            tl.store(Packet+row*(W+1)+1+i,sorted_payload,i<W)
+            tl.store(Packet+row*(W+1),1)
+
+
+@tr.jit
+def _plan_small(Packet,Force,Rows,Count,Small,Actual,M:tl.constexpr,W:tl.constexpr,Q:tl.constexpr,B:tl.constexpr):
+    i=tl.arange(0,B)
+    fail=(i<tl.load(Actual))&(tl.load(Packet+i*(W+1),i<M,1)!=1)
+    count=tl.sum(fail.to(tl.int32),0)
+    take=(count>0)&(count<=Q)&~tl.load(Force)
+    ids=tl.sort(tl.where(fail,i,M),descending=False)
+    tl.store(Rows+i,tl.where((ids<M)&take,ids,0).to(tl.int64),i<Q)
+    tl.store(Count,count)
+    tl.store(Small,take)
+
+
+class StochasticLocalPath(LocalPath):
+    """Only used by the TP2 stochastic target; ordinary TP and TP1 unchanged."""
+    def __init__(self,head,x,native,cap,seed_count,stock,policy,*,rank,
+                 seed_rows,spec_vocab_start,spec_vocab,rescue_q=0,direct=True):
+        self.rescue_q=int(rescue_q)
+        self.direct=bool(direct)
+        # Direct native-qualified point rescore matches TP1 performance
+        # mode; stricter interval policy uses the exact interval certificate.
+        self.enabled=torch.ones(1,device=x.device,dtype=torch.bool)
+        self.spec_actual_m=torch.full((),x.shape[0],device=x.device,dtype=torch.int32)
+        super().__init__(head,x,native,cap,seed_count,stock,policy,rank=rank,
+            dynamic=True,seed_rows=seed_rows,spec_vocab_start=spec_vocab_start,spec_vocab=spec_vocab)
+
+    def execute(self,if_body,warm=False):
+        h,x,m,n,c=self.head,self.x,self.m,self.n,self.cap
+        dev=x.device;w=self.spec_wire_cap;k=h.sample_k
+        s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,max_k=self.seed_count,
+            if_body=if_body,rowwise=True,seed_rows=self.seed_rows,
+            # Native seed values are used by the qualified direct projection.
+            seed_mode='native',prune_bounds=self.policy!='interval',actual_m=self.spec_actual_m)
+        self.state=s
+        inactive=torch.arange(m,device=dev)>=self.spec_actual_m
+        s['bad'].bitwise_or_(inactive.to(s['bad'].dtype))
+        row_bad=s['bad'].clone();self.bad=row_bad
+        packet=torch.zeros((m,w+1),device=dev,dtype=torch.int64)
+        self.y=packet
+        def emit(keys,values,eligible,expected,cap):
+            _pack_rows[(m,)](keys,values,eligible,expected,packet,self.force,
+                n,self.spec_vocab_start,self.spec_vocab,k,cap,w,tr.next_power_of_2(cap),
+                num_warps=4 if cap<=512 else 8)
+        if self.direct:
+            from lighthead.native.lt_backend.stochastic_direct import direct_pack as exact_pack
+            from lighthead.native.lt_backend.direct_rescore import direct_pack_qualified
+            dc=min(512,max(128,self.seed_count)) if self.policy=='interval' else max(128,self.seed_count)
+            dc=max(w,min(c,dc))
+            keys=torch.empty((m,dc),device=dev,dtype=torch.int32)
+            raw=torch.empty((m,dc),device=dev,dtype=x.dtype)
+            bad=torch.empty_like(row_bad);emitted=torch.empty_like(row_bad)
+            fn=exact_pack if self.policy=='interval' else direct_pack_qualified
+            if self.policy=='interval':
+                topk=torch.full((m,),k,device=dev,dtype=torch.int32)
+                fn(self,s,if_body,keys,raw,bad,dc,emitted_count=emitted,top_k=topk)
+            else:fn(self,s,if_body,keys,raw,bad,dc,emitted_count=emitted)
+            emit(keys,raw,bad==0,emitted,dc)
+        # Exclude already certified rows from all cross-query union work.
+        row_bad.bitwise_or_((packet[:,0]==1).to(row_bad.dtype))
+        ids=torch.empty(c,device=dev,dtype=torch.int32)
+        ct=torch.zeros(1,device=dev,dtype=torch.int32)
+        ub=torch.zeros_like(ct)
+        self.packed_count=ct
+        mb=tr.next_power_of_2(m);tile=min(64,4096//mb) if m>16 else 256
+        grid=(tr.cdiv(n,tile),)
+        def compact(rows,group):
+            union_compact[grid](s['mask'],ids,ct,ub,n,m,mb,c,tile,rows,group,num_warps=4)
+        def rescore(rows,group):
+            z=h.native_linear(x,self.gather(ids,ct,c,ub))
+            if self.policy=='interval':
+                native_rows[(c,m)](x,h.w,h.wn,s['hn'],ids,ct,s['mask'],z,
+                    row_bad,row_bad,row_bad,n,self.d,c,h.acc,tr.next_power_of_2(self.d),
+                    False,True,True,rows,group,num_warps=4,enable_fp_fusion=False)
+            keys=torch.empty((m,c),device=dev,dtype=torch.int32)
+            val=torch.empty((m,c),device=dev,dtype=torch.float32)
+            pack_union[(tr.cdiv(c,128),m)](ids,ct,z,s['mask'],keys,val,row_bad,n,c,c,128,
+                ROW_BAD=True,Rows=rows,GROUP=group,num_warps=4)
+            good=(rows==group)&(row_bad==0)&(ub[0]==0)&(ct[0]>0)&(ct[0]<=c)
+            emit(keys,val,good,s['counts'],c)
+        # Skip the vocabulary-wide union scan itself when all rows are direct.
+        need=(row_bad==0).any()&~self.force
+        if_body(need,lambda:compact(row_bad,0))
+        flag=torch.empty(1,device=dev,dtype=torch.bool)
+        groups=torch.empty(m,device=dev,dtype=torch.int32)
+        recover=torch.empty(2,device=dev,dtype=torch.bool)
+        _plan_rows[(1,)](ct,s['counts'],row_bad,ub,self.force,self.enabled,
+            flag,groups,recover,m,mb,n,(c,),num_warps=1)
+        if_body(flag[0],lambda:rescore(row_bad,0))
+        for group in range(2):
+            def retry(group=group):
+                ct.zero_();ub.zero_()
+                compact(groups,group)
+                rescore(groups,group)
+            if_body(recover[group],retry)
+        # Only failed rows are projected at a startup-qualified local M=Q.
+        # If Q is inadequate or unsupported, leave sentinel(s) for the common
+        # distributed native fallback; no unqualified smaller GEMM.
+        q=self.rescue_q
+        if q and n>w:
+            rows=torch.empty(q,device=dev,dtype=torch.int64)
+            count=torch.empty((),device=dev,dtype=torch.int32)
+            small=torch.empty((),device=dev,dtype=torch.bool)
+            _plan_small[(1,)](packet,self.force,rows,count,small,self.spec_actual_m,m,w,q,mb,num_warps=1)
+            def dense():
+                z=self.stock(x.index_select(0,rows))[:,:n]
+                good=torch.isfinite(z).all(1)
+                vals,idx=z.topk(w+1,dim=1)
+                _finish_dense_packet[(q,)](idx,vals,good,rows,count,small,packet,n,
+                    self.spec_vocab_start,self.spec_vocab,k,w,w+1,tr.next_power_of_2(w+1),num_warps=4)
+            if_body(small,dense)
+        good=((packet[:,0]==1)|inactive).all()&~self.force
+        self.route.copy_(good.to(torch.int32))
+        self.used_capacity.zero_()
+        self.stats[0].add_(1);self.stats[1].add_(good.to(torch.int64));self.stats[2].add_(ct.reshape(()).to(torch.int64))
+        return packet

@@ -39,6 +39,8 @@ def parser():
     p.add_argument("--num-speculative-tokens", type=int, default=3)
     p.add_argument("--spec-shadow", action="store_true",
                    help="Untimed LightHead-only same-state speculative target audit, not a throughput benchmark")
+    p.add_argument("--spec-timing", action="store_true", help="TP2 speculation substage timing during an untimed --spec-shadow audit")
+    p.add_argument("--tp2-spec-legacy", action="store_true", help="Ablate TP2 row-local head and compact verifier (use Native union/packet sampler)")
     p.add_argument("--num-prompts", type=int, default=128)
     p.add_argument("--output-len", type=int, default=256)
     p.add_argument("--input-dataset", type=Path, default=Path("spec_bench.jsonl"))
@@ -75,6 +77,10 @@ def validate(a):
         raise ValueError(f"dataset missing: {a.input_dataset} (run scripts/prepare_bench.py or recreate compose)")
     if a.spec_shadow and (not a.draft_model or a.reuse_stock):
         raise ValueError("--spec-shadow needs --draft-model and does not reuse Stock")
+    if a.spec_timing and (not a.spec_shadow or a.tp!=2):
+        raise ValueError("--spec-timing requires TP2 --spec-shadow")
+    if a.tp2_spec_legacy and (not a.draft_model or a.tp!=2):
+        raise ValueError("--tp2-spec-legacy requires TP2 speculative decoding")
     if a.draft_model:
         if a.num_speculative_tokens<1:
             raise ValueError("positive speculative token count required")
@@ -139,6 +145,8 @@ def server_env(a, mode, witness_dir=None, base=None):
             env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 else "0",
                        LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
             if a.spec_shadow:env["LIGHTHEAD_SPEC_TARGET_SHADOW"]="1"
+            if a.spec_timing:env["LIGHTHEAD_TP2_SPEC_TIMING"]="1"
+            if a.tp2_spec_legacy:env["LIGHTHEAD_TP2_SPEC_FAST"]="0"
         elif a.tp==2:
             # Global threshold is a diagnostic-only mode. Use live serving mode.
             env.update(LIGHTHEAD_TP2_QUERY_FALLBACK="1",LIGHTHEAD_TP2_QUERY_MODE="direct_fused")
@@ -391,7 +399,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
@@ -429,6 +437,10 @@ def run(a):
                      checked_rows=max((int(x[2] or 0) for x in events),default=0),
                      mismatched_steps=max((int(x[1]) for x in events),default=0),
                      speculative_evidence=speculative_evidence(log,a.tp))
+        if a.tp==2:
+            for key in ("compact_rows","sampler_rescue_rows","native_packet_rows"):
+                counts=re.findall(r"speculative target_sampling shadow checked=[^\n]*? "+key+r"=(\d+)",log)
+                outcome[key]=max(map(int,counts),default=0)
         outcome["passed"]=outcome["checked_steps"]>0 and outcome["mismatched_steps"]==0
         write(root/"shadow_accuracy.json",outcome)
         manifest.update(complete=True,shadow_accuracy=outcome)

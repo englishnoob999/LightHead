@@ -97,14 +97,20 @@ python scripts/benchmark_serving.py \
 
 TP2 EAGLE3 uses the finite-top-k sharded stochastic target path with the
 native vLLM draft head. Each rank sends certified local top-k values and
-cutoff ties; vLLM still runs the standard rejection sampler on original
-vocabulary IDs. Any unsafe packet triggers the original full native projection
-on both ranks. Neither arm changes the target to greedy. A compatible vLLM
+cutoff ties. Qualified shapes reuse the TP1 compact verifier and native RNG,
+with row-local Native head/sampler rescue and original-vocabulary fallback.
+An incomplete head packet after rescue triggers the original full native
+projection on both ranks. Neither arm changes the target to greedy. A compatible vLLM
 draft/target TP configuration is required. The TP2 target route is experimental
 and must pass GPU same-state shadow checks before reporting exact agreement.
 Use the same command with `--spec-shadow --concurrency 32 --num-prompts 32
 --output-len 128` and a new output directory for an untimed LightHead-only
-audit. Inspect `shadow_accuracy.json`; it is excluded from throughput tables. The summary records the observed target/draft replay evidence
+audit. Inspect `shadow_accuracy.json`, including `compact_rows`,
+`sampler_rescue_rows` and `native_packet_rows` for TP2. Add `--spec-timing`
+to that diagnostic run for local head, packet gather and verifier timings
+(`grep 'TP2 spec timing' <run>/lighthead/server.log`). The timed benchmark
+does not enable this instrumentation. Use `--tp2-spec-legacy` to ablate
+row-local and compact verification. The audit is excluded from throughput tables. The summary records the observed target/draft replay evidence
 separately from startup qualification; these are run-level observations,
 not a per-concurrency fast-path fraction. Use `--num-speculative-tokens` to
 change the proposal count and `--repeats 3` for final reporting. Keep Spec

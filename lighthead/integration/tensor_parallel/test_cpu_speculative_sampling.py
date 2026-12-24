@@ -10,7 +10,7 @@ try:
 except ImportError:
     torch=None
 
-from .speculative_sampling import pack_candidates,merge_candidates,DistributedStochasticProjection
+from .speculative_sampling import pack_candidates,merge_candidates,DistributedStochasticProjection,DistributedCompactOutput
 
 
 class TopKUnionProof(unittest.TestCase):
@@ -91,6 +91,51 @@ class StochasticPackets(unittest.TestCase):
         self.assertTrue((gather.call_args.args[0]==-1).all())
         self.assertEqual(projection.counts['spec_sampling_accelerated_rows'],3)
         self.assertEqual(projection.counts['spec_sampling_fallback_rows'],3)
+
+
+    def test_compact_result_and_native_routing(self):
+        reference,packets=self.packets('cpu')
+        x=torch.zeros((3,8),dtype=torch.float16)
+        path=NS(x=x,m=3,rank=1,spec_wire_cap=4,run=Mock(return_value=packets[0]))
+        gather=Mock(side_effect=lambda p,**kw:torch.cat((p,packets[1]),1))
+        v=NS(replay=Mock(side_effect=[(1,2,1),(2,0,0),(0,0,0)]))
+        count=Counter()
+        proj=DistributedStochasticProjection({3:path},None,count,gather,10,6,2,NS(draft_logits=None),2,
+            verifiers={3:v},compact_dispatch={3})
+        out=proj.project(x,runner=NS(),batch=NS())
+        self.assertIsInstance(out,DistributedCompactOutput)
+        self.assertIs(out.verifier,v)
+        self.check_support(reference,proj.project(x,runner=NS(),batch=NS()),2)
+        self.assertIsNone(proj.project(x,runner=NS(),batch=NS()))
+        self.assertEqual(count['spec_sampling_compact_rows'],2)
+        self.assertEqual(count['spec_sampling_sampler_rescue_rows'],1)
+        self.assertEqual(count['spec_sampling_native_rows'],3)
+        self.assertEqual(count['spec_sampling_fallback_rows'],3)
+        self.assertEqual(count['spec_sampling_attempted_rows'],9)
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(),'requires CUDA')
+    def test_cuda_fused_packer_and_compact_verifier(self):
+        try:
+            from .speculative_compact import PacketVerifier
+        except ImportError as exc:self.skipTest(str(exc))
+        dev='cuda';m=8;n=1024;stride=n//2;k=20;w=64
+        gen=torch.Generator(device=dev).manual_seed(12701)
+        # Unique FP16 scores, shuffled per row across both ranks. Avoid
+        # depending on an unrecognized backend's cutoff tie policy.
+        rank_order=torch.rand((m,n),device=dev,generator=gen).argsort(dim=1)
+        reference=(rank_order.float()/64-8).half()
+        keys=torch.arange(stride,device=dev,dtype=torch.int32)[None,:].expand(m,-1).contiguous()
+        route=torch.ones((),device=dev,dtype=torch.int32)
+        packets=[pack_candidates(keys,reference[:,r*stride:(r+1)*stride].contiguous().float(),
+                                  route,stride,r*stride,n,k,w) for r in (0,1)]
+        packet=torch.cat(packets,1)
+        self.check_support(reference,merge_candidates(packet,n,stride,2,k,w),k)
+        v=PacketVerifier(m,n,stride,2,k,w,reference.device,False)
+        self.assertTrue(v.qualify(packet,reference))
+        # Corrupt one sender on a single row; compact cannot claim the step.
+        broken=packet.clone();broken[0,w+1].zero_()
+        v.stage_packet(broken);v.graph.replay()
+        self.assertEqual(v.read[0].item(),0)
 
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(),'requires CUDA')
     def test_cuda_graph_packet_and_replay(self):

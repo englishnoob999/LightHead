@@ -6,6 +6,7 @@ logit, including all cutoff ties. The native rejection sampler still receives
 original vocabulary indices, temperatures, and RNG metadata. No probabilistic
 draft or unbounded top-k is admitted here.
 """
+from typing import NamedTuple
 from lighthead.integration.shape_policy import dispatch_shapes
 from lighthead.integration.vllm.speculative import qualify_speculative_dispatch, stage_speculative_input
 
@@ -17,6 +18,14 @@ def pack_candidates(keys, values, route, local_n, start, vocab, k, wire_cap):
         raise ValueError('invalid speculative packet geometry')
     if not 0<=start<start+local_n<=vocab<2**31:
         raise ValueError('invalid speculative vocabulary shard')
+    if keys.is_cuda and keys.shape[1]<=512:
+        import triton as tr
+        from .speculative_local import _pack_rows
+        m,c=keys.shape
+        packet=torch.zeros((m,wire_cap+1),device=keys.device,dtype=torch.int64)
+        _pack_rows[(m,)](keys,values,route,None,packet,None,local_n,start,vocab,
+            k,c,wire_cap,tr.next_power_of_2(c),SCALAR=True,num_warps=4 if c<=512 else 8)
+        return packet
     # Local candidate scores were produced by the qualified native 16-bit
     # projection. Reject any value that cannot be represented faithfully.
     native=values.to(torch.float16)
@@ -77,7 +86,7 @@ def merge_candidates(packet, vocab, stride, tp, k, wire_cap):
 
 
 def qualify_distributed_padding_sampling(paths, stock, full_projection, gather, agree,
-                                          vocab, stride, tp, k, *, padding=False):
+                                          vocab, stride, tp, k, *, padding=False, verifiers=None, compact_dispatch=None):
     """Qualify actual-M local support and global filter, with collective votes."""
     import torch
     from lighthead.native.lt_backend.spec_sampling import topk_equivalent,validate_sampling_projection
@@ -87,6 +96,7 @@ def qualify_distributed_padding_sampling(paths, stock, full_projection, gather, 
         for scale in (.125,1.):
             real=torch.randn((rows,path.d),device=dev,dtype=path.x.dtype,generator=gen)*scale
             stage_speculative_input(path.x,real)
+            if hasattr(path,"spec_actual_m"):path.spec_actual_m.fill_(rows)
             local=stock(real)[:,:path.n].contiguous()
             padded=stock(path.x)[:rows,:path.n].contiguous()
             reference=full_projection(real)
@@ -95,33 +105,58 @@ def qualify_distributed_padding_sampling(paths, stock, full_projection, gather, 
             full_ok=topk_equivalent(reference,full_padded,k)
             if agree(local_ok and full_ok,dev)!=tp:return False
             path.graph.replay()
-            merged=merge_candidates(gather(path.y[:rows],dim=-1),vocab,stride,tp,k,path.spec_wire_cap)
+            packet=gather(path.y[:rows],dim=-1)
+            merged=merge_candidates(packet,vocab,stride,tp,k,path.spec_wire_cap)
             # A common fallback is safe; a successful packet must preserve the
             # actual-M native support and installed filter on every rank.
             ok=merged is None or validate_sampling_projection(reference,merged,k,support_only=True)
             if agree(ok,dev)!=tp:return False
+            if verifiers is not None and path.m in verifiers and compact_dispatch is not None and rows in compact_dispatch:
+                verifier=verifiers[path.m]
+                try:ready=merged is not None and verifier.qualify(packet,reference)
+                except Exception as exc:
+                    ready=False
+                    print(f"[LightHead] TP2 speculative compact padding M={rows} unavailable: {exc}",flush=True)
+                if agree(ready,dev)!=tp:
+                    compact_dispatch.discard(rows)
         return True
     plan=qualify_speculative_dispatch(paths,padding=padding,probe=probe)
     if padding:
-        for path in paths.values():path.stats.zero_()
+        for path in paths.values():
+            path.stats.zero_()
+            if hasattr(path,"spec_actual_m"):path.spec_actual_m.fill_(path.m)
     return plan
 
 
+class DistributedCompactOutput(NamedTuple):
+    verifier: object
+    rows: int
+    packet: object
+
+
 class DistributedStochasticProjection:
-    def __init__(self,paths,scratch,counts,gather,vocab,padded_shard,tp,speculator,k,*,dispatch=None):
+    def __init__(self,paths,scratch,counts,gather,vocab,padded_shard,tp,speculator,k,*,dispatch=None,verifiers=None,compact_dispatch=None,timing=False):
         self.paths=paths;self.scratch=scratch;self.counts=counts;self.gather=gather
         self.vocab=vocab;self.padded_shard=padded_shard;self.tp=tp;self.speculator=speculator
         self.sampling_k=k
+        self.verifiers=verifiers or {}
+        self.compact_dispatch=set(compact_dispatch or ())
+        self.timing=timing
         self.dispatch=dispatch_shapes(paths) if dispatch is None else dispatch
 
-    def project(self,hidden_states,*,rows=None):
+    def project(self,hidden_states,*,rows=None,runner=None,batch=None):
         import torch
         rows=hidden_states.shape[0] if rows is None else rows
         path=self.paths[self.dispatch[rows]]
+        sample_timing=self.timing and path.rank==0 and self.counts['spec_sampling_attempted_steps']%32==0
+        if sample_timing:
+            events=[torch.cuda.Event(enable_timing=True) for _ in range(4)]
+            events[0].record()
         if (hidden_states is not None and getattr(self.speculator,'draft_logits',None) is None and
                 hidden_states.shape[1:]==path.x.shape[1:] and 0<rows<=path.m and
                 hidden_states.dtype==path.x.dtype and hidden_states.device==path.x.device and
                 (self.scratch is None or self.scratch.admits(torch.cuda.current_stream(path.x.device)))):
+            if hasattr(path,"spec_actual_m"):path.spec_actual_m.fill_(rows)
             if rows==path.m:packet=path.run(hidden_states)
             else:
                 stage_speculative_input(path.x,hidden_states)
@@ -132,21 +167,49 @@ class DistributedStochasticProjection:
             packet=path.x.new_full((rows,path.spec_wire_cap+1),-1,dtype=torch.int64)
         self.counts['spec_sampling_attempted_steps']+=1
         self.counts['spec_sampling_attempted_rows']+=rows
-        merged=merge_candidates(self.gather(packet,dim=-1),self.vocab,self.padded_shard,self.tp,
-                                self.sampling_k,path.spec_wire_cap)
+        if sample_timing:events[1].record()
+        gathered=self.gather(packet,dim=-1)
+        if sample_timing:events[2].record()
+        verifier=self.verifiers.get(path.m) if rows in self.compact_dispatch else None
+        status=2
+        if verifier is not None and hidden_states is not None and runner is not None:
+            status,direct,rescue=verifier.replay(gathered,runner,batch)
+        if status==1:
+            merged=DistributedCompactOutput(verifier,rows,gathered)
+            self.counts['spec_sampling_compact_rows']+=direct
+            self.counts['spec_sampling_sampler_rescue_rows']+=rescue
+        elif status==0:
+            merged=None
+        else:
+            merged=merge_candidates(gathered,self.vocab,self.padded_shard,self.tp,
+                                    self.sampling_k,path.spec_wire_cap)
+            if merged is not None:self.counts['spec_sampling_native_rows']+=rows
+        if sample_timing:
+            events[3].record();events[3].synchronize()
+            local,gather_us,verify=(a.elapsed_time(b)*1000 for a,b in zip(events,events[1:]))
+            print(f'[LightHead] TP2 spec timing M={rows} Q={path.m} local_us={local:.1f} gather_us={gather_us:.1f} packet_verify_us={verify:.1f} status={status}',flush=True)
         if merged is None:
             self.counts['spec_sampling_fallback_steps']+=1
             self.counts['spec_sampling_fallback_rows']+=rows
             if self.counts['spec_sampling_fallback_steps']==1 and path.rank==0:
                 print(f'[LightHead] TP{self.tp} speculative target_sampling collective fallback M={path.m}',flush=True)
+            self.report(path,rows)
             return None
         self.counts['spec_sampling_accelerated_steps']+=1
         self.counts['spec_sampling_accelerated_rows']+=rows
         steps=self.counts['spec_sampling_accelerated_steps']
         if rows!=path.m:
             self.counts[f'spec_sampling_padded_m{rows}_q{path.m}']+=1
-        if path.rank==0 and (steps==1 or steps%128==0):
+        if path.rank==0 and steps==1:
             print(f'[LightHead] TP{self.tp} speculative target_sampling accelerated M={path.m}; '
                   f'rows={self.counts["spec_sampling_accelerated_rows"]}/'
                   f'{self.counts["spec_sampling_attempted_rows"]}',flush=True)
+        self.report(path,rows)
         return merged
+
+    def report(self,path,rows):
+        c=self.counts;steps=c['spec_sampling_attempted_steps']
+        if path.rank==0 and (steps==1 or steps%64==0):
+            print(f'[LightHead] TP{self.tp} spec routes M={rows} steps={steps} attempted={c["spec_sampling_attempted_rows"]} '
+                  f'compact={c["spec_sampling_compact_rows"]} sampler_rescue={c["spec_sampling_sampler_rescue_rows"]} '
+                  f'native_packet={c["spec_sampling_native_rows"]} stock={c["spec_sampling_fallback_rows"]}',flush=True)

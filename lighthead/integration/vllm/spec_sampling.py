@@ -98,11 +98,12 @@ def stochastic_verification_issue(runner,sampler,batch,grammar_output,rows,paths
         dispatch=dispatch,sampling_k=max_k)
 
 
-def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=None):
+def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=None,result_override=None,filtered_override=None):
     # Compact one-hot verifier reuses native RNG; legacy paths call native directly.
     reject=runner.rejection_sampler
     compact=isinstance(logits,CompactTargetOutput)
-    result=compact_result(runner,batch,logits) if compact else reject(logits,batch,runner.speculator.draft_logits)
+    result=(result_override if result_override is not None else
+            compact_result(runner,batch,logits) if compact else reject(logits,batch,runner.speculator.draft_logits))
     if os.getenv('LIGHTHEAD_SPEC_TARGET_SHADOW')=='1':
         compact_output=logits if compact else None
         if compact:
@@ -120,6 +121,7 @@ def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=Non
         args=(batch.expanded_idx_mapping,batch.idx_mapping,batch.idx_mapping_np,pos,
               draft,batch.expanded_local_pos,batch.seq_lens_cpu_upper_bound.numpy())
         f1=s.apply_sampling_params(logits,*args)
+        if filtered_override is not None:f1=filtered_override(f1)
         f2=s.apply_sampling_params(stock,*args)
         if compact:f1=materialize_filtered(compact_output.path,f1.float())
         same_distribution=torch.equal(f1,f2)
@@ -140,7 +142,8 @@ def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=Non
             bad_key='spec_sampling_shadow_mismatch'
             counts[bad_key]=counts.get(bad_key,0)+int(not matched)
             if shadow_agree is not None or counts[key]==1 or counts[key]%128==0 or not matched:
-                print(f'[LightHead] speculative target_sampling shadow checked={counts[key]} mismatch={counts[bad_key]} rows={counts[row_key]} distribution={same_distribution} tokens={same_tokens} consensus={matched}',flush=True)
+                extra=(f' compact_rows={counts.get("spec_sampling_compact_rows",0)} sampler_rescue_rows={counts.get("spec_sampling_sampler_rescue_rows",0)} native_packet_rows={counts.get("spec_sampling_native_rows",0)}' if shadow_agree is not None else '')
+                print(f'[LightHead] speculative target_sampling shadow checked={counts[key]} mismatch={counts[bad_key]} rows={counts[row_key]} distribution={same_distribution} tokens={same_tokens} consensus={matched}'+extra,flush=True)
         if not matched:
             result=reference
     return result,result.num_sampled,result.num_rejected
