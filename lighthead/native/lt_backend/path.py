@@ -49,13 +49,14 @@ def account(Route,Used,Count,Routes,Selected,Fast,CandidateSum,CandidateMax,CAPS
 
 
 class DynamicCapacityPath(ProgressiveSamplingPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False,direct_exact=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,padding=False,profile=False,compact_memory=False,skip_padding_rows=False,query_rescue=False,prune_bounds=False,direct_fused=False,direct_exact=False,direct_token=False):
         self.policy=policy;self.layout=layout
         if enabled is not None and not set(enabled).issubset(caps):raise ValueError('unknown enabled capacity')
         self.active_caps=sorted(set(caps if enabled is None else enabled))
         if not self.active_caps:raise ValueError('no enabled capacity')
         self.direct_fused=bool(direct_fused)
-        self.direct_exact=bool(direct_exact)
+        self.direct_token=bool(direct_token)
+        self.direct_exact=bool(direct_exact or direct_token)
         if self.direct_exact and (self.direct_fused or len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16 or getattr(head,'softcap',None) is not None):
             raise ValueError('exact direct requires one qualified FP16 ordinary capacity without softcap')
         if self.direct_fused and (len(self.active_caps)!=1 or policy!='qualified' or x.dtype!=torch.float16):
@@ -216,6 +217,10 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
                 samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,profile=profile,compact_dense=self.compact_memory,query=query)
             else:
                 samp.execute(self._keys[c],vals,head_good,self.y,stock_logits,if_body,transform_full=softcap.transform,profile=profile,compact_dense=self.compact_memory,query=query)
+            samp.restore_direct_tokens()
+            if self.direct_token:
+                from .ordinary_direct import account_token_routes
+                account_token_routes(self)
             self.account_route(samp,uc)
             if profile:profile.mark('graph_end')
             return samp.token

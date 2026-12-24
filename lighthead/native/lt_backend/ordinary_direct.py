@@ -48,13 +48,17 @@ def _merge_native(Ids,Count,V,Mask,Pending,Expected,Keys,Values,Bad,
 
 @tr.jit
 def _account(DirectBad,Active,Good,Stats,ActualM,M:tl.constexpr,B:tl.constexpr,
-             STRIDE:tl.constexpr):
+             STRIDE:tl.constexpr,DrawRoute=None):
     r=tl.arange(0,B)
     active=tl.load(Active+r,r<M,False)
     direct=tl.load(DirectBad+r,r<M,1)==0
     offset=tl.load(ActualM)*STRIDE if ActualM is not None else 0
     if tl.load(Good):
-        tl.atomic_add(Stats+offset+7,tl.sum((active&direct).to(tl.int64),0),sem='relaxed')
+        used=tl.full((),True,tl.int1)
+        if DrawRoute is not None:
+            route=tl.load(DrawRoute)
+            used=(route==0)|(route==1)|(route==5)
+        tl.atomic_add(Stats+offset+7,tl.sum((active&direct&used).to(tl.int64),0),sem='relaxed')
         tl.atomic_add(Stats+offset+8,tl.sum((active&~direct).to(tl.int64),0),sem='relaxed')
 
 
@@ -78,17 +82,26 @@ def execute_exact_direct(path,state,bad,if_body):
     expected=state['terminal']+s
     screen_bad=torch.where(active,bad.reshape(1).expand(m),1).contiguous()
     rows={**state,'bad':screen_bad,'counts':expected}
-    direct_keys=torch.empty((m,dc),device=dev,dtype=torch.int32)
-    direct_values=torch.empty((m,dc),device=dev,dtype=x.dtype)
-    direct_bad=torch.empty_like(screen_bad)
-    emitted=torch.empty_like(expected)
     from .seed_policy import resolve_seed_mode
     directed=resolve_seed_mode(getattr(h,'performance_seed_mode','native'),m)=='directed'
-    direct_pack(path,rows,if_body,direct_keys,direct_values,direct_bad,dc,
-                emitted_count=emitted,top_k=path.sampler.K,reuse_seed_bounds=directed)
+    token_only=getattr(path,'direct_token',False)
+    if token_only:
+        from .stochastic_token import direct_tokens
+        done,tokens=direct_tokens(path,rows,if_body,dc,reuse_seed_bounds=directed)
+        direct_bad=(~done).to(torch.int32)
+        # Completed rows deliberately have no logit packet. Only unresolved
+        # rows may enter the conventional compact sampler or Native union.
+        keys.fill_(n);values.fill_(-torch.inf)
+    else:
+        direct_keys=torch.empty((m,dc),device=dev,dtype=torch.int32)
+        direct_values=torch.empty((m,dc),device=dev,dtype=x.dtype)
+        direct_bad=torch.empty_like(screen_bad)
+        emitted=torch.empty_like(expected)
+        direct_pack(path,rows,if_body,direct_keys,direct_values,direct_bad,dc,
+                    emitted_count=emitted,top_k=path.sampler.K,reuse_seed_bounds=directed)
+        _install[(m,)](direct_keys,direct_values,direct_bad,keys,values,n,c,dc,
+                       tr.next_power_of_2(c),num_warps=4)
     pending=active&(direct_bad!=0)
-    _install[(m,)](direct_keys,direct_values,direct_bad,keys,values,n,c,dc,
-                   tr.next_power_of_2(c),num_warps=4)
     eligible=(bad[0]==0)&~path.force&path.enabled[0]
     needs_rescue=pending.any()&eligible
     ui=torch.empty(c,device=dev,dtype=torch.int32)
@@ -112,10 +125,28 @@ def execute_exact_direct(path,state,bad,if_body):
     if_body(rescue_ok,native)
     good=eligible&(~needs_rescue|(rescue_ok&(union_bad[0]==0)))
     if hasattr(path,'stats_buffer'):
-        _account[(1,)](direct_bad,active,good,path.stats_buffer,path.stats_m,m,
-                       tr.next_power_of_2(m),path.stats_width,num_warps=1)
+        if token_only:
+            # Final direct-use accounting waits for sampler rescue/fallback.
+            path.direct_stats=(direct_bad,active,good)
+        else:
+            _account[(1,)](direct_bad,active,good,path.stats_buffer,path.stats_m,m,
+                           tr.next_power_of_2(m),path.stats_width,num_warps=1)
     path.route.copy_(good.to(torch.int32))
     path.used_capacity[0].copy_(torch.where(good,c,0))
     path.packed_ids=ui
-    path.packed_count=torch.maximum(uc,emitted.max().reshape(1))
+    if token_only:
+        # An invalid union forces the original Stock batch, including any
+        # previously certified row. Never treat a stale certificate as live.
+        path.sampler.direct_done=done&active&good
+        path.sampler.direct_tokens=tokens
+        path.packed_count=uc
+    else:
+        path.packed_count=torch.maximum(uc,emitted.max().reshape(1))
     return path.packed_count
+
+
+def account_token_routes(path):
+    """Count only certified tokens actually returned, not later Stock draws."""
+    direct_bad,active,good=path.direct_stats
+    _account[(1,)](direct_bad,active,good,path.stats_buffer,path.stats_m,path.m,
+                   tr.next_power_of_2(path.m),path.stats_width,path.sampler.route,num_warps=1)

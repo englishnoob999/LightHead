@@ -43,6 +43,7 @@ class BatchSampler:
         check_native()
         if not (1<=topk<=cap<=4096 and 0<p<=1 and temp>0):raise ValueError('unsupported sampling parameters')
         self.actual_m=None
+        self.direct_done=None;self.direct_tokens=None
         self.candidate_query_rescue=bool(dynamic and os.getenv("LIGHTHEAD_SERVING_CANDIDATE_RESCUE","1")!="0")
         self.m=m;self.n=n;self.cap=cap;self.p=fp32(p);self.temp=fp32(temp);self.k=topk;self.fp64=fp64;self.dynamic=dynamic
         qualify_temperature(self.temp,cap,device,dtype)
@@ -69,11 +70,19 @@ class BatchSampler:
         if self.dynamic or self.temp!=1.:apply_temperature(self.scaled,self.mapping,self.temperature)
         b=tr.next_power_of_2(self.cap)
         if self.dynamic:
-            certify_rows[(self.m,)](self.scaled,keys,head_good,self.force,self.threshold,self.good,self.reason,self.cap,self.n,self.k,self.p,fp32(1.-self.p),b,self.K,self.P,True,ActualM=self.actual_m,num_warps=4,enable_fp_fusion=False)
-            sample_rows[(self.m,)](self.scaled,keys,self.threshold,self.good,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,self.temperature,True,ActualM=self.actual_m,num_warps=4)
+            certify_rows[(self.m,)](self.scaled,keys,head_good,self.force,self.threshold,self.good,self.reason,self.cap,self.n,self.k,self.p,fp32(1.-self.p),b,self.K,self.P,True,ActualM=self.actual_m,DirectDone=self.direct_done,num_warps=4,enable_fp_fusion=False)
+            sample_rows[(self.m,)](self.scaled,keys,self.threshold,self.good,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,self.temperature,True,ActualM=self.actual_m,DirectDone=self.direct_done,num_warps=4)
         else:
-            certify_rows[(self.m,)](self.scaled,keys,head_good,self.force,self.threshold,self.good,self.reason,self.cap,self.n,self.k,self.p,fp32(1.-self.p),b,ActualM=self.actual_m,num_warps=4,enable_fp_fusion=False)
-            sample_rows[(self.m,)](self.scaled,keys,self.threshold,self.good,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,ActualM=self.actual_m,num_warps=4)
+            certify_rows[(self.m,)](self.scaled,keys,head_good,self.force,self.threshold,self.good,self.reason,self.cap,self.n,self.k,self.p,fp32(1.-self.p),b,ActualM=self.actual_m,DirectDone=self.direct_done,num_warps=4,enable_fp_fusion=False)
+            sample_rows[(self.m,)](self.scaled,keys,self.threshold,self.good,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,ActualM=self.actual_m,DirectDone=self.direct_done,num_warps=4)
+    def restore_direct_tokens(self):
+        # On a full-Stock route keep the Stock result untouched. Candidate
+        # rescue may run on the internal dummy rows, so restore independently
+        # proven tokens only on successful compact/candidate rescue routes.
+        if self.direct_done is not None:
+            k.restore_direct_tokens[(1,)](self.direct_done,self.direct_tokens,self.token,
+                self.route,self.m,tr.next_power_of_2(self.m),num_warps=1)
+
     def enable_query_rescue(self,q,dtype):
         # One bounded child graph, not M per-row CUDA graphs. Both dense
         # routes are mutually exclusive, so reuse the prefix of filtered scratch.
@@ -187,6 +196,8 @@ class BatchSampler:
             # Native filtering must see a finite logit even on ignored rows.
             # The compact keys remain invalid so split-tie accounting stays neutral.
             k.dummy_finite[(self.m,)](self.filtered,self.actual_m,self.n,num_warps=1)
+        if self.direct_done is not None:
+            k.dummy_direct_rows[(self.m,)](self.filtered,self.direct_done,self.n,num_warps=1)
         self.native(self.filtered,already_scaled=True)
         vs,perm=self.scaled.sort(dim=1);ids=keys.gather(1,perm).long();valid=(ids>=0)&(ids<self.n)
         kept=torch.isfinite(self.filtered.gather(1,ids.clamp(0,self.n-1)))&valid

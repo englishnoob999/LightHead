@@ -40,7 +40,8 @@ def stats_views(p,m):
 def route_metric(i,p=None):
     # Dynamic candidate-only rescue and diagnostic dense query rescue use
     # distinct row counters; both retain the same route=5 step accounting.
-    if i in (7,8):return ('exact_direct_head_rows','exact_native_union_rows')[i-7]
+    if i==7:return 'exact_direct_token_rows' if getattr(p,'direct_token',False) else 'exact_direct_head_rows'
+    if i==8:return 'exact_native_union_rows'
     if i==6:
         sampler=getattr(p,'sampler',None)
         return 'query_candidate_rows' if getattr(sampler,'candidate_query_rescue',False) else 'query_dense_rows'
@@ -517,9 +518,10 @@ def install(runtime_config):
                 if skip_padding_rows and m>1 and m-1 not in paths:path_options['skip_padding_rows']=True
             if direct_fused and not greedy_logits:path_options['direct_fused']=True
             from lighthead.integration.defaults import exact_direct_shape
-            if mode=='speed' and not greedy_logits and role is None and exact_direct_shape(rescore_mode,m,
+            if mode=='speed' and not full_audit and not candidate_oracle and not greedy_logits and role is None and exact_direct_shape(rescore_mode,m,
                     fp16=w.dtype==torch.float16,softcap=softcap is not None,signature_fallback=q.get('signature_policy')=='bitwise_fallback'):
                 path_options['direct_exact']=True
+                path_options['direct_token']=rescore_mode!='direct_exact'
             if spec_sampling and m>1 and os.getenv('LIGHTHEAD_SPEC_TARGET_ROW_RESCUE','1')!='0':
                 from lighthead.native.lt_backend.spec_row_rescue import qualify_rescue_size
                 q_rescue=qualify_rescue_size(lambda t:projection(t,w),
@@ -712,8 +714,13 @@ def install(runtime_config):
                         for probe in (x, z):
                             actual=p.run(probe,ids,ids).clone()
                             ref=stock_projection(probe)
-                            if int(p.route.item())==1 and not topk_equivalent(ref,p.head_output(),opt['k']):
-                                raise RuntimeError('exact direct packet support differs from stock')
+                            if int(p.route.item())==1:
+                                # Token-only successful rows have no packet.
+                                # Independently compare unresolved packets and
+                                # then EVERY final sampled token to Stock.
+                                pending=~p.sampler.direct_done if p.direct_token else torch.ones(m,device=w.device,dtype=torch.bool)
+                                if bool(pending.any().item()) and not topk_equivalent(ref[pending],p.head_output()[pending],opt['k']):
+                                    raise RuntimeError('exact direct packet support differs from stock')
                             p.sampler.native(ref)
                             if not torch.equal(actual,p.sampler.token):
                                 raise RuntimeError('exact direct token differs from native reference')
@@ -723,6 +730,7 @@ def install(runtime_config):
                     p=None
                     torch.cuda.synchronize(w.device)
                     path_options.pop('direct_exact')
+                    path_options.pop('direct_token',None)
                     p=capture_path(path_options)
             enabled_by_m[str(m)]=enabled
             dispatch_by_m[str(m)]=dict(mode=dispatch_mode,planned=planned,enabled=enabled,conditional_nodes=node_count(dispatch_mode,enabled))
@@ -856,8 +864,9 @@ def install(runtime_config):
         plugin.LOADED['lighthead_runtime']['tp1_rescore_mode']=cfg.get('tp1_rescore_mode','native')
         plugin.LOADED['lighthead_runtime']['direct_fused_ms']=[m for m,p in paths.items() if getattr(p,'direct_fused',False)]
         plugin.LOADED['lighthead_runtime']['direct_exact_ms']=[m for m,p in paths.items() if getattr(p,'direct_exact',False)]
+        plugin.LOADED['lighthead_runtime']['direct_token_ms']=[m for m,p in paths.items() if getattr(p,'direct_token',False)]
         plugin.LOADED['lighthead_runtime']['seed_modes']={str(m):resolve_seed_mode(h.performance_seed_mode,m) for m in paths}
-        print(f"[LightHead] TP1 exact direct M={plugin.LOADED['lighthead_runtime']['direct_exact_ms']}; seed modes={plugin.LOADED['lighthead_runtime']['seed_modes']}",flush=True)
+        print(f"[LightHead] TP1 exact direct M={plugin.LOADED['lighthead_runtime']['direct_exact_ms']}; token certificate M={plugin.LOADED['lighthead_runtime']['direct_token_ms']}; seed modes={plugin.LOADED['lighthead_runtime']['seed_modes']}",flush=True)
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         state['dispatch']=dispatch_shapes(paths,padding=pad_m)
         if mode=='speed' and not explicit:state['snapshots']=Snapshots({m:paths[b] for m,b in state['dispatch'].items()})

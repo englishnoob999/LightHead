@@ -178,6 +178,19 @@ def dummy_finite(Logits,ActualM,N:tl.constexpr):
     if row>=tl.load(ActualM):tl.store(Logits+row*N,0.)
 
 @tr.jit
+def restore_direct_tokens(Done,Tokens,Out,Route,M:tl.constexpr,B:tl.constexpr):
+    row=tl.arange(0,B);route=tl.load(Route)
+    use=(row<M)&tl.load(Done+row,row<M,False)&((route==0)|(route==1)|(route==5))
+    tl.store(Out+row,tl.load(Tokens+row,use,0),use)
+
+
+@tr.jit
+def dummy_direct_rows(Logits,Done,N:tl.constexpr):
+    row=tl.program_id(0)
+    if tl.load(Done+row):tl.store(Logits+row*N,0.)
+
+
+@tr.jit
 def plan_query_rescue(Reason,HeadGood,Ids,Count,Flag,Candidate,M:tl.constexpr,Q:tl.constexpr,B:tl.constexpr,ActualM=None):
     # Select only inconclusive top-p certificates. Invalid head/contracts
     # and excessive rescue counts retain the original whole-batch route.

@@ -27,6 +27,10 @@ class TestPolicy(unittest.TestCase):
         self.assertFalse(exact_direct_shape('auto',32,fp16=True,signature_fallback=True))
         self.assertFalse(exact_direct_shape('native',32,fp16=True))
         self.assertTrue(exact_direct_shape('direct_exact',8,fp16=True))
+        self.assertTrue(exact_direct_shape('direct_token',8,fp16=True))
+        self.assertEqual(validate_tp1_rescore('direct_token',tp=1,dtype='half'),'direct_token')
+        for kw in ({'tp':2},{'tp':1,'speculative':True},{'tp':1,'performance':False}):
+            with self.assertRaises(ValueError):validate_tp1_rescore('direct_token',**kw)
     def test_invalid(self):
         with self.assertRaises(ValueError):performance_seed_mode(enabled=True,env={'LIGHTHEAD_SEED_MODE':'garbage'})
     def test_interval_kth_is_lower_bound(self):

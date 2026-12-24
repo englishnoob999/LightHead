@@ -8,8 +8,8 @@ arithmetic, capture geometry or workload.
 
 ## Candidate and capacity settings
 
-Production uses INT5 with three residual refinement stages, native seed
-projection and 32 seeds. The seed count is a geometry setting, not a request
+Production uses INT5 with three residual refinement stages and 32 seeds.
+The default TP1 performance path uses directed per-row seed intervals at M>=8. The seed count is a geometry setting, not a request
 top-k limit. M=64 with 32 seeds reaches the ordinary 2,048-entry seed-union
 limit; speculative targets use a separate 4,096-entry limit up to M=128.
 
@@ -30,6 +30,40 @@ Qualification can raise hints to meet seed geometry or disable unavailable
 shapes. Use `LIGHTHEAD_SEED_COUNT`, `LIGHTHEAD_PROGRESSIVE_BASE_BITS` (5 by
 default) and `LIGHTHEAD_PROGRESSIVE_REFINEMENTS` (3 by default) to run
 explicit ablations. The settings have benchmark equivalents.
+
+## Direct token certificate (ordinary FP16)
+
+The earlier exact-logit direct packet required every potential top-k value to
+round to one FP16 bit pattern. Real high-M Qwen3.5 traces rejected all 20,561
+observed rows although the Native union still ran. The replacement proof
+requires only the **same sampled token**, not every logit bit:
+
+* Let `l_i,u_i` be conservative scaled stock-logit bounds; define the possible
+  top-k support by `u_i >= kth(l)`. Keep all possible cutoff ties.
+* Use vLLM's installed token-ID/seed/position Gumbel helper on both endpoints.
+  Accept a candidate only when its lower noised score is strictly greater
+  than every other possible top-k candidate's upper noised score.
+* At most k-1 other upper bounds may equal or exceed its logit lower bound.
+  This guarantees top-k inclusion. For top-p, a strictly highest logit is
+  always retained; otherwise lower-bound the cumulative mass of guaranteed
+  top-k members that strictly precede the winner plus the winner itself.
+  Upper-bound the denominator using all possible top-k members. The existing
+  outward FP64 expf/FP32 sum/division/cumsum error allowances certify that
+  the ascending prefix probability exceeds 1-p. No uncertain ties are
+  counted as preceding the winner.
+* Unknown ordering, numerical ambiguity, malformed IDs, capacity overflow
+  and unsupported parameters fail closed. Only unresolved queries populate
+  the Native union; completed queries have no logit packet. Explicit audits
+  and speculative rejection sampling continue to require actual logits.
+
+This is conditional on the same RN accumulation and compact PyTorch filter
+contracts as the existing directed proof. CUDA validation is required for
+the new kernel and actual throughput; the ideal-real CPU test is a separate
+check of the set and prefix logic. Test the native GPU sampler and conditional
+graph with `python -m unittest -v lighthead.native.lt_backend.test_cuda_stochastic_token`.
+Compare `LIGHTHEAD_TP1_RESCORE_MODE=native` with the default token certificate
+using the same serving workload, and inspect `exact_direct_token_rows` and
+`exact_native_union_rows` rather than inferring coverage from shape startup.
 
 ## GPU stage profiling
 

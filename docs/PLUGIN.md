@@ -62,23 +62,31 @@ measure fast-path coverage to establish actual acceleration. See
 
 ### TP1 row-local rescore and seeds
 
-`LIGHTHEAD_TP1_RESCORE_MODE=auto` (default) uses the certified direct packet
-for eligible ordinary FP16 M>=16, plus a Native union containing only
-unresolved queries. The original full-head fallback and sampler certificate
-remain. The direct packet must prove the original stock FP16 value for every
-possible top-k member including ties; an uncertain candidate is omitted only
-when its upper bound is strictly below the certified cutoff. FP32 reduction
-order alone is not assumed equal. Softcap, BF16, strict mode, unqualified
-Native signatures, and small M retain the Native route. An unsuccessful
-capture or startup support/token probe retries Native. Set
-`LIGHTHEAD_TP1_RESCORE_MODE=native` to disable the exact direct attempt.
-Ordinary diagnostic output lists `direct_exact_ms` and
-`exact_direct_head_rows` / `exact_native_union_rows`.
+`LIGHTHEAD_TP1_RESCORE_MODE=auto` (default) uses a row-local **token
+certificate** for eligible ordinary FP16 M>=16. The candidate intervals are
+scaled by the installed temperature kernel. The same token-keyed vLLM Gumbel
+noise is applied to both endpoints. A token is returned directly only if
+it is guaranteed to survive top-k/top-p and its lower noised score strictly
+beats every other possible top-k member's upper score. Ambiguous rows use
+the independently qualified Native union, not approximate logits. If union
+or sampler certification fails, the existing full-Stock fallback remains.
 
+This certifies token identity subject to the existing native FP32 accumulation
+and finite-precision compact PyTorch-filter assumptions; it does not certify
+retained logit bits or speculative acceptance probabilities. Logprobs and
+explicit full-head audits do not use this token-only route. Softcap, BF16,
+strict mode, unqualified Native signatures, and small M retain the Native
+route. An unsuccessful capture or startup token/support probe retries Native.
+Set `LIGHTHEAD_TP1_RESCORE_MODE=native` to disable the direct attempt, or
+`direct_exact` to reproduce the previous exact-logit packet experiment.
+`direct_token` enables the new token certificate on explicitly selected
+eligible shapes, including small M. Ordinary diagnostic output lists
+`direct_token_ms`, `exact_direct_token_rows` and `exact_native_union_rows`;
+the old packet experiment retains `exact_direct_head_rows`.
 For TP1 performance mode, `LIGHTHEAD_SEED_MODE=auto` uses row-local outward
 seed dot intervals at M>=8 instead of constructing a cross-query seed GEMM.
 The seed cutoff is a kth lower interval bound, not an approximate score.
-The final projection re-evaluates or certifies each retained value.
+The final projection re-evaluates retained values or certifies the sampled token.
 Native seed values are retained for M=1, strict/audit, and the legacy
 point-value direct-fused route (including the speculative qualified variant).
 The experimental TP2 rowwise seed controls remain independent.

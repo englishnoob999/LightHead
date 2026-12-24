@@ -5,7 +5,7 @@ from lighthead.core.compact.kernels import p_cut,p_cut_runtime
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
 
 @tr.jit
-def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl.constexpr,K:tl.constexpr,P:tl.constexpr,TARGET:tl.constexpr,B:tl.constexpr,KPtr=None,PPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None,ROW_HEAD:tl.constexpr=False,ExpectedCount=None,TopKThreshold=None,TOPK_TIE_POLICY:tl.constexpr=0,TopKTieLimit=None):
+def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl.constexpr,K:tl.constexpr,P:tl.constexpr,TARGET:tl.constexpr,B:tl.constexpr,KPtr=None,PPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None,ROW_HEAD:tl.constexpr=False,ExpectedCount=None,TopKThreshold=None,TOPK_TIE_POLICY:tl.constexpr=0,TopKTieLimit=None,DirectDone=None):
     row=tl.program_id(0)
     row_active=True
     if ActualM is not None:row_active=row<tl.load(ActualM)
@@ -17,7 +17,10 @@ def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl
         else:k=K;p=P;target=TARGET
         head=tl.load(HeadGood+row) if ROW_HEAD else tl.load(HeadGood)
         good=False;reason=3;threshold=0.0;kth=float("inf");tie_limit=N
-        if head:
+        done=tl.full((),False,tl.int1) if DirectDone is None else tl.load(DirectDone+row)
+        if head&done:
+            good=True;reason=0;threshold=float('inf')
+        elif head:
             x=tl.load(V+i,i<M,-float('inf')).to(tl.float32)
             keys=tl.load(Keys+i,i<M,N)
             valid=(i<M)&(keys>=0)&(keys<N)
@@ -83,13 +86,14 @@ def certify_rows(V,Keys,HeadGood,Force,Threshold,Good,Reason,M:tl.constexpr,N:tl
         if TopKTieLimit is not None:tl.store(TopKTieLimit+row,N)
 
 @tr.jit
-def sample_rows(V,Keys,Threshold,Good,Mapping,Seeds,Pos,Out,M:tl.constexpr,N:tl.constexpr,B:tl.constexpr,FP64:tl.constexpr,TempPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None):
+def sample_rows(V,Keys,Threshold,Good,Mapping,Seeds,Pos,Out,M:tl.constexpr,N:tl.constexpr,B:tl.constexpr,FP64:tl.constexpr,TempPtr=None,DYNAMIC:tl.constexpr=False,ActualM=None,DirectDone=None):
     row=tl.program_id(0)
     row_active=True
     if ActualM is not None:row_active=row<tl.load(ActualM)
     if row_active:
         V=V+row*M;Keys=Keys+row*M;Threshold=Threshold+row;Good=Good+row;Mapping=Mapping+row;Pos=Pos+row;Out=Out+row
-        if tl.load(Good):
+        done=tl.full((),False,tl.int1) if DirectDone is None else tl.load(DirectDone+row)
+        if tl.load(Good)&~done:
             i=tl.arange(0,B)
             keys=tl.load(Keys+i,i<M,N).to(tl.int64)
             # Ascending original token IDs give the native first-maximum tie rule.

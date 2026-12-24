@@ -309,6 +309,7 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
         result['tp1_rescore_mode']=a.get('tp1_rescore_mode','native')
         result['direct_fused_ms']=metas[0].get('direct_fused_ms',[])
         result['direct_exact_ms']=metas[0].get('direct_exact_ms',[])
+        result['direct_token_ms']=metas[0].get('direct_token_ms',[])
         result['seed_modes']=metas[0].get('seed_modes',{})
     result['pruned_bounds_ms']=metas[0].get('pruned_bounds_ms',[])
     result['workspace_shared_active']=all(bool(z.get('shared_workspace')) for z in metas)
@@ -350,7 +351,7 @@ def parser(verify, same_state=False):
     p.add_argument('--no-mixed-prefill',dest='mixed_prefill',action='store_false',help='TP1/TP2 fixed-request performance ablation: bypass non-decode schedules')
     p.add_argument('--no-skip-padding-rows',dest='skip_padding_rows',action='store_false',help='Performance ablation: evaluate every padded Graph row (TP1 / TP2 query fallback)')
     p.add_argument('--seed-mode',choices=['auto','native','directed'],default=os.getenv('LIGHTHEAD_SEED_MODE','auto'),help='Shared TP1 seed intervals: auto uses directed row-local at M>=8; native restores seed union GEMM')
-    p.add_argument('--tp1-rescore-mode',choices=TP1_RESCORE_MODES,default='auto',help='Auto: exact row-local direct rescore at M>=16 for ordinary FP16; native disables it; direct_fused is the legacy empirical experiment')
+    p.add_argument('--tp1-rescore-mode',choices=TP1_RESCORE_MODES,default='auto',help='Auto: interval-certified final token at M>=16 for ordinary FP16; native disables it; direct_fused is the legacy empirical experiment')
     p.add_argument('--no-tp1-query-rescue',dest='tp1_query_rescue',action='store_false',help='Disable bounded TP1 performance query rescue')
     p.add_argument('--no-tp1-prune-bounds',dest='tp1_prune_bounds',action='store_false',help='Disable fixed-cutoff TP1 performance bound write pruning')
     p.add_argument('--tp2-capacity-policy',choices=['reference','adaptive'],default='reference');p.add_argument('--tp2-capacity',type=int,choices=[0,64,96,128,192,256,384,512,768,1024,1536,2048],default=0);p.add_argument('--tp2-assets',type=Path,help='developer-only: reuse exact prior rank assets');p.add_argument('--tp-profile',action='store_true',help='TP1/TP2 diagnostic CUDA event timing; not a normal throughput benchmark') if not same_state else p.set_defaults(tp_profile=False)
@@ -385,7 +386,7 @@ def resolve_benchmark_defaults(a):
         performance=getattr(a,'lighthead_mode','performance')=='performance' and not getattr(a,'audit_head',False),
         split_bits=getattr(a,'split_int8_high_bits',None),dtype=getattr(a,'dtype',None))
     if getattr(a,'tp1_candidate_oracle',False):
-        if a.tp1_rescore_mode in ('direct_fused','direct_exact'):raise ValueError('TP1 candidate oracle requires native union rescore')
+        if a.tp1_rescore_mode in ('direct_fused','direct_exact','direct_token'):raise ValueError('TP1 candidate oracle requires native union rescore')
         a.tp1_rescore_mode='native'
     a.tp2_query_fallback,a.tp2_query_mode=tp2_query_defaults(a.tp,
         performance=getattr(a,'lighthead_mode','performance')=='performance' and not getattr(a,'audit_head',False),

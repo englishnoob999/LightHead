@@ -23,19 +23,19 @@ def benchmark_multiprocessing_override(allow=False):
     return True
 
 
-TP1_RESCORE_MODES=('auto','native','direct_fused','direct_exact')
+TP1_RESCORE_MODES=('auto','native','direct_fused','direct_exact','direct_token')
 TP2_QUERY_MODES=('direct_fused','direct_fused_global')
 
 
 def validate_tp1_rescore(mode, *, tp, performance=True, speculative=False, split_bits=None, dtype=None):
     if mode not in TP1_RESCORE_MODES:
-        raise ValueError('TP1 rescore mode must be auto, native, direct_fused or direct_exact')
+        raise ValueError('TP1 rescore mode must be auto, native, direct_fused, direct_exact or direct_token')
     eligible=(tp==1 and performance and not speculative and split_bits is None
               and dtype in (None,'auto','half','float16','torch.float16'))
     if mode=='auto':
         return 'auto' if eligible else 'native'
-    if mode in ('direct_fused','direct_exact') and not eligible:
-        raise ValueError('TP1 direct_fused/direct_exact requires ordinary progressive FP16 performance mode')
+    if mode in ('direct_fused','direct_exact','direct_token') and not eligible:
+        raise ValueError('TP1 direct rescore requires ordinary progressive FP16 performance mode')
     return mode
 
 
@@ -43,8 +43,8 @@ def exact_direct_shape(mode,m,*,fp16,softcap=False,signature_fallback=False):
     # The automatic route targets high-M ordinary FP16. Small shapes and
     # softcap keep the independently qualified Native path; softcap may
     # introduce ties below the raw top-k cutoff.
-    return bool(mode in ('auto','direct_exact') and fp16 and not softcap
-                and not signature_fallback and (mode=='direct_exact' or m>=16))
+    return bool(mode in ('auto','direct_exact','direct_token') and fp16 and not softcap
+                and not signature_fallback and (mode in ('direct_exact','direct_token') or m>=16))
 
 
 def tp2_query_defaults(tp, *, performance=True, speculative=False, split_bits=None,
