@@ -58,45 +58,6 @@ def seed_rescore(x,w,seed,mode):
         num_warps=4,enable_fp_fusion=False)
     return out,2,parts
 
-
-from lighthead.bounds.directed.kernels import ad, au, md, mu, finite
-
-
-@tr.jit
-def _grouped_directed_seed(H,W,WN,HN,Ids,Lower,Upper,Bad,
-                           N:tl.constexpr,D:tl.constexpr,S:tl.constexpr,
-                           ACC:tl.constexpr,B:tl.constexpr,TILE:tl.constexpr,
-                           ROW_BAD:tl.constexpr):
-    row=tl.program_id(1)
-    first=tl.program_id(0)*TILE
-    j=tl.arange(0,B)
-    # Reuse H across several vocabulary-weight reads. Keep the exact former
-    # 1D directed reduction (same width and warp count), not a cross-seed dot.
-    h=tl.load(H+row*D+j,j<D,0).to(tl.float32)
-    hn=tl.load(HN+row)
-    failed=tl.full((),False,tl.int1)
-    for local in tl.static_range(TILE):
-        i=first+local
-        if i<S:
-            r=tl.load(Ids+row*S+i).to(tl.int64)
-            if (r>=0)&(r<N):
-                w=tl.load(W+r*D+j,j<D,0).to(tl.float32)
-                dl=tl.reduce(md(h,w),0,ad)
-                du=tl.reduce(mu(h,w),0,au)
-                e=mu(mu(hn,tl.load(WN+r)),ACC)
-                l=ad(dl,-e).to(tl.float16,fp_downcast_rounding='rtne').to(tl.float32)
-                u=au(du,e).to(tl.float16,fp_downcast_rounding='rtne').to(tl.float32)
-                failed |= ~(finite(l)&finite(u)&(l<=u))
-                tl.store(Lower+row*S+i,l)
-                tl.store(Upper+row*S+i,u)
-            else:
-                failed |= tl.full((),True,tl.int1)
-                tl.store(Lower+row*S+i,-float('inf'))
-                tl.store(Upper+row*S+i,float('inf'))
-    if failed:
-        tl.atomic_or(Bad+(row if ROW_BAD else 0),1,sem='relaxed')
-
-
 @tr.jit
 def _finish_directed_seed(Seed,SL,SU,SV,T,SM,Bad,N:tl.constexpr,S:tl.constexpr,
                           K:tl.constexpr,B:tl.constexpr,KPtr=None,
@@ -127,9 +88,6 @@ def _finish_directed_seed(Seed,SL,SU,SV,T,SM,Bad,N:tl.constexpr,S:tl.constexpr,
         tl.store(T+row,float('inf'));tl.atomic_or(Bad+(row if ROW_BAD else 0),1,sem='relaxed')
 
 
-_GROUPED_UNAVAILABLE=set()
-
-
 def directed_seed_bounds(x,w,seed,hn,wn,sv,sl,su,t,sm,bad,k,acc,*,runtime_k=None,rowwise=False):
     """Produce stock-rounded enclosing intervals, never approximate logits.
 
@@ -139,25 +97,8 @@ def directed_seed_bounds(x,w,seed,hn,wn,sv,sl,su,t,sm,bad,k,acc,*,runtime_k=None
     """
     from lighthead.bounds.directed.kernels import native_rows
     m,d=x.shape;n=w.shape[0];s=seed.shape[1]
-    from .seed_policy import directed_seed_tile
-    tile=directed_seed_tile(m,d,fp16=x.dtype==torch.float16 and w.dtype==torch.float16)
-    key=(str(x.device),m,d,s,tile,rowwise)
-    if key in _GROUPED_UNAVAILABLE:tile=1
-    if tile>1:
-        try:
-            _grouped_directed_seed[(tr.cdiv(s,tile),m)](
-                x,w,wn,hn,seed,sl,su,bad,n,d,s,acc,
-                tr.next_power_of_2(d),tile,rowwise,num_warps=4,enable_fp_fusion=False)
-        except Exception as exc:
-            # Compiler/resource rejection occurs before execution. Never
-            # hide arbitrary CUDA launch or execution errors.
-            if not any(cls.__name__ in ('CompilationError','OutOfResources') for cls in type(exc).__mro__):raise
-            _GROUPED_UNAVAILABLE.add(key)
-            print(f'[LightHead] directed seed tile={tile} M={m} unavailable: {exc}; retrying one seed/CTA',flush=True)
-            tile=1
-    if tile==1:
-        native_rows[(s,m)](x,w,wn,hn,seed,seed,sm,sv,sl,su,bad,n,d,s,acc,
-            tr.next_power_of_2(d),True,False,rowwise,num_warps=4,enable_fp_fusion=False)
+    native_rows[(s,m)](x,w,wn,hn,seed,seed,sm,sv,sl,su,bad,n,d,s,acc,
+        tr.next_power_of_2(d),True,False,rowwise,num_warps=4,enable_fp_fusion=False)
     _finish_directed_seed[(m,)](seed,sl,su,sv,t,sm,bad,n,s,k,tr.next_power_of_2(max(2,s)),
         runtime_k if runtime_k is not None else seed,runtime_k is not None,rowwise,
         num_warps=4,enable_fp_fusion=False)

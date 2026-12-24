@@ -148,11 +148,6 @@ def install(runtime_config):
             raise ValueError('run seed comparison independently of fixed diagnostic profile/full audit')
         from .seed_comparison import SeedComparison
         seed_comparison=SeedComparison.from_env()
-    initial_token_requested=bool(mode=='speed' and not cfg.get('speculative_runtime')
-        and (os.getenv('LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC')=='1' or os.getenv('LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT')=='1'))
-    initial_token_min_m=int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_MIN_M','16')) if initial_token_requested else 1
-    if initial_token_requested and (profile or full_audit or initial_token_min_m<1):
-        raise ValueError('run initial token diagnostic independently of fixed diagnostic profile/full audit, with positive minimum M')
     spec_profiler=None
     if cfg.get('speculative_runtime') and mode=='speed' and os.getenv('LIGHTHEAD_SPEC_TIMING')=='1':
         if os.getenv('LIGHTHEAD_SPEC_TARGET_SHADOW')=='1':
@@ -165,11 +160,6 @@ def install(runtime_config):
         from .profiling import ProfileSamples,install_stock_hooks,profile_stock
         state['profile_samples']=ProfileSamples()
     prev_flush=plugin.flush
-    def flush_initial_certificate(*,sync=False):
-        if initial_token_requested and 'lighthead_runtime' in plugin.LOADED:
-            plugin.LOADED['lighthead_runtime']['initial_token_certificate']={
-                str(q):p.initial_certificate.summary(sync=sync) for q,p in state['paths'].items()
-                if getattr(p,'initial_certificate',None) is not None}
     def flush():
         if state['snapshots'] is not None:state['snapshots'].poll(counts)
         # Bootstrap load_model can flush before this runtime is initialized.
@@ -177,7 +167,6 @@ def install(runtime_config):
             plugin.LOADED['lighthead_runtime']['ordinary_timing']=ordinary_profiler.summary()
         if seed_comparison is not None and 'lighthead_runtime' in plugin.LOADED:
             plugin.LOADED['lighthead_runtime']['seed_comparison']=seed_comparison.summary()
-        flush_initial_certificate()
         prev_flush()
     plugin.flush=flush
     @torch.inference_mode()
@@ -206,7 +195,6 @@ def install(runtime_config):
             plugin.LOADED['lighthead_runtime']['ordinary_timing']=ordinary_profiler.summary()
         if seed_comparison is not None and 'lighthead_runtime' in plugin.LOADED:
             plugin.LOADED['lighthead_runtime']['seed_comparison']=seed_comparison.summary()
-        flush_initial_certificate(sync=True)
         prev_flush()
         return dict(mode=mode,scope='timed_waves')
     _flush_worker=flush_rpc
@@ -510,7 +498,7 @@ def install(runtime_config):
                 print(f'[LightHead] Stock only: BF16 metadata rejected: {e}',flush=True);return None
             raise
         h.sample_k=opt['k'];h.softcap=softcap;h.configure_initial_norms(not full_audit);del asset
-        from lighthead.native.lt_backend.seed_policy import performance_seed_mode,resolve_seed_mode,directed_seed_tile
+        from lighthead.native.lt_backend.seed_policy import performance_seed_mode,resolve_seed_mode
         # The legacy explicit direct-fused rescore consumes point seed logits.
         # Native union and interval/compact speculative consumers do not.
         h.performance_seed_mode=performance_seed_mode(enabled=mode=='speed'
@@ -577,9 +565,6 @@ def install(runtime_config):
                 stock_draft_tokens=stock_draft_tokens, greedy_target=role == 'target',
                 row_fallback=row_fallback,spec_sampling=spec_sampling,
             ) if dynamic else {}
-            if initial_token_requested and not greedy_logits and m>=initial_token_min_m:
-                path_options['initial_token_diagnostic']=True
-                path_options['initial_token_tile']=int(os.getenv('LIGHTHEAD_INITIAL_TOKEN_TILE','0'))
             if pad_m and not greedy_logits:
                 path_options['padding']=True
                 if skip_padding_rows and m>1 and m-1 not in paths:path_options['skip_padding_rows']=True
@@ -589,7 +574,6 @@ def install(runtime_config):
                     fp16=w.dtype==torch.float16,softcap=softcap is not None,signature_fallback=q.get('signature_policy')=='bitwise_fallback'):
                 path_options['direct_exact']=True
                 path_options['direct_token']=rescore_mode!='direct_exact'
-                if path_options['direct_token']:path_options['skip_all_direct_sampler']=os.getenv('LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER','0')=='1'
                 if path_options['direct_token']:
                     path_options['direct_rescue_caps']=rescue_capacities(caps,final,opt['k'],enabled=use_small)
                 if ordinary_profiler is not None:path_options['ordinary_timing']=True
@@ -643,21 +627,6 @@ def install(runtime_config):
                 while True:
                     try:return build()
                     except Exception as exc:
-                        if options.get('initial_token_diagnostic') and options.get('initial_token_tile',0):
-                            torch.cuda.synchronize(w.device)
-                            print(f'[LightHead] tiled initial token M={m} graph rejected: {exc}; retrying single-row proof',flush=True)
-                            options['initial_token_tile']=0
-                            continue
-                        if options.get('skip_all_direct_sampler'):
-                            torch.cuda.synchronize(w.device)
-                            print(f'[LightHead] compact sampler skip M={m} graph rejected: {exc}; retrying normal compact sampler',flush=True)
-                            options['skip_all_direct_sampler']=False
-                            continue
-                        if options.pop('initial_token_diagnostic',False):
-                            options.pop('initial_token_tile',None)
-                            torch.cuda.synchronize(w.device)
-                            print(f'[LightHead] initial token certificate M={m} graph rejected: {exc}; retrying without diagnostic',flush=True)
-                            continue
                         if str(m) not in plans:raise
                         # Remove this M from the mutable bound config map.
                         # Existing captures own their already captured nodes.
@@ -839,7 +808,6 @@ def install(runtime_config):
                     torch.cuda.synchronize(w.device)
                     path_options.pop('direct_exact')
                     path_options.pop('direct_token',None)
-                    path_options.pop('skip_all_direct_sampler',None)
                     path_options.pop('direct_rescue_caps',None)
                     path_options.pop('ordinary_timing',None)
                     p=capture_path(path_options)
@@ -977,13 +945,9 @@ def install(runtime_config):
         plugin.LOADED['lighthead_runtime']['direct_fused_ms']=[m for m,p in paths.items() if getattr(p,'direct_fused',False)]
         plugin.LOADED['lighthead_runtime']['direct_exact_ms']=[m for m,p in paths.items() if getattr(p,'direct_exact',False)]
         plugin.LOADED['lighthead_runtime']['direct_token_ms']=[m for m,p in paths.items() if getattr(p,'direct_token',False)]
-        plugin.LOADED['lighthead_runtime']['direct_skip_compact_sampler_ms']=[m for m,p in paths.items() if getattr(p,'skip_all_direct_sampler',False)]
         plugin.LOADED['lighthead_runtime']['direct_rescue_caps']={str(m):list(p.direct_rescue_caps) for m,p in paths.items() if getattr(p,'direct_token',False)}
         print(f"[LightHead] TP1 Native rescue capacities={plugin.LOADED['lighthead_runtime']['direct_rescue_caps']}",flush=True)
         plugin.LOADED['lighthead_runtime']['seed_modes']={str(m):resolve_seed_mode(h.performance_seed_mode,m) for m in paths}
-        plugin.LOADED['lighthead_runtime']['directed_seed_tile_requested']={str(m):directed_seed_tile(m,h.d,fp16=w.dtype==torch.float16) for m in paths if resolve_seed_mode(h.performance_seed_mode,m)=='directed'}
-        if os.getenv('LIGHTHEAD_DIRECTED_SEED_TILE','1')!='1':print(f"[LightHead] requested directed seed tiles={plugin.LOADED['lighthead_runtime']['directed_seed_tile_requested']}",flush=True)
-        if os.getenv('LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER','0')=='1':print(f"[LightHead] compact sampler skip M={plugin.LOADED['lighthead_runtime']['direct_skip_compact_sampler_ms']}",flush=True)
         print(f"[LightHead] TP1 exact direct M={plugin.LOADED['lighthead_runtime']['direct_exact_ms']}; token certificate M={plugin.LOADED['lighthead_runtime']['direct_token_ms']}; seed modes={plugin.LOADED['lighthead_runtime']['seed_modes']}",flush=True)
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         state['dispatch']=dispatch_shapes(paths,padding=pad_m)
@@ -998,11 +962,6 @@ def install(runtime_config):
         if query_rescue or prune_bounds:print(f"[LightHead] TP1 performance query rescue M={plugin.LOADED['lighthead_runtime']['query_rescue_ms']} pruned bounds M={plugin.LOADED['lighthead_runtime']['pruned_bounds_ms']}",flush=True)
         if active_rows_checked:print(f'[LightHead] active-row replay checks passed M={active_rows_checked}',flush=True)
         print(f'[LightHead] TP1 ready M={sorted(paths)}; mode={execution_mode}; padding={pad_m}; mixed_prefill={mixed_prefill}; skip_padding_rows={skip_padding_rows}; Native hits={hits}; fresh={profiled}; no E2E audit',flush=True)
-        if initial_token_requested:
-            early_ms=sorted(q for q,p in paths.items() if getattr(p,'initial_certificate',None) is not None)
-            exit_ms=[q for q in early_ms if paths[q].initial_certificate.early_exit]
-            tiles={q:paths[q].initial_certificate.tile for q in early_ms}
-            print(f'[LightHead] initial token certificate ready M={early_ms}; early exit M={exit_ms}; tiles={tiles}',flush=True)
         active_plans={str(m):plans[str(m)] for m in paths if str(m) in plans}
         for m,record in coarse_records.items():record['serving_selected']=m in active_plans
         plugin.LOADED['lighthead_runtime'].update(ready=True,paths=sorted(paths),fingerprint=key,qualification=qualification,native_signature_fallback_ms=[m for m in sorted(paths) if qualification[str(m)].get('signature_policy')=='bitwise_fallback'],selected_caps={str(m):p.native for m,p in paths.items()},additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,profiler_qualification=False,isolated_qualification=True,profiled_ms=profiled,cache_hit_ms=hits,missing_cache_ms=missing,fresh_selected_checks=checks,dynamic_capacity=True,lt_native=True,rescore_backend='lt',full_head_audit=full_audit,humming_tune=bool(active_plans),humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuned_configs=active_plans,dispatch_by_m=dispatch_by_m,dispatch_planned_fp64_gumbel=planned_fp64,dispatch_live_fp64_gumbel=bool(fp64),enabled_caps=enabled_by_m,seed_caps={str(m):p.seed_cap for m,p in paths.items()});flush();return None
@@ -1135,7 +1094,6 @@ def install(runtime_config):
             state['profile_samples'].add(m,bucket,route,values)
         # Disjoint diagnostic buffers; run only after the live token and all
         # candidate/statistics readers are finished. Never replace the token.
-        if getattr(p,'initial_certificate',None) is not None:p.initial_certificate.observe()
         if seed_comparison is not None:seed_comparison.observe(p,m)
         if not explicit and counts[f'lighthead_runtime_m{m}_attempted']%16==0:flush()
         return result,num_sampled,num_rejected

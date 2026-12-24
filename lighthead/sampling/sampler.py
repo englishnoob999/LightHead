@@ -75,23 +75,6 @@ class BatchSampler:
         else:
             certify_rows[(self.m,)](self.scaled,keys,head_good,self.force,self.threshold,self.good,self.reason,self.cap,self.n,self.k,self.p,fp32(1.-self.p),b,ActualM=self.actual_m,DirectDone=self.direct_done,num_warps=4,enable_fp_fusion=False)
             sample_rows[(self.m,)](self.scaled,keys,self.threshold,self.good,self.mapping,self.seeds,self.pos,self.token,self.cap,self.n,b,self.fp64,ActualM=self.actual_m,DirectDone=self.direct_done,num_warps=4)
-    def compact_draw(self,keys,values,head_good,if_body,*,skip_all_direct=False):
-        """Optional flat GPU IF around the old compact sampler kernels."""
-        def compact():
-            self.scaled.copy_(values)
-            self.certify_and_draw(keys,head_good)
-        if not skip_all_direct or self.direct_done is None:
-            compact()
-            return
-        need=torch.empty((),device=self.scaled.device,dtype=torch.bool)
-        k.plan_direct_compact[(1,)](self.direct_done,head_good,self.force,
-            self.threshold,self.good,self.reason,need,self.m,
-            tr.next_power_of_2(self.m),self.actual_m,num_warps=1)
-        # The decision is on device and never encloses route/fallback IFs.
-        # Warmup may execute this child even for all-direct rows; it writes
-        # the same neutral certificate state, and restore still happens later.
-        if_body(need,compact)
-
     def restore_direct_tokens(self):
         # On a full-Stock route keep the Stock result untouched. Candidate
         # rescue may run on the internal dummy rows, so restore independently
@@ -170,8 +153,9 @@ class BatchSampler:
         else:
             if_body(self.route != 0, lambda: self.native(stock()))
         return self.token
-    def execute(self,keys,values,head_good,full,stock,if_body,*,transform_full=None,profile=None,compact_dense=False,query=None,skip_all_direct=False):
-        self.compact_draw(keys,values,head_good,if_body,skip_all_direct=skip_all_direct)
+    def execute(self,keys,values,head_good,full,stock,if_body,*,transform_full=None,profile=None,compact_dense=False,query=None):
+        self.scaled.copy_(values)
+        self.certify_and_draw(keys,head_good)
         self.route.zero_()
         if profile:profile.mark('compact_end')
         if self.dynamic:

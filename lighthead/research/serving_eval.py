@@ -117,11 +117,11 @@ def worker(config):
                 raise ValueError('TP2 query shadow must be an untimed speed verification worker')
             os.environ['LIGHTHEAD_DEV_TP2_QUERY_SHADOW']='1'
     if a.get('verify_serving_optimizations'):
+        raise ValueError('retired experimental verification: use --verify-dynamic-sampling')
+    if a.get('verify_dynamic_sampling'):
         if tp!=1 or mode!='speed' or head_mode!='performance' or a.get('dtype')!='half' or full_audit or not cfg.get('trace') or not cfg.get('shadow'):
-            raise ValueError('serving optimization verification requires TP1 FP16 performance same-state shadow')
-        os.environ.update(LIGHTHEAD_DEV_VERIFY_DYNAMIC='1',
-                          LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT='1',LIGHTHEAD_INITIAL_TOKEN_TILE='256',
-                          LIGHTHEAD_DIRECTED_SEED_TILE='auto',LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER='1')
+            raise ValueError('dynamic sampling verification requires TP1 FP16 performance same-state shadow')
+        os.environ['LIGHTHEAD_DEV_VERIFY_DYNAMIC']='1'
     from lighthead.integration.runtime_compat import REFERENCE_EXTENSION,reference_only_run,reference_diagnostics
     reference_only=reference_only_run(cfg,head_mode)
     if reference_only:os.environ['LIGHTHEAD_DEV_REFERENCE_ONLY']='1'
@@ -318,12 +318,9 @@ def evaluate_case(cfg,llm,SamplingParams,kw,flush,shapes,native_hits,native_fres
         result['direct_token_ms']=metas[0].get('direct_token_ms',[])
         result['direct_rescue_caps']=metas[0].get('direct_rescue_caps',{})
         result['seed_modes']=metas[0].get('seed_modes',{})
-        if a.get('verify_serving_optimizations'):
-            result['serving_optimizations']=dict(
-                dynamic_sampling=metas[0].get('dynamic_sampling',False),
-                initial_token_certificate=metas[0].get('initial_token_certificate',{}),
-                direct_skip_compact_sampler_ms=metas[0].get('direct_skip_compact_sampler_ms',[]),
-                directed_seed_tile_requested=metas[0].get('directed_seed_tile_requested',{}))
+        if a.get('verify_dynamic_sampling'):
+            result['dynamic_sampling']=bool(metas[0].get('dynamic_sampling'))
+            result['direct_token_rows']=sum(v for k,v in counts.items() if k.endswith('_exact_direct_token_rows'))
     result['pruned_bounds_ms']=metas[0].get('pruned_bounds_ms',[])
     result['workspace_shared_active']=all(bool(z.get('shared_workspace')) for z in metas)
     for key in ('additional_bytes','additional_allocated_bytes','additional_reserved_bytes','shared_workspace_bytes'):
@@ -382,7 +379,7 @@ def parser(verify, same_state=False):
     p.add_argument('--workspace',choices=['private','shared'],default=None,help='Fixed-address scratch sharing: default shared for TP1, private for TP2')
     p.add_argument('--graph-memory',choices=['legacy','compact'],default=os.getenv('LIGHTHEAD_GRAPH_MEMORY'),help='TP1 graph storage layout; default compact in performance, legacy in strict')
     if same_state:p.add_argument('--audit-head',action='store_true',help='TP1 untimed: additionally audit bounds, seed bits, candidates, FP16 logits and filtered logits')
-    if same_state:p.add_argument('--verify-serving-optimizations',action='store_true',help='Untimed TP1 FP16 native shadow of dynamic sampling, tiled early exit, grouped seeds and compact sampler skip')
+    if same_state:p.add_argument('--verify-dynamic-sampling',action='store_true',help='Untimed TP1 FP16 Native shadow of ordinary dynamic sampling and the direct-token route')
     if not verify and not same_state:
         p.add_argument('--startup-diagnostics',action='store_true',help='TP2 only: record external GPU telemetry, startup memory snapshots, Python graph replay counts and each wave time')
         p.add_argument('--native-cache-dir',type=Path,help='With --startup-diagnostics: isolate Native settings only, without clearing the shared asset cache')

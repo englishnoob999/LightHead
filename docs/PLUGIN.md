@@ -108,7 +108,7 @@ conditional dispatch overhead; active-only rescue means are also reported. The p
 only sampled replays; do not treat this diagnostic run as production throughput.
 When disabled, it allocates no timing events and performs no host waits.
 
-Two additional ordinary TP1 diagnostics (disabled by default):
+Additional ordinary TP1 diagnostic (disabled by default):
 - `LIGHTHEAD_SEED_COMPARE=1`: samples live hidden states, then replays
   isolated screening graphs for S=32,48,64 by default (override with
   `LIGHTHEAD_SEED_COMPARE_COUNTS=20,24,28,32`) with identical cached coarse
@@ -120,22 +120,11 @@ Two additional ordinary TP1 diagnostics (disabled by default):
   (4 samples per actual/capture M pair) and `LIGHTHEAD_SEED_COMPARE_REPEATS` (3).
   It requires all K to fit the smallest selected seed count and uses directed
   seeds with a separate scratch arena.
-- `LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC=1`: uses the existing strict stochastic
-  token certificate at the initial candidate-list stage (before refinement)
-  on ordinary FP16, no-softcap, unfused paths. It reads all emitted candidates
-  and the certified seed endpoints. Rows exceeding the packet capacity or
-  failing validation remain unproved in the denominator. It does not skip
-  refinement or change production tokens. `LIGHTHEAD_INITIAL_TOKEN_CAP`
-  defaults to 4096 and `LIGHTHEAD_INITIAL_TOKEN_MIN_M` to 16. The diagnostic
-  records actual rows, packed/valid rows, overflow, proved tokens and
-  disagreement with the final live token; this is not a separate Stock audit.
-  An unsupported diagnostic capture retries the unchanged serving graph.
+The serving diagnostics JSON contains `seed_comparison` under
+`loaded.lighthead_runtime`; the matching log label is `seed compare`.
+This probe measures candidate-screening opportunity, not throughput.
+Disable it when benchmarking production speed.
 
-The serving diagnostics JSON contains `seed_comparison` and
-`initial_token_certificate` under `loaded.lighthead_runtime`; the matching
-log labels are `seed compare` and `initial token certificate`.
-These experimental probes measure opportunity, not end-to-end throughput.
-Disable both when benchmarking production speed.
 For TP1 performance mode, `LIGHTHEAD_SEED_MODE=auto` uses row-local outward
 seed dot intervals at M>=8 instead of constructing a cross-query seed GEMM.
 The seed cutoff is a kth lower interval bound, not an approximate score.
@@ -469,159 +458,3 @@ and let incompatible heads use stock.
 See [model compatibility](MODELS.md) for geometry, dtype, softcap and
 speculative restrictions and the [directed bounds proof](bounds_directed_proof.md)
 for details.
-
-### Experimental initial token early exit (ordinary TP1)
-
-The original shadow diagnostic sorts the full initial candidate packet.
-`LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC=1 LIGHTHEAD_INITIAL_TOKEN_FAST=1`
-instead uses a small seed-only sort plus reductions over the initial
-candidate list. A bounded vocabulary-ID bitset validates uniqueness without
-sorting the survivor IDs. All initial candidate upper endpoints remain
-included in the proof, including cutoff ties. An overflow or an
-inconclusive proof is not a failure and proceeds to normal refinement.
-
-`LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1` opts into the new execution path,
-automatically selecting the fast certificate. It requires the ordinary
-FP16 TP1 direct-token route, no softcap, unfused initial/refinement path,
-sparse-mask validation, and finite K no larger than the seed count.
-Speculative target verification needs probabilities, not just a final
-sampled token, and does not use this token-only shortcut. Both fixed
-parameter and dynamic parameter ordinary paths share the implementation.
-
-For proved rows, the head omits their residual candidate work and final
-direct rescoring; the existing sampler restores the independently proved
-token only on a successful compact route. Invalid screening, Native
-rescue failure, force, or whole-batch sampler fallback still uses the
-original dense path, with no restoration of old certified tokens.
-The unchanged startup Native-token check and forced-fallback check run
-on the captured graph; a rejected initial certificate capture retries
-without the feature. Off by default until GPU and serving validation.
-
-Example A/B, using the same server and client settings in both runs:
-
-```bash
-# Shadow only: compare against the fully refined LightHead draw.
-LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC=1 LIGHTHEAD_INITIAL_TOKEN_FAST=1 \
-LIGHTHEAD_INITIAL_TOKEN_MIN_M=16 serve_plain 1 2>&1 | tee initial_fast_shadow.log
-
-# Actual early exit; do this as a separate server run.
-LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT=1 LIGHTHEAD_INITIAL_TOKEN_MIN_M=16 \
-LIGHTHEAD_ORDINARY_TIMING=1 LIGHTHEAD_ORDINARY_TIMING_EVERY=16 \
-serve_plain 1 2>&1 | tee initial_fast_exit.log
-```
-
-Check `initial token certificate ready` for the actual enabled shapes.
-The cumulative `proved_candidates` count is the number of initial nonseed
-candidates belonging to proved rows; `skipped_candidates` is this count
-only in early-exit mode. `token_mismatch` compares the probe against the
-live token (independent only in shadow mode); it is not an independent
-Stock audit of early-exit mode. Use the same-state verification and the
-GPU unit tests for correctness, and turn off timing/diagnostics for
-ordinary baseline comparisons. Early-exit mode necessarily retains its
-lightweight accounting. No throughput claim is made without measurement.
-
-The mathematical sufficient conditions are described in
-[the initial certificate proof](initial_token_proof.md).
-
-Automatic serving diagnostic snapshots use the latest completed asynchronous
-copy (up to a few decode steps behind); the explicit benchmark diagnostics
-RPC synchronizes and reads the exact final counters. Unqualified shapes
-do not run a shadow probe merely because early exit was requested.
-
-### Additional opt-in high-M optimizations
-
-These switches are independent and default off. They do not relax the
-certificate or change the sampling contract.
-
-- `LIGHTHEAD_INITIAL_TOKEN_TILE=256` (also 128 or 512): with either the
-  fast initial shadow or early exit enabled, partition the bounded initial
-  packet into fixed tiles across the GPU. Validate the raw lower endpoint
-  while packing but retain and temperature-scale only the seed lower
-  endpoints; the proof needs nonseed upper endpoints, not their lower
-  endpoints. A shared per-row atomic ID bitmap checks uniqueness even between
-  tiles. Each active tile gives an exact contender count, maximum upper
-  noised score, maximum upper logit, and upward-rounded suffix mass.
-  The final row reduction uses exact integer/max reductions and upward FP64
-  addition on the partial suffix masses. The same strict seed rank and mass
-  proof is applied. Padding and overflow are fail-closed. A rejected tiled
-  capture retries the previous single-row certificate.
-- `LIGHTHEAD_DIRECTED_SEED_TILE=auto` (also 2 or 4, default 1): reuse
-  each hidden vector across multiple seed dots per CTA. The original 1D
-  directed multiply/reduce and stock FP32 accumulation allowance are
-  preserved, as is the common kth-lower-bound and uniqueness finalizer.
-  Applies wherever FP16 directed seed bounds are already selected (M>=16,
-  D<=8192); BF16, smaller M, native point seeds, and current TP2 point
-  seed consumers remain unchanged. In auto, choose 4 at D<=4096 and 2
-  at D<=8192. Compiler/resource rejection retries the original one-seed
-  CTA. Requested shape tiles and any rejection are logged.
-- `LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER=1`: on the ordinary TP1
-  direct-token route, skip the compact logits copy, temperature, sorting
-  certificate and draw if **all actual rows** have a valid final-token proof.
-  The GPU predicate leaves the usual route/fallback and final token
-  restoration unchanged. Mixed batches retain the compact sampler. Capture
-  rejection retries without the skip.
-
-Use the ordinary direct-token + small Native rescue path as the common
-baseline. Leave coarse tuning, profiling and other experiments disabled.
-Run each arm separately with identical server parameters and client requests;
-restart the server between arms, wait for readiness, and repeat each client
-benchmark five times. Repeat the baseline at the end to detect drift.
-
-For an existing `serve_plain` shell function, the following wrapper
-explicitly resets the three independent experimental switches:
-
-```bash
-serve_ablation() {
-  local early=0 tile=0 seed=1 skip=0
-  case "$1" in
-    base|base_end) ;;
-    initial) early=1; tile=256 ;;
-    seed) seed=auto ;;
-    skip) skip=1 ;;
-    *) echo "Expected base, initial, seed, skip or base_end" >&2; return 2 ;;
-  esac
-  LIGHTHEAD_TP1_RESCORE_MODE=auto \
-  LIGHTHEAD_TP1_SMALL_NATIVE=1 \
-  LIGHTHEAD_SEED_MODE=auto \
-  LIGHTHEAD_COARSE_TUNE=0 \
-  LIGHTHEAD_ORDINARY_TIMING=0 \
-  LIGHTHEAD_SERVING_DIAGNOSTICS_FILE= \
-  LIGHTHEAD_SEED_COMPARE=0 \
-  LIGHTHEAD_INITIAL_TOKEN_DIAGNOSTIC=0 \
-  LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT="$early" \
-  LIGHTHEAD_INITIAL_TOKEN_TILE="$tile" \
-  LIGHTHEAD_DIRECTED_SEED_TILE="$seed" \
-  LIGHTHEAD_DIRECT_SKIP_COMPACT_SAMPLER="$skip" \
-  serve_plain 1 2>&1 | tee "ablation_${1}.log"
-}
-
-# One server at a time; stop the previous server before starting the next.
-serve_ablation base
-serve_ablation initial
-serve_ablation seed
-serve_ablation skip
-serve_ablation base_end
-```
-
-Compare the median, min/max and variability of the five throughput runs;
-do not select an optimization on a best-run result. If the two baseline
-medians drift comparably to the apparent gain, remeasure instead of
-claiming a speedup. Only test a combination of individually beneficial
-optimizations, and verify its same-state Native agreement before enabling
-it by default.
-
-Use the startup logs to confirm the actual enabled early-exit tile sizes
-and compact skip shapes. `exact_native_no_rescue_steps` in serving
-diagnostics indicates batches with no Native candidate rescue on the
-direct-token head (a useful estimate of all-direct opportunities, not a
-measurement of latency saved by the sampler skip). Run without timing
-instrumentation for the final throughput comparison.
-
-Correctness tests (on a GPU with the benchmark's vLLM install):
-
-```bash
-python -m unittest -v \
-  lighthead.native.lt_backend.test_cuda_initial_tiled \
-  lighthead.native.lt_backend.test_cuda_seed_tile \
-  lighthead.native.lt_backend.test_cuda_direct_sampler_skip
-```

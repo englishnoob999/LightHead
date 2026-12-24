@@ -178,26 +178,6 @@ def dummy_finite(Logits,ActualM,N:tl.constexpr):
     if row>=tl.load(ActualM):tl.store(Logits+row*N,0.)
 
 @tr.jit
-def plan_direct_compact(Done,HeadGood,Force,Threshold,Good,Reason,Need,
-                        M:tl.constexpr,B:tl.constexpr,ActualM=None):
-    """Neutral sampler state for all-direct rows; otherwise run old kernels."""
-    row=tl.arange(0,B)
-    live=row<M
-    if ActualM is not None:live &= row<tl.load(ActualM)
-    n=tl.sum(live.to(tl.int32),0)
-    pending=tl.sum((live&~tl.load(Done+row,live,False)).to(tl.int32),0)
-    skip=(n>0)&(pending==0)&tl.load(HeadGood)&~tl.load(Force)
-    tl.store(Need,~skip)
-    if skip:
-        # Identical to certify_rows's head&done branch, including neutral
-        # padding. No token write: restore_direct_tokens remains the sole
-        # writer of proved tokens after the unchanged route/fallback logic.
-        tl.store(Threshold+row,float('inf'),row<M)
-        tl.store(Good+row,True,row<M)
-        tl.store(Reason+row,0,row<M)
-
-
-@tr.jit
 def restore_direct_tokens(Done,Tokens,Out,Route,M:tl.constexpr,B:tl.constexpr):
     row=tl.arange(0,B);route=tl.load(Route)
     use=(row<M)&tl.load(Done+row,row<M,False)&((route==0)|(route==1)|(route==5))

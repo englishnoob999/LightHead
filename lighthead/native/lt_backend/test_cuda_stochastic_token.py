@@ -140,44 +140,5 @@ class StochasticTokenGPU(unittest.TestCase):
             else:self.assertTrue(bool(samp.direct_done[0].item()))
             self.assertFalse(bool(samp.direct_done[actual:].any()))
 
-    def test_early_exit_survives_direct_native_and_forced_stock(self):
-        from .test_cuda_ordinary_direct import OrdinaryDirectGPU
-        from lighthead.sampling.sampler import BatchSampler
-        run,path,state,bad,ref=OrdinaryDirectGPU().fixture()
-        path.direct_token=True;path.direct_rescue_caps=(64,192,256)
-        samp=path.sampler=BatchSampler(path.m,path.n,path.capmax,path.x.device,2,.95,.6,
-                                      dynamic=True,dtype=path.x.dtype)
-        samp.actual_m=path.active_m
-        samp.seeds.copy_(torch.arange(path.m,device='cuda')+1270000)
-        samp.pos.fill_(13)
-        samp.native(ref)
-        expected=samp.token.clone()
-        early=torch.tensor([True,False,False,True],device='cuda')
-        state['early_tokens']=(early,expected)
-        # Mirror the head's early-exit terminal list and seed-only mask.
-        state['terminal'].masked_fill_(early,0)
-        state['mask'][early]=False
-        state['mask'].scatter_(1,state['seed'],True)
-        eager=lambda pred,body:body() if bool(pred.item()) else None
-        def execute(if_body):
-            run(path,state,bad,if_body)
-            samp.route.zero_()
-            samp.execute(path._keys[path.capmax],path._values[path.capmax],
-                         path.route==1,ref,lambda:ref,if_body)
-            samp.restore_direct_tokens()
-        execute(eager)
-        self.assertTrue(torch.equal(samp.token,expected))
-        self.assertTrue(bool(samp.direct_done[early].all()))
-        self.assertEqual(int(path.packed_count.item()),144)
-        self.assertTrue(bool((path._keys[path.capmax][early]==path.n).all()))
-        # A later batch fault must not resurrect early tokens on stock.
-        path.force.fill_(True);execute(eager)
-        self.assertFalse(bool(samp.direct_done.any()))
-        self.assertTrue(torch.equal(samp.token,expected))
-        path.force.zero_()
-        bad.fill_(1);execute(eager)
-        self.assertFalse(bool(samp.direct_done.any()))
-        self.assertTrue(torch.equal(samp.token,expected))
-
 
 if __name__=='__main__':unittest.main()
