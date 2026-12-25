@@ -249,6 +249,8 @@ class GreedyProjection:
         self.counts = counts
         self.role = role
         self.owner = None
+        from lighthead.integration.defaults import spec_route_diagnostics_enabled
+        self.route_diagnostics=spec_route_diagnostics_enabled()
         self.route_snapshots={}
         self.in_sample = ContextVar("lighthead_speculative_sample", default=False)
 
@@ -346,7 +348,7 @@ class GreedyProjection:
                     print(f'[LightHead] TP1 speculative {self.role} padded M={rows} Q={path.m}',flush=True)
             if self.counts[key] == 1:
                 print(f"[LightHead] TP1 speculative {self.role} replay M={path.m}", flush=True)
-            self._snapshot_route(path)
+            if self.route_diagnostics:self._snapshot_route(path)
         if self.role == "target":
             return path.target_tokens[:rows]
         if getattr(path,'spec_compact',False):

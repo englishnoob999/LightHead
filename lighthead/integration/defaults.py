@@ -16,6 +16,15 @@ SERVING_FAST_DEFAULTS={
 }
 
 
+def spec_route_diagnostics_enabled(env=None):
+    env=os.environ if env is None else env
+    return any(env.get(key)=='1' for key in (
+        'LIGHTHEAD_SPEC_ROUTE_DIAGNOSTICS','LIGHTHEAD_TP2_SPEC_DIAGNOSTICS',
+        'LIGHTHEAD_SPEC_TARGET_SHADOW','LIGHTHEAD_SPEC_DRAFT_SHADOW',
+        'LIGHTHEAD_SPEC_TIMING','LIGHTHEAD_TP2_SPEC_TIMING',
+        'LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE'))
+
+
 def serving_recovery_min_bytes(peer_bytes,vocab,rows,*,speculative=False,softcap=False):
     # Conservative admission floor before allocating the replicated shard.
     # A shared FP32 filter, native outputs and (if used) softcap/spec

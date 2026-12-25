@@ -1,5 +1,5 @@
 """Sampling eligibility for serving and fixed reference evaluations."""
-import struct,math
+import struct,math,os
 
 def f32(x):return struct.unpack('f',struct.pack('f',x))[0]
 
@@ -19,6 +19,43 @@ def effective_parameters(k,p,temp,max_k=None):
         if max_k is not None and k>max_k:return None
         return k,p,t
     except (TypeError,ValueError,OverflowError):return None
+
+# Small batches are cheaper with scalar guards. Only an affirmative vector
+# result may bypass the original per-request checks; rejected/unknown layouts
+# retain the original decision and error reason. Never coerce CUDA tensors.
+HOST_VECTOR_ENABLED=os.getenv('LIGHTHEAD_HOST_VECTOR_POLICY','1')!='0'
+HOST_VECTOR_MIN_ROWS=24
+
+
+def all_supported_numpy(s,idx,max_k,*,positive_only=False,temperature_range=None):
+    if not HOST_VECTOR_ENABLED or len(idx)<HOST_VECTOR_MIN_ROWS:return False
+    try:
+        import numpy as np
+        if type(idx) is not np.ndarray or idx.ndim!=1 or idx.dtype.kind not in 'iu':return False
+        if idx.size==0 or idx.min()<0:return False
+        last=int(idx.max())
+        bias,penalties,bad_words=s.logits_processors
+        st=s.sampling_states
+        flags=[bias.use_logit_bias,penalties.use_penalty,bad_words.num_bad_words.np]
+        if s.thinking_budget_state.enabled:flags.append(s.thinking_budget_state.use_thinking_budget)
+        numeric=(st.top_k.np,st.top_p.np,st.temperature.np,st.min_p.np)
+        # Exact ndarray, not a tensor, subclass, object array or conversion.
+        # FP32 is the actual storage contract used by the scalar f32 guards.
+        arrays=(*flags,*numeric)
+        if any(type(a) is not np.ndarray or a.ndim!=1 or last>=len(a) for a in arrays):return False
+        if any(a.dtype.kind not in 'biu' for a in flags):return False
+        if numeric[0].dtype.kind not in 'iu' or any(a.dtype!=np.float32 for a in numeric[1:]):return False
+        if any(a[idx].any() for a in flags):return False
+        k,p,t,minimum=(a[idx] for a in numeric)
+        if (minimum!=0.).any():return False
+        valid=(t>=2.**-80)&(t<=2.**80)&(p>0.)&(p<=1.)&(k>=1)&(k<=max_k)
+        if temperature_range is not None:
+            valid&=(t>=temperature_range[0])&(t<=temperature_range[1])
+        if not positive_only:valid|=(t==0.)
+        return bool(valid.all())
+    except (ImportError,AttributeError,IndexError,TypeError,ValueError,OverflowError):
+        return False
+
 
 def lower_cutoff(lower,k,max_k):
     """A kth lower endpoint is a certified lower bound on the true kth logit."""
@@ -101,6 +138,8 @@ def allowed(s,ib,grammar,runner,opt,sampler_type,m,max_k=None):
         bias, penalties, bad_words = s.logits_processors
         idx=ib.idx_mapping_np;st=s.sampling_states
         if len(set(int(i) for i in idx))!=m or s.get_logprobs_dims(idx) is not None:return False
+        bf16=str(getattr(getattr(runner,'model_config',None),'dtype',None))=='torch.bfloat16'
+        if dynamic and all_supported_numpy(s,idx,max_k,temperature_range=(2.**-20,2.**20) if bf16 else None):return True
         for i in idx:
             i=int(i)
             if i<0 or (s.thinking_budget_state.enabled and bool(s.thinking_budget_state.use_thinking_budget[i])):return False
@@ -111,7 +150,7 @@ def allowed(s,ib,grammar,runner,opt,sampler_type,m,max_k=None):
                 if bias.use_logit_bias[i] or penalties.use_penalty[i] or bad_words.num_bad_words.np[i]:
                     return False
                 if effective_parameters(st.top_k.np[i],st.top_p.np[i],st.temperature.np[i],max_k) is None:return False
-                if str(getattr(getattr(runner,'model_config',None),'dtype',None))=='torch.bfloat16':
+                if bf16:
                     t=float(st.temperature.np[i])
                     if t!=0. and not 2.**-20<=t<=2.**20:return False
             elif not(int(st.top_k.np[i])==opt['k'] and f32(st.top_p.np[i])==f32(opt['p']) and f32(st.temperature.np[i])==f32(opt['temperature']) and bool(st.seeds_set[i])):return False

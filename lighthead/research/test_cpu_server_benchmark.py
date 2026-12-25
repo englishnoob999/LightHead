@@ -32,6 +32,24 @@ class ServerBenchmarkTests(unittest.TestCase):
         return b.parser().parse_args(['--model','example/model','--out',d+'/out',
             '--input-dataset',str(p),'--concurrency','1','32','--repeats','3'])
 
+    def test_host_policy_and_route_diagnostics_switches(self):
+        from lighthead.integration.defaults import spec_route_diagnostics_enabled
+        self.assertFalse(spec_route_diagnostics_enabled({}))
+        for flag in ('LIGHTHEAD_SPEC_ROUTE_DIAGNOSTICS','LIGHTHEAD_SPEC_TIMING','LIGHTHEAD_TP2_SPEC_TIMING','LIGHTHEAD_SPEC_TARGET_SHADOW'):
+            self.assertTrue(spec_route_diagnostics_enabled({flag:'1'}))
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.draft_model='example/draft'
+            lh=b.server_env(a,'lighthead',base={})
+            self.assertEqual(lh['LIGHTHEAD_HOST_VECTOR_POLICY'],'1')
+            self.assertNotIn('LIGHTHEAD_SPEC_ROUTE_DIAGNOSTICS',lh)
+            a.legacy_host_policy=True;a.spec_route_diagnostics=True
+            lh=b.server_env(a,'lighthead',base={})
+            self.assertEqual(lh['LIGHTHEAD_HOST_VECTOR_POLICY'],'0')
+            self.assertEqual(lh['LIGHTHEAD_SPEC_ROUTE_DIAGNOSTICS'],'1')
+            self.assertNotIn('LIGHTHEAD_HOST_VECTOR_POLICY',b.server_env(a,'stock',base=lh))
+            self.assertNotIn('LIGHTHEAD_SPEC_ROUTE_DIAGNOSTICS',b.server_env(a,'stock',base=lh))
+        self.assertIsNone(b.spec_device_evidence('')['sampled_gpu_counters'])
+
     def test_tp2_dynamic_serving_diagnostics(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d);a.tp=2;a.devices='0,1';a.tp2_device_fallback=False
