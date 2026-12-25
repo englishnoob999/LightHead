@@ -22,24 +22,39 @@ def _needs_fallback(Read,Flag):
 
 
 class ReplicatedHead:
-    def __init__(self,local,rank,group,peer):
+    def __init__(self,local,rank,group,peer,*,softcap=None,raw=None):
         self.local=local
         self.peer=peer
+        self.softcap=softcap
+        self.raw=raw
         self.weights=(local,peer) if rank==0 else (peer,local)
         # Exactly the same two broadcasts on every rank; no transient
-        # full-weight all-gather and only one additional FP16 shard.
+        # full-weight all-gather and only one additional native 16-bit shard.
         for src in (0,1):
             dst=self.weights[src]
             dist.broadcast(dst.detach(),src=src,group=group)
 
     def project(self,x):
         # Do not concatenate weights and change the GEMM N geometry.
-        return torch.cat(tuple(F.linear(x,w) for w in self.weights),dim=1)
+        raw=torch.cat(tuple(F.linear(x,w) for w in self.weights),dim=1)
+        return self.softcap.transform(raw) if getattr(self,'softcap',None) is not None else raw
 
     def fill(self,x,dense):
         split=self.local.shape[0]
-        dense[:,:split].copy_(F.linear(x,self.weights[0]))
-        dense[:,split:].copy_(F.linear(x,self.weights[1]))
+        if getattr(self,'softcap',None) is None:
+            # Preserve the existing FP16 path; BF16 likewise rounds GEMM
+            # output to its native dtype before copying to FP32 logits.
+            dense[:,:split].copy_(F.linear(x,self.weights[0]))
+            dense[:,split:].copy_(F.linear(x,self.weights[1]))
+            return
+        # One shared actual-M native-dtype scratch, reused stream-ordered.
+        # Apply the same three native roundings as stock before FP32 sampling.
+        # Do not apply softcap to already-promoted FP32 logits.
+        raw=self.raw[:x.shape[0]]
+        raw[:,:split].copy_(F.linear(x,self.weights[0]))
+        raw[:,split:].copy_(F.linear(x,self.weights[1]))
+        raw.div_(self.softcap.cap).tanh_().mul_(self.softcap.cap)
+        dense.copy_(raw)
 
 
 class DeviceFallback:
@@ -69,6 +84,7 @@ class DeviceFallback:
         temp=s.temperature[:m]
         apply_temperature(self.dense,self.rng_mapping,temp)
         result=filter_scaled(self.dense,s.K[:m],s.P[:m],owner=self)
+        self.native_filtered=result  # qualification view of captured filter output
         tokens=gumbel_sample(result,self.rng_mapping,temp,c.seeds[:m],c.pos[:m],
             apply_temperature=False,is_drafting=False,use_fp64=s.fp64)
         self.token.copy_(tokens.reshape(-1))
@@ -84,6 +100,11 @@ class DeviceFallback:
         c.pos[:m].copy_(torch.arange(m,device=dev,dtype=torch.int64)+19)
         s.K.fill_(s.k);s.P.fill_(s.p);s.temperature.fill_(s.temp)
         if bits_bad(reference,self.head.project(x)):return 'replicated projection bits'
+        # Compare the actual fill implementation as well (including
+        # in-place native softcap and its intermediate rounding).
+        self.head.fill(c.path.x[:m],self.dense)
+        if not torch.equal(self.dense.view(torch.int32),reference.float().view(torch.int32)):
+            return 'actual-M fallback fill bits'
         logits=reference.float()
         apply_temperature(logits,self.rng_mapping,s.temperature[:m])
         filtered=filter_scaled(logits,s.K[:m],s.P[:m],owner=self)
@@ -96,23 +117,27 @@ class DeviceFallback:
         for ready,route in ((1,4),(0,3)):
             c.readback[0:1].fill_(ready);c.readback[1:2].fill_(route)
             self.replay()
+            if not torch.equal(self.native_filtered,filtered):return 'device native filtered logits mismatch'
             if not torch.equal(self.token,expected):return 'device native token mismatch'
         return None
 
 
-def build_device_fallbacks(weight,rank,group,dispatch,collectives,full_projection,agree):
+def build_device_fallbacks(weight,rank,group,dispatch,collectives,full_projection,agree,*,softcap=None):
     """All ranks vote on peer allocation and each actual-M graph qualification."""
     dev=weight.device
     before=torch.cuda.memory_allocated(dev);reserved_before=torch.cuda.memory_reserved(dev)
-    peer=None;problem=None
+    if not dispatch:return {}
+    peer=None;raw=None;problem=None
     try:
         peer=torch.empty_like(weight)
+        if softcap is not None:
+            raw=torch.empty((max(dispatch),2*weight.shape[0]),device=dev,dtype=weight.dtype)
     except RuntimeError as exc:problem=str(exc)
-    if agree(peer is not None,dev)!=2:
-        del peer
+    if agree(peer is not None and problem is None,dev)!=2:
+        del peer,raw
         print(f'[LightHead] TP2 device fallback rank={rank} unavailable: {problem or "peer allocation failed"}',flush=True)
         return {}
-    head=ReplicatedHead(weight,rank,group,peer)
+    head=ReplicatedHead(weight,rank,group,peer,softcap=softcap,raw=raw)
     paths={}
     for m,q in sorted(dispatch.items()):
         collective=collectives[q]
@@ -140,9 +165,9 @@ def build_device_fallbacks(weight,rank,group,dispatch,collectives,full_projectio
             del path
     torch.cuda.synchronize(dev)
     if not paths:
-        del head,peer
+        del head,peer,raw
         extra=0
     else:
         extra=torch.cuda.memory_allocated(dev)-before
-    print(f'[LightHead] TP2 device fallback rank={rank} ready M={sorted(paths)} extra_allocated_bytes={extra} extra_reserved_bytes={max(0,torch.cuda.memory_reserved(dev)-reserved_before)} peer_weight_bytes={weight.numel()*weight.element_size() if paths else 0}',flush=True)
+    print(f'[LightHead] TP2 device fallback rank={rank} ready M={sorted(paths)} extra_allocated_bytes={extra} extra_reserved_bytes={max(0,torch.cuda.memory_reserved(dev)-reserved_before)} peer_weight_bytes={weight.numel()*weight.element_size() if paths else 0} dtype={weight.dtype} softcap={None if softcap is None else softcap.cap} raw_scratch_bytes={max(dispatch)*2*weight.shape[0]*weight.element_size() if paths and softcap is not None else 0}',flush=True)
     return paths

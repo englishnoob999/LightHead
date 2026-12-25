@@ -24,10 +24,13 @@ def lower_cutoff(lower,k,max_k):
     """A kth lower endpoint is a certified lower bound on the true kth logit."""
     return lower.topk(max_k,dim=1,sorted=True).values.gather(1,(k.long()-1).clamp(0,max_k-1)[:,None]).flatten().float()
 
-def safe(p,k,top_p,temp,dynamic=False,*,max_k=None,positive_temp_only=False):
+def safe(p,k,top_p,temp,dynamic=False,*,max_k=None,positive_temp_only=False,temperature_range=None):
     try:
         params=(effective_parameters(p.top_k,p.top_p,p.temperature,max_k) is not None if dynamic else p.top_k==k and f32(p.top_p)==f32(top_p) and f32(p.temperature)==f32(temp) and p.seed is not None)
         if positive_temp_only and f32(p.temperature)<=0.:return False
+        if temperature_range is not None:
+            t=f32(p.temperature)
+            if t!=0. and not temperature_range[0]<=t<=temperature_range[1]:return False
         if not(params and p.min_p==0 and p.repetition_penalty==1 and p.frequency_penalty==0 and p.presence_penalty==0 and p.min_tokens==0 and p.logprobs is None and p.prompt_logprobs is None and p.n==1):return False
         return all(getattr(p,x,None) in (None,[],{},()) for x in ('logit_bias','allowed_token_ids','bad_words','bad_words_token_ids','structured_outputs','guided_decoding','logits_processors','extra_args','logprob_token_ids','thinking_token_budget'))
     except (AttributeError,TypeError,ValueError,OverflowError):return False
@@ -36,15 +39,15 @@ MIXED_SCHEDULE=-1  # resolve M from InputBatch.logits_indices, not scheduled tok
 
 
 class Policy:
-    def __init__(self,k,p,temp,dynamic=False,allow_mixed=False,*,max_k=None,positive_temp_only=False,allow_speculative=False):
+    def __init__(self,k,p,temp,dynamic=False,allow_mixed=False,*,max_k=None,positive_temp_only=False,allow_speculative=False,temperature_range=None):
         self.k=k;self.p=p;self.temp=temp;self.dynamic=dynamic;self.allow_mixed=allow_mixed;self.requests={}
-        self.max_k=max_k;self.positive_temp_only=positive_temp_only;self.allow_speculative=allow_speculative
+        self.max_k=max_k;self.positive_temp_only=positive_temp_only;self.allow_speculative=allow_speculative;self.temperature_range=temperature_range
     def update(self,s):
         for rid in getattr(s,'finished_req_ids',()) or ():self.requests.pop(rid,None)
         new=getattr(s,'scheduled_new_reqs',None);cached=getattr(s,'scheduled_cached_reqs',None);counts=getattr(s,'num_scheduled_tokens',None);drafts=getattr(s,'scheduled_spec_decode_tokens',None)
         if new is None or cached is None or counts is None or drafts is None:return 0
         for r in new:
-            tokens=getattr(r,'prompt_token_ids',None);self.requests[r.req_id]=(len(tokens) if tokens is not None else None,safe(getattr(r,'sampling_params',None),self.k,self.p,self.temp,self.dynamic,max_k=self.max_k,positive_temp_only=self.positive_temp_only))
+            tokens=getattr(r,'prompt_token_ids',None);self.requests[r.req_id]=(len(tokens) if tokens is not None else None,safe(getattr(r,'sampling_params',None),self.k,self.p,self.temp,self.dynamic,max_k=self.max_k,positive_temp_only=self.positive_temp_only,temperature_range=self.temperature_range))
         m=len(counts)
         if (drafts and not self.allow_speculative) or not 1<=m<=64:return 0
         ids=getattr(cached,'req_ids',None);computed=getattr(cached,'num_computed_tokens',None);produced=getattr(cached,'num_output_tokens',None)

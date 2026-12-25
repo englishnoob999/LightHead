@@ -214,3 +214,24 @@ sampling parameters of the production paths are unchanged.
 Use `--case qwen35_9b_spec_tp2` for an individual route and a new output
 directory for retries, or increase `--num-prompts`, `--output-len` and
 `--plain-waves` for a longer audit. `--dry-run` lists all commands.
+
+### Development: ordinary TP2 BF16 device-only fallback
+
+The explicit `--tp2-device-fallback` option now accepts BF16 ordinary TP2,
+including the existing reviewed Gemma softcap adapter. No new speculative
+BF16 route is admitted. Both ranks must qualify the actual-M replica against
+the stock model-state logits before the GPU-only fallback is usable. Softcap
+is applied to the native BF16/FP16 logits before FP32 sampling, with the same
+three rounded operations. The fallback has one shared native-dtype scratch
+of `max_actual_M * vocab * 2` bytes when softcap is active, plus one replicated
+native head shard per rank. The BF16 scheduler rejects temperatures outside
+the existing BF16 contract before the ranks enter the device-only route.
+A failed allocation or bitwise/logit/token qualification leaves the host
+route available. There is no change to existing BF16 candidate interval
+assumptions; universal agreement with opaque GEMM kernels is not implied.
+FP16-only stochastic token repair remains disabled for BF16/softcap.
+
+Run the TP2 device-fallback CUDA test first, then run the untimed
+`--tp2-serving-shadow --tp2-device-fallback` audit on the actual BF16 model.
+The shadow must pass and report device replay plus forced fallback before
+using the new route in throughput results.

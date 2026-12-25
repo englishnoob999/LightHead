@@ -161,13 +161,20 @@ class ServerBenchmarkTests(unittest.TestCase):
             a=self.args(d)
             self.assertFalse(a.tp2_device_fallback)
             a.tp2_device_fallback=True
-            with self.assertRaisesRegex(ValueError,"ordinary FP16 TP2"):b.validate(a)
+            with self.assertRaisesRegex(ValueError,"ordinary FP16/BF16 TP2"):b.validate(a)
             a.tp=2;a.devices='0,1'
+            for dtype in ('half','bfloat16'):
+                a.dtype=dtype
+                b.validate(a)
+                self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_DEVICE_FALLBACK'],'1')
+            a.dtype='auto'
+            with self.assertRaisesRegex(ValueError,"ordinary FP16/BF16 TP2"):b.validate(a)
+            a.dtype='half'
             b.validate(a)
             self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_DEVICE_FALLBACK'],'1')
             self.assertNotIn('LIGHTHEAD_TP2_DEVICE_FALLBACK',b.server_env(a,'stock',base={'LIGHTHEAD_TP2_DEVICE_FALLBACK':'1'}))
             a.tp2_serving_profile=True
-            with self.assertRaisesRegex(ValueError,"ordinary FP16 TP2"):b.validate(a)
+            with self.assertRaisesRegex(ValueError,"ordinary FP16/BF16 TP2"):b.validate(a)
             log="""[LightHead] TP2 device fallback rank=0 ready M=[1, 8, 32] extra_allocated_bytes=100
 [LightHead] TP2 device fallback rank=1 ready M=[1, 8, 32] extra_allocated_bytes=200
 [LightHead] TP2 device fallback replay M=32 Q=32; no CPU decision readback steps=1/2 rows=32/64

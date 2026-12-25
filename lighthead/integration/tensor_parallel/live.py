@@ -598,16 +598,16 @@ def install(runtime_config):
         dispatch=dispatch_shapes(paths,padding=pad_m)
         device_fallbacks={}
         if device_fallback_requested:
-            # Initial opt-in only: ordinary unmodified FP16 logits and the
-            # installed non-FlashInfer native sampler. Unsupported models
-            # retain the existing synchronizing path.
-            compatible_device=(w.dtype==torch.float16 and softcap is None and n==tp*stride
+            # BF16 and reviewed native softcap use the same actual-M
+            # replicated fallback with bitwise startup qualification.
+            # Unsupported models retain the original host path.
+            compatible_device=(w.dtype in (torch.float16,torch.bfloat16) and n==tp*stride
                                and tp==2 and not self.sampler.use_flashinfer and not self.sampler.use_xpu_sampler)
             if agree(compatible_device,w.device)==tp:
                 from .device_fallback import build_device_fallbacks
                 device_fallbacks=build_device_fallbacks(w,rank,get_tp_group().device_group,
-                    dispatch,state['collective_graphs'],self.model_state.compute_sample_logits,agree)
-            else:print(f'[LightHead] TP2 device fallback rank={rank} unavailable: requires ordinary FP16 no-softcap native sampler',flush=True)
+                    dispatch,state['collective_graphs'],self.model_state.compute_sample_logits,agree,softcap=softcap)
+            else:print(f'[LightHead] TP2 device fallback rank={rank} unavailable: requires ordinary aligned native FP16/BF16 sampler',flush=True)
         torch.cuda.synchronize(w.device);extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
         if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra
         state.update(paths=paths,samplers=samplers,shapes=shapes,stock=stock,head=h,lib=lib,n=n,s=s,softcap=softcap,dispatch=dispatch,device_fallbacks=device_fallbacks)
@@ -615,7 +615,8 @@ def install(runtime_config):
         state['device_event']=torch.cuda.Event() if device_fallbacks else None
         state['device_last_stream']=None
         if device_fallbacks:
-            state['device_policy']=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=True,allow_mixed=True,max_k=cfg['seed_count'],positive_temp_only=True)
+            state['device_policy']=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=True,allow_mixed=True,max_k=cfg['seed_count'],positive_temp_only=True,
+                temperature_range=(2.**-20,2.**20) if w.dtype==torch.bfloat16 else None)
             state['device_schedule']=0
             if rank==0 and os.getenv('LIGHTHEAD_TP2_DEVICE_COVERAGE')=='1':
                 from .speculative_diagnostics import AsyncIntSnapshots

@@ -41,7 +41,7 @@ def parser():
     p.add_argument("--tp2-decision-readback", choices=("blocking","pinned_event"), default="blocking",
                    help="Ordinary TP2 decision transfer ablation; pinned_event still waits for the verified predicate")
     p.add_argument("--tp2-device-fallback", action="store_true",
-                   help="Experimental ordinary FP16 TP2: replicated LM-head shard and GPU-only conditional Native fallback (extra VRAM)")
+                   help="Experimental ordinary FP16/BF16 TP2: replicated LM-head shard and GPU-only conditional Native fallback (extra VRAM)")
     p.add_argument("--tp2-spec-device-fallback", action="store_true",
                    help="Experimental TP2 FP16 EAGLE3: GPU-only compact target recovery with replicated peer head")
     p.add_argument("--tp2-spec-global-cutoff", action=argparse.BooleanOptionalAction, default=True,
@@ -127,8 +127,8 @@ def validate(a):
     if (a.tp2_serving_profile or a.tp2_serving_shadow) and (
             a.tp!=2 or a.draft_model or a.reuse_stock or (a.tp2_serving_profile and a.tp2_serving_shadow)):
         raise ValueError("TP2 serving profiling/shadow requires ordinary TP2, no Stock reuse; run separately")
-    if a.tp2_device_fallback and (a.tp!=2 or a.draft_model or a.dtype!="half" or a.tp2_serving_profile or a.tp2_decision_readback!="blocking"):
-        raise ValueError("--tp2-device-fallback requires ordinary FP16 TP2 without host-only profile/readback ablation")
+    if a.tp2_device_fallback and (a.tp!=2 or a.draft_model or a.dtype not in ("half","bfloat16") or a.tp2_serving_profile or a.tp2_decision_readback!="blocking"):
+        raise ValueError("--tp2-device-fallback requires ordinary FP16/BF16 TP2 without host-only profile/readback ablation")
     if a.coverage_audit and (a.draft_model or a.reuse_stock or a.tp2_serving_profile or a.tp2_serving_shadow):
         raise ValueError("--coverage-audit requires ordinary serving without Stock reuse or shadow/profile")
     if a.tp2_spec_draft and (a.tp!=2 or not a.draft_model or a.dtype!="half"):

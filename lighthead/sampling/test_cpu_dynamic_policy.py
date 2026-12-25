@@ -35,6 +35,18 @@ class DynamicSamplingTests(unittest.TestCase):
             for p in policies:p.update(new(name,k,t))
             self.assertEqual([p.update(cached(name)) for p in policies],[want,want])
 
+    def test_bf16_device_admission_bounds_match_runtime(self):
+        from lighthead.sampling.policy import MIXED_SCHEDULE
+        bound=(2.**-20,2.**20)
+        for t,want in ((.6,MIXED_SCHEDULE),(bound[0],MIXED_SCHEDULE),(bound[1],MIXED_SCHEDULE),
+                       (2.**-21,0),(2.**21,0),(0.,0)):
+            policies=[Policy(20,.95,.6,dynamic=True,allow_mixed=True,max_k=32,
+                             positive_temp_only=True,temperature_range=bound) for _ in range(2)]
+            step=NS(finished_req_ids=[],scheduled_new_reqs=[NS(req_id='x',prompt_token_ids=[1,2],sampling_params=params(t=t))],
+                  scheduled_cached_reqs=NS(req_ids=[],num_computed_tokens=[],num_output_tokens=[]),
+                  num_scheduled_tokens={'x':2},scheduled_spec_decode_tokens={})
+            self.assertEqual([p.update(step) for p in policies],[want,want])
+
     def test_spec_device_admission_is_common_scheduler_metadata(self):
         from lighthead.sampling.policy import MIXED_SCHEDULE
         spec=Policy(20,.95,.6,dynamic=True,allow_mixed=True,max_k=20,positive_temp_only=True,allow_speculative=True)
