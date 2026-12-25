@@ -215,6 +215,12 @@ def execute_rowwise_sampling(path,if_body,state):
         path.spec_direct_count.add_(direct_rows)
         # Completed or reusable direct packets do not enter the Native union.
         row_bad.bitwise_or_((done|path.spec_packet_available).to(row_bad.dtype))
+        if getattr(path,'spec_interval_diagnostic',None) is not None:
+            # Snapshot just before the Native union is built. A reusable
+            # candidate-only sampler packet is NOT a head-rescue row.
+            path.spec_interval_pending=(~(done|path.spec_packet_available))&~path.force
+            path.spec_interval_union=path.spec_interval_pending&(row_bad==0)
+
 
     timing=getattr(path,"spec_timing",None)
     if timing:timing.mark("direct")

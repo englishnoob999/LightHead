@@ -12,6 +12,7 @@ class SpecGraphTiming:
     def __init__(self,head_detail=False):
         import torch
         self.candidate_overlap=os.getenv('LIGHTHEAD_SPEC_CANDIDATE_OVERLAP')=='1'
+        self.uncertain_candidates=os.getenv('LIGHTHEAD_SPEC_UNCERTAIN_CANDIDATES')=='1'
         self.head_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if head_detail else None
         self.seed_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(5)] if head_detail else None
         self.events={n:torch.cuda.Event(enable_timing=True,external=True)
@@ -101,6 +102,9 @@ class SpecTimingProbe:
                 for key in ('fused_restore','spec_sparse_union'):
                     flag=state.get(key,False)
                     values[key+'_active']=float(flag.item() if hasattr(flag,'item') else flag)
+        if target and self.profiler.uncertain_candidates:
+            from .spec_uncertain_candidates import collect
+            values.update(collect(self.path,self.m))
         if extra:values.update(extra())
         self.profiler.add(self.role,self.m,self.path.m,values,matched)
 
@@ -155,6 +159,7 @@ class SpecTiming:
         self.seen=defaultdict(int)
         self.groups={}
         self.candidate_overlap=os.getenv('LIGHTHEAD_SPEC_CANDIDATE_OVERLAP')=='1'
+        self.uncertain_candidates=os.getenv('LIGHTHEAD_SPEC_UNCERTAIN_CANDIDATES')=='1'
         self.overlap_groups={}
         self.seed_quality=os.getenv('LIGHTHEAD_SPEC_SEED_QUALITY')=='1'
 
@@ -185,8 +190,8 @@ class SpecTiming:
         for name,value in values.items():g['totals'][name]+=value
         # Report cumulative paired means; first sample and every eight.
         n=g['n']
-        if self.candidate_overlap or self.seed_quality or n==1 or n%8==0 or not matched:
-            means=' '.join(f'{key}={value/n:.4f}' if key.startswith(('seed_r','seed_bound_')) else f'{key}={value/n:.1f}' for key,value in g['totals'].items())
+        if self.candidate_overlap or self.seed_quality or self.uncertain_candidates or n==1 or n%8==0 or not matched:
+            means=' '.join(f'{key}={value/n:.4f}' if key.startswith(('seed_r','seed_bound_','unc_')) else f'{key}={value/n:.1f}' for key,value in g['totals'].items())
             print(f'[LightHead] spec timing {role} Q={q} samples={n} mean_M={g["rows"]/n:.1f} mismatches={g["bad"]} {means}',flush=True)
 
 

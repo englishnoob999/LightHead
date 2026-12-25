@@ -71,6 +71,22 @@ def report(log):
         md+=table(quality,('Q','Per tile','Valid rows','Seed overlap %','Native kth gap','Worse rows %'),
             ('q','per_tile','valid_rows','overlap','raw_kth_gap','worse'))
         md+=['','Positive gap = weaker kth raw logit among hints than full coarse top-S seed IDs. This is not the certified lower endpoint or a timing measurement.']
+    uncertainty=[]
+    for row in targets:
+        if 'unc_rows' not in row:continue
+        complete=row.get('unc_complete_rows',0)
+        full=row.get('unc_full_union_ids',0)
+        item={key:val for key,val in row.items() if key.startswith('unc_')}
+        item.update(q=row['q'],samples=row['samples'],
+            ambiguous_per_row=row['unc_ambiguous_candidates']/complete if complete else None,
+            reduction_pct=100*(1-row['unc_ambiguous_union_ids']/full) if full else None)
+        uncertainty.append(item)
+    data['uncertain_candidates']=uncertainty
+    if uncertainty:
+        md+=['','## Exact direct: candidate-level Native rescue opportunity (mean per replay)','']
+        md+=table(uncertainty,('Q','Samples','Rows','Pending','Native union rows','Complete eligible','Ineligible','No ambiguous','Full candidates','Possible top-k','Ambiguous','Ambiguous/eligible row','Mean row max','Full union IDs','Ambiguous union IDs','Ideal reduction %'),
+            ('q','samples','unc_rows','unc_pending_rows','unc_union_rows','unc_complete_rows','unc_ineligible_union_rows','unc_no_ambiguous_rows','unc_total_candidates','unc_potential_candidates','unc_ambiguous_candidates','ambiguous_per_row','unc_max_per_row','unc_full_union_ids','unc_ambiguous_union_ids','reduction_pct'))
+        md+=['','Only complete interval packets among rows about to enter the Native head union are compared. Ineligible rows still require the legacy route. Lower kth threshold and strict upper-bound filtering retain ties; zero and non-singleton FP16 intervals count as ambiguous. Distinct IDs measure ideal weight-row reduction, not actual GEMM work or latency. Missing data means exact-direct diagnostic was not active. Timing includes diagnostic bookkeeping.']
     if any('dense_failed_rows' in r for r in targets):
         buckets=sorted({int(k[7:-4]) for r in targets for k in r if re.fullmatch(r'dense_q\d+_pct',k)})
         md+=['','## Dense rescue work per sampled replay','']

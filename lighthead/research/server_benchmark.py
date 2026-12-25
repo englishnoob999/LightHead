@@ -69,6 +69,8 @@ def parser():
                    help="Experimental one FP16 maximum per vocabulary tile (TP1 speculative M>=64)")
     p.add_argument("--spec-tile-max-per-tile",type=int,choices=(1,2,4),default=1,
                    help="Retain 1, 2 or 4 tile maxima via repeated reductions")
+    p.add_argument("--spec-uncertain-candidates",action="store_true",
+                   help="Untimed TP1 exact-direct interval rescue opportunity diagnostic")
     p.add_argument("--spec-seed-quality",action="store_true",
                    help="Same-state raw seed-score cutoff comparison for 1/2/4; untimed TP1 spec diagnostic")
     p.add_argument("--spec-multi-dense-rescue", action="store_true",
@@ -154,6 +156,8 @@ def validate(a):
         raise ValueError("--spec-tile-max-seed requires FP16 TP1 EAGLE3 and excludes --spec-tiled-seed")
     if a.spec_tile_max_per_tile!=1 and not a.spec_tile_max_seed:
         raise ValueError("--spec-tile-max-per-tile requires --spec-tile-max-seed")
+    if a.spec_uncertain_candidates and (not a.spec_timing or a.tp!=1 or a.dtype!="half"):
+        raise ValueError("--spec-uncertain-candidates requires FP16 TP1 standalone --spec-timing")
     if a.spec_seed_quality and (not a.spec_timing or a.tp!=1 or a.dtype!="half"):
         raise ValueError("--spec-seed-quality requires FP16 TP1 standalone --spec-timing")
     if a.spec_multi_dense_rescue and (a.tp!=1 or not a.draft_model or a.dtype!="half"):
@@ -265,6 +269,7 @@ def server_env(a, mode, witness_dir=None, base=None):
                 env["LIGHTHEAD_SPEC_TIMING_EVERY"]=str(a.spec_timing_every)
                 if a.spec_candidate_overlap:env["LIGHTHEAD_SPEC_CANDIDATE_OVERLAP"]="1"
                 if a.spec_seed_quality:env["LIGHTHEAD_SPEC_SEED_QUALITY"]="1"
+                if a.spec_uncertain_candidates:env["LIGHTHEAD_SPEC_UNCERTAIN_CANDIDATES"]="1"
             if a.tp==2:
                 if tp2_draft_requested(a):env["LIGHTHEAD_TP2_SPEC_DRAFT_MODE"]=a.tp2_spec_draft_mode
                 env["LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF"]="1" if a.tp2_spec_global_cutoff and not a.tp2_spec_legacy else "0"
@@ -699,6 +704,10 @@ def run(a):
             quality_observed=bool(data.get('seed_quality'))
             manifest['seed_quality_observed']=quality_observed
             observed=observed and quality_observed
+        if a.spec_uncertain_candidates:
+            uncertain_observed=bool(data.get('uncertain_candidates'))
+            manifest['uncertain_candidates_observed']=uncertain_observed
+            observed=observed and uncertain_observed
         manifest.update(complete=bool(lines) and observed,profile_samples_observed=bool(lines))
         write(root/"manifest.json",manifest)
         if not lines:raise RuntimeError("no target timing evidence; see lighthead/server.log")

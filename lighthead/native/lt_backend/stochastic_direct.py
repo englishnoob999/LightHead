@@ -29,7 +29,7 @@ def _plan(Count, Counts, RowBad, Force, Enabled, Flag,
 @tr.jit
 def _finalize(TempKeys,Lower,Upper,Count,Counts,ScreenBad,Force,Enabled,
               Keys,Raw,RowBad,K,Emitted,N:tl.constexpr,S:tl.constexpr,C:tl.constexpr,
-              B:tl.constexpr,TOPK:tl.constexpr):
+              B:tl.constexpr,TOPK:tl.constexpr,Diag=None):
     row=tl.program_id(0)
     slot=tl.arange(0,B)
     terminal=tl.load(Count+row)
@@ -38,6 +38,10 @@ def _finalize(TempKeys,Lower,Upper,Count,Counts,ScreenBad,Force,Enabled,
                &(tl.load(ScreenBad+row)==0)&~tl.load(Force)&tl.load(Enabled))
     valid=tl.full((),False,tl.int1)
     emitted=tl.full((),0,tl.int32)
+    if Diag is not None:
+        # Reset every replay; never expose uncaptured/stale intervals.
+        tl.store(Diag+row*2,0)
+        tl.store(Diag+row*2+1,0)
     if candidate:
         active=slot<count
         key=tl.load(TempKeys+row*C+slot,active,N)
@@ -56,6 +60,9 @@ def _finalize(TempKeys,Lower,Upper,Count,Counts,ScreenBad,Force,Enabled,
         duplicate=(slot>0)&(sorted_keys<N)&(sorted_keys==prev)
         complete=((tl.sum(member.to(tl.int32),0)==count)
                   &(tl.sum(duplicate.to(tl.int32),0)==0))
+        if Diag is not None:
+            tl.store(Diag+row*2,complete.to(tl.int32))
+            tl.store(Diag+row*2+1,count)
         if TOPK:
             k=tl.load(K+row)
             ranked=tl.sort(tl.where(exact,lo,-float('inf')),descending=True)
@@ -141,8 +148,15 @@ def direct_pack(path,state,if_body,keys,raw,row_bad,cap,*,emitted_count=None,top
             n,d,s,cap,head.acc,bd,tile,cta,False,REUSE_SEED=reuse_seed_bounds,
             num_warps=4,enable_fp_fusion=False)
     if_body(flag,direct)
+    timer=getattr(path,'spec_timing',None)
+    diagnostic=bool(topk and timer is not None and getattr(timer,'uncertain_candidates',False))
+    diag=torch.empty((m,2),device=dev,dtype=torch.int32) if diagnostic else None
+    if diagnostic:
+        # The captured graph owns these compact arrays. Keep references
+        # until the untimed host-side report reads them after replay.
+        path.spec_interval_diagnostic=(temp,lower,upper,diag)
     _finalize[(m,)](temp,lower,upper,state['terminal'],state['counts'],
         state['bad'],path.force,enabled,keys,raw,row_bad,
         k if topk else row_bad,emitted_count if topk else row_bad,
-        n,s,cap,tr.next_power_of_2(cap),topk,num_warps=4)
+        n,s,cap,tr.next_power_of_2(cap),topk,Diag=diag,num_warps=4)
     return row_bad
