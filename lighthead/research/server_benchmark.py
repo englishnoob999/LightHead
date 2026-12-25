@@ -148,7 +148,7 @@ def validate(a):
         raise ValueError("--stock-only excludes Stock reuse, reversed order and diagnostics")
     if getattr(a,"mtp",False) and a.draft_model:raise ValueError("--mtp and --draft-model are mutually exclusive")
     if getattr(a,"mtp_index_share",False) and not getattr(a,"mtp",False):raise ValueError("--mtp-index-share requires --mtp")
-    if getattr(a,"mtp",False) and (a.dtype!="half" or a.tp2_spec_draft):raise ValueError("MTP requires FP16 target and Native draft")
+    if getattr(a,"mtp",False) and ((a.dtype!="half" and not a.stock_only) or a.tp2_spec_draft):raise ValueError("LightHead MTP requires FP16 target and Native draft; BF16 can use --stock-only")
     if len(a.devices.split(",")) != a.tp:
         raise ValueError("--devices must list exactly TP visible GPUs")
     if not a.concurrency or len(set(a.concurrency)) != len(a.concurrency) or not all(1<=c<=64 for c in a.concurrency):
@@ -208,7 +208,7 @@ def validate(a):
     if spec_enabled(a):
         if a.num_speculative_tokens<1:
             raise ValueError("positive speculative token count required")
-        if a.base_bits!=5:
+        if a.base_bits!=5 and not a.stock_only:
             raise ValueError("speculative LightHead currently supports progressive INT5; use --base-bits 5")
         # Default serving support is bounded by 128 verification rows.
         if (1+a.num_speculative_tokens)*max(a.concurrency)>128:

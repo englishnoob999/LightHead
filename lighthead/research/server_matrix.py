@@ -46,6 +46,9 @@ class Case:
     mtp_index_share: bool = False
 
     @property
+    def mtp_stock_only(self):return self.mtp and self.dtype!="half"
+
+    @property
     def decoding(self):return "mtp" if self.mtp else "eagle3" if self.draft else "plain"
 
     def manifest(self):
@@ -75,7 +78,8 @@ def cases(a=None):
                 ("qwen38_27b",QWEN38,(8,4),(.9,.6)),
                 ("qwen4_35b",a.qwen4_model,(4,4),(.9,.9))):
                 for tp in (1,2):
-                    opts=(model,tp,"half",5,kvs[tp-1],utils[tp-1])
+                    dtype,bits=("bfloat16",7) if name=="qwen4_35b" else ("half",5)
+                    opts=(model,tp,dtype,bits,kvs[tp-1],utils[tp-1])
                     result.append(Case(f"{name}_plain_tp{tp}",*opts))
                     result.append(Case(f"{name}_mtp_tp{tp}",*opts,mtp=True,mtp_index_share=name=="qwen4_35b"))
             if getattr(a,"qwen36_draft",None) or getattr(a,"include_gemma_e4b",False):
@@ -263,7 +267,7 @@ def report(root, manifest, a):
                 by_c={int(r["c"]):r for r in rr}
                 labels={r["stock_sampler"] for r in rr}
                 sampler=next(iter(labels)) if len(labels)==1 else "mixed"
-                status="stock_only (MTP audit unresolved)"
+                status="stock_only (BF16 MTP target unsupported)" if case.mtp_stock_only else "stock_only (MTP audit unresolved)"
                 cell=" | ".join(f"{float(by_c[c]['stock_tok_s']):.2f} → —" for c in a.concurrency)
                 rows.extend(dict(case=case.key,run_path=stock_path,git_revision=child.get("git_revision"),**r) for r in rr)
         decoding=f"MTP ({a.mtp_tokens} tokens, Native draft)" if case.mtp else "EAGLE3 (3 tokens)" if case.draft else "Plain"
@@ -296,8 +300,9 @@ def execute(a, *, runner=subprocess.run):
             if case.mtp:
                 stock_path=path.with_name(path.name+"-stock")
                 print(shlex.join(command(a,case,stock_path)+["--stock-only"]))
-                print(shlex.join(mtp_shadow_command(a,case,path)))
-                print(shlex.join(command(a,case,path)+["--reuse-stock",str(stock_path)]))
+                if not case.mtp_stock_only:
+                    print(shlex.join(mtp_shadow_command(a,case,path)))
+                    print(shlex.join(command(a,case,path)+["--reuse-stock",str(stock_path)]))
             else:print(shlex.join(command(a,case,path)))
         return 0
     for case in cases(a):
@@ -344,10 +349,10 @@ def run_locked(a,root,runner):
                 entry.update(status="complete",completed_path=path)
                 break
         else:
-            entry["status"]="pending"
+            entry["status"]="stock_only_unsupported" if case.mtp_stock_only and entry.get("stock_path") else "pending"
     manifest["complete"]=all(v["status"]=="complete" for v in manifest["results"].values())
     write(mp,manifest);report(root,manifest,a)
-    if not manifest["complete"]:
+    if any(v["status"] not in ("complete","stock_only_unsupported") for v in manifest["results"].values()):
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
             try:sock.bind(("127.0.0.1",a.port))
@@ -356,7 +361,7 @@ def run_locked(a,root,runner):
     total=len(selected)
     for i,case in enumerate(selected,1):
         entry=manifest["results"][case.key]
-        if entry["status"]=="complete":
+        if entry["status"] in ("complete","stock_only_unsupported"):
             print(f"[matrix {i}/{total}] SKIP completed {case.key}",flush=True)
             continue
         folder=root/case.key;folder.mkdir(exist_ok=True)
@@ -386,7 +391,7 @@ def run_locked(a,root,runner):
                             if read_stock_only(stock_path,case,a):
                                 entry["stock_path"]=attempt["stock_path"]
                                 write(mp,manifest);report(root,manifest,a)
-                        can_measure=bool(entry.get("stock_path"))
+                        can_measure=bool(entry.get("stock_path")) and not case.mtp_stock_only
                         if can_measure:
                             shadow_cmd=mtp_shadow_command(a,case,path)
                             attempt["shadow_command"]=shadow_cmd
@@ -400,7 +405,7 @@ def run_locked(a,root,runner):
                             except (OSError,ValueError,TypeError):can_measure=False
                             attempt["shadow_passed"]=can_measure
                         if not can_measure:
-                            f.write("MTP Stock or shadow failed; skipping LightHead timing.\n")
+                            f.write("BF16 MTP target unsupported; Stock only.\n" if case.mtp_stock_only else "MTP Stock or shadow failed; skipping LightHead timing.\n")
                             attempt["returncode"]=1
                     if can_measure:
                         if case.mtp and entry.get("stock_path"):
@@ -419,11 +424,14 @@ def run_locked(a,root,runner):
             if read_completed(path,case,a):
                 entry.update(status="complete",completed_path=attempt["path"])
                 print(f"[matrix {i}/{total}] DONE {case.key}",flush=True)
+            elif case.mtp_stock_only and entry.get("stock_path"):
+                entry["status"]="stock_only_unsupported"
+                print(f"[matrix {i}/{total}] STOCK ONLY {case.key}: BF16 MTP target unsupported",flush=True)
             else:
                 entry["status"]="failed"
                 print(f"[matrix {i}/{total}] FAILED {case.key}; continuing (see {log})",flush=True)
             write(mp,manifest);report(root,manifest,a)
-            if entry["status"]=="complete":break
+            if entry["status"] in ("complete","stock_only_unsupported"):break
     manifest["complete"]=all(v["status"]=="complete" for v in manifest["results"].values())
     manifest["finished_at"]=utcnow();write(mp,manifest)
     lines=report(root,manifest,a)

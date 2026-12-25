@@ -317,17 +317,19 @@ Check actual Native compact replay and same-state agreement for each new workloa
 ### Experimental native MTP matrix (Qwen3.8 / Qwen4)
 
 Qwen3.8-27B and Qwen4-35B-A3B have native MTP, rather than requiring an
-external EAGLE3 checkpoint. The separate eight-pair matrix uses direct
-FP16/INT5 target acceleration with an unchanged greedy Native draft.
+external EAGLE3 checkpoint. Qwen3.8 uses FP16/INT5 target acceleration
+with an unchanged greedy Native draft. Qwen4 QSA requires BF16: its plain
+cases use BF16/INT7, and its MTP cases measure Stock only until BF16
+speculative target acceleration is supported.
 MTP uses two draft tokens by default. Qwen4 requests MTP index sharing.
 Every MTP pair measures Stock first, saves its results, then runs an untimed
-same-state target audit. Only a passing audit permits LightHead timing;
+same-state target audit. Only a passing FP16 audit permits LightHead timing;
 failed audits retain a Stock-only row and no gain. Resume reuses the saved
 Stock with the original configuration checks. This is experimental; do not
 call an unqualified/bypassed run a LightHead speed result.
 
 ```bash
-python scripts/benchmark_matrix.py --modern-qwen --repeats 1 --out runs/qwen_mtp_r1
+python scripts/benchmark_matrix.py --modern-qwen --repeats 1 --out runs/qwen_mtp_bf16
 ```
 
 Use --qwen4-model to choose an alternate local/Hub Qwen4 checkpoint with
