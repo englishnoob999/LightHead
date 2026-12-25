@@ -188,3 +188,29 @@ rate must not be interpreted as timed natural fallback frequency.
 TP1 ordinary coverage is sampled batch-route row equivalents (mixed
 rescue batches are kept separate). Existing TP1 same-state and TP2
 ordinary shadow checks remain useful as independent correctness gates.
+
+### Final four-route same-state audit
+
+After a completed timed run, run the following in the same checkout/container:
+
+```bash
+python scripts/verify_final.py --timed-root runs/refactor_after --out runs/final_audit
+cat runs/final_audit/final_audit.md
+```
+
+No Stock throughput measurement is repeated. The two ordinary routes collect
+natural HTTP coverage before their separate shadow audits. The TP1 ordinary
+shadow uses the offline dynamic sampler with fixed M=16/32; TP2 ordinary uses
+the actual live device-fallback route. Both speculative target shadows
+compare filtered support/values and rejection tokens to the original Native
+reference; both draft shadows check the actual greedy proposals. TP1 draft
+shadow is diagnostic-only. Forced fallback in a shadow is not natural coverage:
+the report reuses the matching prior timed Spec counters instead (including the
+source revision). The JSON retains the sampled scopes and raw route counts;
+a missing ratio is not zero. A PASS describes observed same-state agreement,
+not a proof that all possible floating-point inputs agree. All timing and
+sampling parameters of the production paths are unchanged.
+
+Use `--case qwen35_9b_spec_tp2` for an individual route and a new output
+directory for retries, or increase `--num-prompts`, `--output-len` and
+`--plain-waves` for a longer audit. `--dry-run` lists all commands.

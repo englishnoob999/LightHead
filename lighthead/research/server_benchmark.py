@@ -652,6 +652,12 @@ def run(a):
                 counts=re.findall(r"speculative target_sampling shadow checked=[^\n]*? "+key+r"=(\d+)",log)
                 outcome[key]=max(map(int,counts),default=0)
         outcome["passed"]=outcome["checked_steps"]>0 and outcome["mismatched_steps"]==0
+        if a.tp==1:
+            events=re.findall(r"TP1 speculative draft shadow checked=(\d+) mismatch=(\d+)",log)
+            outcome["draft_checked_rows"]=max((int(x[0]) for x in events),default=0)
+            outcome["draft_mismatched_steps"]=max((int(x[1]) for x in events),default=0)
+            ev=outcome["speculative_evidence"]
+            outcome["passed"]=outcome["passed"] and outcome["draft_checked_rows"]>0 and outcome["draft_mismatched_steps"]==0 and ev["draft_replay"] and ev["target_replay"]
         if tp2_draft_requested(a):
             events=re.findall(r"TP2 speculative draft shadow checked=(\d+) mismatch=(\d+) certified_local_rows=(\d+) rank=(\d+) forced_steps=(\d+)",log)
             by_rank={r:[tuple(map(int,x)) for x in events if int(x[3])==r] for r in range(a.tp)}

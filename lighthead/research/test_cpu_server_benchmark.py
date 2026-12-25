@@ -396,7 +396,7 @@ class ServerBenchmarkTests(unittest.TestCase):
                 self.assertEqual(b.server_env(arg,mode,base={})['LIGHTHEAD_SPEC_TARGET_SHADOW'],'1')
                 with spec_server(arg,mode,log,witness_dir=witness_dir):
                     with Path(log).open('a') as f:
-                        f.write('\n[LightHead] speculative target_sampling shadow checked=8 mismatch=0 rows=256 distribution=True tokens=True consensus=True\n')
+                        f.write('\n[LightHead] speculative target_sampling shadow checked=8 mismatch=0 rows=256 distribution=True tokens=True consensus=True\n[LightHead] TP1 speculative draft shadow checked=192 mismatch=0\n')
                     yield
             with patch.object(b,'server',shadow_server),patch.object(b,'run_client',client),patch.object(b,'capture_command',return_value='fake'),patch.object(b.shutil,'which',return_value='vllm'),patch.object(b,'checkpoint_metadata',return_value={'vocab_size':100}):
                 shadow_root=b.run(a)
@@ -405,6 +405,8 @@ class ServerBenchmarkTests(unittest.TestCase):
             outcome=b.read(shadow_root/'shadow_accuracy.json')
             self.assertTrue(outcome['passed'])
             self.assertEqual(outcome['checked_rows'],256)
+            self.assertEqual(outcome['draft_checked_rows'],192)
+            self.assertEqual(outcome['draft_mismatched_steps'],0)
 
             a.spec_shadow=False
             a.spec_timing=True

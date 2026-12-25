@@ -329,6 +329,8 @@ def install(runtime_config):
         if projection is not None:
             propose = drafter.propose
             sample_draft = drafter.sample_draft
+            draft_shadow = os.getenv("LIGHTHEAD_SPEC_TARGET_SHADOW") == "1"
+            draft_shadow_rows = draft_shadow_bad = 0
 
             @functools.wraps(propose)
             def live_propose(*args, **kwargs):
@@ -343,6 +345,7 @@ def install(runtime_config):
                 hidden_states, sample_src_positions, idx_mapping, temperature, seeds,
                 draft_step, draft_logits, spec_step_idx=0, num_steps=1,
             ):
+                nonlocal draft_shadow_rows,draft_shadow_bad
                 if (projection.in_sample.get() and draft_logits is None
                         and drafter.acceptance_estimator is None):
                     probe=None
@@ -358,6 +361,17 @@ def install(runtime_config):
                             return probe.draft(output,lambda:sample_draft(
                                 hidden_states,sample_src_positions,idx_mapping,temperature,seeds,
                                 draft_step,draft_logits,spec_step_idx,num_steps))
+                        if draft_shadow:
+                            # Diagnostic only: the original greedy consumer gets
+                            # the identical hidden states and request metadata.
+                            reference=sample_draft(hidden_states,sample_src_positions,idx_mapping,
+                                temperature,seeds,draft_step,draft_logits,spec_step_idx,num_steps)
+                            matched=torch.equal(output,reference)
+                            draft_shadow_rows+=output.numel()
+                            draft_shadow_bad+=int(not matched)
+                            # Every step is logged in this untimed audit so the
+                            # final snapshot cannot conceal a mismatch.
+                            print(f'[LightHead] TP1 speculative draft shadow checked={draft_shadow_rows} mismatch={draft_shadow_bad}',flush=True)
                         return output
                 return sample_draft(
                     hidden_states, sample_src_positions, idx_mapping, temperature, seeds,
