@@ -596,6 +596,23 @@ def install(runtime_config):
                 q_rescue=qualify_rescue_size(lambda t:projection(t,w),
                     (x,torch.randn_like(x)*.125),opt["k"]) if compatible else 0
                 path_options.update(spec_rowwise=True,spec_rescue_q=q_rescue,spec_timing=spec_profiler is not None)
+                # Experiment only on large buckets; preserve the existing
+                # independently qualified legacy rescue if any new capture fails.
+                if q_rescue and m>=64 and os.getenv('LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE')=='1':
+                    from lighthead.native.lt_backend.spec_row_rescue import qualify_rescue_sizes
+                    from lighthead.native.lt_backend.dense_rescue_policy import qualification_buckets
+                    try:
+                        qs=qualify_rescue_sizes(lambda t:projection(t,w),
+                            (x,torch.randn_like(x)*.125),opt["k"])
+                        buckets=qualification_buckets(q_rescue,qs,m)
+                        if len(buckets)>1:path_options['spec_rescue_qs']=buckets
+                        print(f'[LightHead] TP1 speculative M={m} dense rescue requested Q={buckets}',flush=True)
+                    except RuntimeError as exc:
+                        # An allocation/unsupported-shape failure in the
+                        # optional probe must not discard the legacy path.
+                        torch.cuda.synchronize(w.device)
+                        torch.cuda.empty_cache()
+                        print(f'[LightHead] TP1 speculative M={m} multi dense rescue qualification unavailable: {exc}; keeping Q={q_rescue}',flush=True)
                 from .spec_sampling import compact_enabled
                 use_compact=bool(compatible and compact_enabled(runner))
                 stoch_direct=os.getenv('LIGHTHEAD_SPEC_STOCH_DIRECT','1')
@@ -721,18 +738,19 @@ def install(runtime_config):
                             if not check_results(p,stock):
                                 raise SpecSamplingQualificationError(f'LightHead {role} post-rescue qualification mismatch M={m}')
                         if p.spec_rowwise:
-                            # Exercise a single intentionally rejected row and
-                            # require both its full logits and the other rows'
-                            # native filtered distributions to be correct.
-                            p.spec_force_rows[0]=True
-                            try:
-                                p.graph.replay()
-                                actual=materialize(p) if p.spec_compact else p.y
-                                if (not torch.isfinite(actual[0]).all().item()
-                                        or not validate_sampling_projection(stock,actual,p.spec_max_k,support_only=True)
-                                        or (p.spec_compact and not check_results(p,stock))):
-                                    raise SpecSamplingQualificationError(f'LightHead {role} row rescue mismatch M={m}')
-                            finally:p.spec_force_rows.zero_()
+                            from lighthead.native.lt_backend.dense_rescue_policy import forced_probe_counts
+                            # Exercise mixed rescue at the lower boundary of
+                            # each qualified bucket, including the original Q.
+                            for count in forced_probe_counts(p.spec_rescue_qs):
+                                p.spec_force_rows[:count].fill_(True)
+                                try:
+                                    p.graph.replay()
+                                    actual=materialize(p) if p.spec_compact else p.y
+                                    if (not torch.isfinite(actual[:count]).all().item()
+                                            or not validate_sampling_projection(stock,actual,p.spec_max_k,support_only=True)
+                                            or (p.spec_compact and not check_results(p,stock))):
+                                        raise SpecSamplingQualificationError(f'LightHead {role} row rescue mismatch M={m} forced={count}')
+                                finally:p.spec_force_rows.zero_()
 
             if greedy_logits:
                 p=None
@@ -741,17 +759,21 @@ def install(runtime_config):
                     if path_options.get('draft_rescue_q'):
                         attempts.append(dict(path_options,draft_rescue_q=0))
                     if path_options.get('spec_rowwise'):
+                        if path_options.get('spec_rescue_qs'):
+                            # Retry the identical legacy path first, before
+                            # disabling unrelated compact/direct optimizations.
+                            attempts.append(dict(path_options,spec_rescue_qs=()))
                         if path_options.get('spec_candidate_rescue'):
                             attempts.append(dict(attempts[-1],spec_candidate_rescue=False))
                         if path_options.get('spec_direct'):
                             attempts.append(dict(attempts[-1],spec_direct=False))
                         if path_options.get('spec_compact'):
                             if path_options.get('spec_rescue_q'):
-                                attempts.append(dict(attempts[-1],spec_rescue_q=0))
-                            attempts.append(dict(path_options,spec_compact=False,spec_direct=False))
+                                attempts.append(dict(attempts[-1],spec_rescue_q=0,spec_rescue_qs=()))
+                            attempts.append(dict(path_options,spec_compact=False,spec_direct=False,spec_rescue_qs=()))
                         if path_options.get('spec_rescue_q'):
-                            attempts.append(dict(attempts[-1],spec_rescue_q=0))
-                        attempts.append(dict(attempts[-1],spec_rowwise=False,spec_rescue_q=0))
+                            attempts.append(dict(attempts[-1],spec_rescue_q=0,spec_rescue_qs=()))
+                        attempts.append(dict(attempts[-1],spec_rowwise=False,spec_rescue_q=0,spec_rescue_qs=()))
                     for attempt_index,attempt in enumerate(attempts):
                         try:
                             p=capture_path(attempt)
@@ -759,7 +781,7 @@ def install(runtime_config):
                             break
                         except Exception as exc:
                             if attempt_index+1==len(attempts):raise
-                            print(f'[LightHead] TP1 speculative {role} M={m} optimized route unavailable (compact={attempt.get("spec_compact",False)}, direct={attempt.get("spec_direct",False)}, Q={attempt.get("spec_rescue_q",0)}): {exc}; trying fallback',flush=True)
+                            print(f'[LightHead] TP1 speculative {role} M={m} optimized route unavailable (compact={attempt.get("spec_compact",False)}, direct={attempt.get("spec_direct",False)}, Q={attempt.get("spec_rescue_q",0)}, buckets={attempt.get("spec_rescue_qs",())}): {exc}; trying fallback',flush=True)
                             p=None
                             torch.cuda.synchronize(w.device)
                 except SpecSamplingQualificationError as exc:
@@ -913,6 +935,9 @@ def install(runtime_config):
                 rescue_ms={m:p.spec_rescue_q for m,p in paths.items() if p.spec_rowwise}
                 plugin.LOADED['lighthead_runtime']['speculative_target_sampling_rescue_shapes']=rescue_ms
                 print(f'[LightHead] TP1 speculative target_sampling row rescue qualified M:Q={rescue_ms}',flush=True)
+                rescue_buckets_ms={m:p.spec_rescue_qs for m,p in paths.items() if p.spec_rowwise}
+                plugin.LOADED['lighthead_runtime']['speculative_target_sampling_rescue_buckets']=rescue_buckets_ms
+                print(f'[LightHead] TP1 speculative target_sampling dense rescue buckets qualified M:Q={rescue_buckets_ms}',flush=True)
                 if rescue_ms:mode_label+=' (row fallback enabled)'
                 compact_ms=[m for m,p in paths.items() if p.spec_compact]
                 stoch_direct_ms=[m for m,p in paths.items() if p.spec_direct]

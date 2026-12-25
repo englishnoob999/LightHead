@@ -56,6 +56,20 @@ class SpecTimingProbe:
                           stock_reject_us=e['stock_head'].elapsed_time(e['stock_end'])*1000)
             timer=getattr(self.path,'spec_timing',None)
             if timer is not None:values.update(timer.spans())
+            count=getattr(self.path,'spec_dense_count',None)
+            if count is not None:
+                from lighthead.native.lt_backend.dense_rescue_policy import selected_bucket
+                failed=int(count.item())
+                route=int(self.path.route.item())
+                qs=getattr(self.path,'spec_rescue_qs',())
+                bucket=selected_bucket(failed,route==0,self.path.m,qs)
+                values.update(dense_failed_rows=failed,dense_computed_rows=bucket,
+                              dense_full_pct=100*int(failed>0 and route==0),
+                              dense_partial_pct=100*int(route==2))
+                # A mean per-bucket indicator yields actual use frequency,
+                # while keeping the normal route counters untouched.
+                for q in qs:
+                    values[f'dense_q{q}_pct']=100*int(route==2 and bucket==q)
             # Candidate inflation matters for the initial norm quantization
             # experiment. These diagnostic reductions occur only after the
             # paired timing events have completed; never on normal replay.

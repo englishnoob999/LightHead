@@ -63,6 +63,8 @@ def parser():
                    help="Sample one of every N target/draft replays in TP1 --spec-timing")
     p.add_argument("--fused-restore", action="store_true",
                    help="Fuse exact FP32 upper-bound restoration with residual refinement (experimental)")
+    p.add_argument("--spec-multi-dense-rescue", action="store_true",
+                   help="Experimental qualified multiple TP1 speculative dense rescue buckets at M>=64")
     p.add_argument("--spec-sparse-union", action=argparse.BooleanOptionalAction, default=True,
                    help="Compact Native rescue from sparse lists (default on)")
     p.add_argument("--tp2-query-mode", choices=("direct_fused","direct_fused_global"), default="direct_fused_global",
@@ -138,6 +140,8 @@ def validate(a):
     if a.spec_timing and (not a.draft_model or a.reuse_stock or
                          (a.tp==2 and not a.spec_shadow) or (a.tp==1 and a.spec_shadow)):
         raise ValueError("--spec-timing: TP1 standalone, TP2 with --spec-shadow; no Stock reuse")
+    if a.spec_multi_dense_rescue and (a.tp!=1 or not a.draft_model or a.dtype!="half"):
+        raise ValueError("--spec-multi-dense-rescue requires FP16 TP1 EAGLE3")
     if a.spec_candidate_overlap and (not a.spec_timing or a.tp!=1 or a.fused_restore):
         raise ValueError("--spec-candidate-overlap needs TP1 --spec-timing without fused restore")
     if a.spec_timing_every<1:
@@ -231,6 +235,7 @@ def server_env(a, mode, witness_dir=None, base=None):
             if a.tp==1:env["LIGHTHEAD_SERVING_DIAGNOSTICS_FILE"]=str(a.out.resolve()/"lighthead"/"route_diagnostics.json")
             else:env.update(LIGHTHEAD_TP2_SERVING_DIAGNOSTICS="1",LIGHTHEAD_TP2_DEVICE_COVERAGE="1")
         if a.draft_model:
+            if a.spec_multi_dense_rescue:env["LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE"]="1"
             env["LIGHTHEAD_SPEC_SPARSE_UNION"]="1" if a.spec_sparse_union else "0"
             env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 or tp2_draft_requested(a) else "0",
                        LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
@@ -572,7 +577,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_SPEC_TIMING_EVERY","LIGHTHEAD_SPEC_CANDIDATE_OVERLAP","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_SPEC_TIMING_EVERY","LIGHTHEAD_SPEC_CANDIDATE_OVERLAP","LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
@@ -660,12 +665,13 @@ def run(a):
         lines=[line for line in log.splitlines() if "[LightHead] spec timing target" in line]
         overlap=[line for line in log.splitlines() if "[LightHead] spec candidate overlap " in line]
         (root/"profile.log").write_text("\n".join(lines+overlap)+("\n" if lines or overlap else ""))
+        from .spec_overlap_report import report
+        data,md=report(log)
+        write(root/"profile.json",data)
+        (root/"profile_summary.md").write_text(md)
+        print(md,flush=True)
         if a.spec_candidate_overlap:
-            from .spec_overlap_report import report
-            data,md=report(log)
             write(root/"candidate_overlap.json",data)
-            (root/"profile_summary.md").write_text(md)
-            print(md,flush=True)
             # A missing initial list is not equivalent to zero overlap.
             observed=any(row["stage"]=="initial" and row["groups"]>0 for row in data["overlap"])
             manifest["candidate_overlap_observed"]=observed

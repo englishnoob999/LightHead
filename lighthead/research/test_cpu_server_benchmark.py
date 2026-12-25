@@ -124,6 +124,19 @@ class ServerBenchmarkTests(unittest.TestCase):
             self.assertEqual(lh['LIGHTHEAD_TP2_SPEC_TIMING'],'1')
             self.assertNotIn('LIGHTHEAD_SPEC_TIMING',lh)
 
+    def test_tp1_multi_dense_rescue_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d)
+            a.spec_multi_dense_rescue=True
+            with self.assertRaises(ValueError):b.validate(a)
+            a.draft_model='example/draft'
+            b.validate(a)
+            lh=b.server_env(a,'lighthead',base={})
+            self.assertEqual(lh['LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE'],'1')
+            self.assertNotIn('LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE',b.server_env(a,'stock',base=lh))
+            a.spec_multi_dense_rescue=False
+            self.assertNotIn('LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE',b.server_env(a,'lighthead',base=lh))
+
     def test_tp1_candidate_overlap_diagnostic(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)

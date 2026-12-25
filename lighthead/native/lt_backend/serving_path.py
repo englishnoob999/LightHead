@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_rescue_qs=(),spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -73,6 +73,9 @@ class DynamicServingPath(DynamicCapacityPath):
             raise ValueError('stochastic verification requires candidate logits output')
         self.spec_rowwise=bool(self.spec_sampling and spec_rowwise and m>1)
         self.spec_rescue_q=int(spec_rescue_q) if self.spec_rowwise else 0
+        from .dense_rescue_policy import rescue_buckets
+        self.spec_rescue_qs=rescue_buckets(self.spec_rescue_q,
+            spec_rescue_qs if self.spec_rowwise else (),m)
         self.spec_compact=bool(spec_compact and self.spec_rowwise)
         self.spec_candidate_rescue=bool(spec_candidate_rescue and self.spec_compact)
         self.spec_direct=bool(spec_direct and self.spec_compact and x.dtype==torch.float16)

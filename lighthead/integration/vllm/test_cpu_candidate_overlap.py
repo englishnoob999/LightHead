@@ -51,12 +51,13 @@ class CandidateOverlapTests(unittest.TestCase):
 
     def test_report_latest_cumulative_and_missing_data(self):
         t=summarize([1,1],[0,1],[2,2],[[1,2],[2,3]],[0,0],10)
-        log='\n'.join(['[LightHead] spec timing target Q=128 samples=1 mean_M=120.0 mismatches=0 refine_us=350.0',
+        log='\n'.join(['[LightHead] spec timing target Q=128 samples=1 mean_M=120.0 mismatches=0 refine_us=350.0 dense_failed_rows=6.0 dense_computed_rows=8.0 dense_q8_pct=100.0',
                        format_line(128,'initial',1,t),format_line(128,'initial',2,{k:v*2 for k,v in t.items()})])
         d,md=report(log)
         self.assertEqual(d['overlap'][0]['groups'],2)
         self.assertEqual(d['overlap'][0]['ideal_reuse_pct'],25.)
         self.assertIn('350.00',md)
+        self.assertIn('Q8 step %',md)
         self.assertEqual(len(d['overlap']),1)
 
 

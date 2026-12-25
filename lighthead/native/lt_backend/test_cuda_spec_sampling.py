@@ -260,7 +260,49 @@ class SpecSamplingGPU(unittest.TestCase):
     def test_compact_rescue_graph(self):
         self._rowwise_rescue_graph(True)
 
-    def _rowwise_rescue_graph(self,compact):
+    def test_multi_dense_rescue_planner_graph_128(self):
+        from .spec_row_rescue import _plan_dense_multi
+        from .dense_rescue_policy import selected_bucket
+        m,qs=128,(4,8,16,32)
+        dev='cuda'
+        done=torch.ones(m,device=dev,dtype=torch.bool)
+        force=torch.zeros((),device=dev,dtype=torch.bool)
+        ids=torch.zeros(qs[-1],device=dev,dtype=torch.long)
+        count=torch.zeros((),device=dev,dtype=torch.int32)
+        flags=torch.empty(len(qs),device=dev,dtype=torch.bool)
+        full=torch.empty((),device=dev,dtype=torch.bool)
+        route=torch.zeros((),device=dev,dtype=torch.int32)
+        routes=torch.zeros(7,device=dev,dtype=torch.int64)
+        actual=torch.full((),m,device=dev,dtype=torch.int32)
+        def run():
+            _plan_dense_multi[(1,)](done,force,ids,count,flags,full,route,routes,actual,m,qs,qs[-1],m,num_warps=1)
+        run()
+        torch.cuda.synchronize()
+        graph=torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):run()
+        for real,failed,forced in ((128,0,False),(128,1,False),(128,5,False),
+                (128,9,False),(128,17,False),(128,33,False),(128,5,True),
+                (75,8,False),(75,0,False),(128,3,False)):
+            actual.fill_(real);force.fill_(forced);routes.zero_()
+            # Padded rows are intentionally failed: never count them.
+            done.zero_();done[:real].fill_(True)
+            fail=list(range(0,failed*2,2))
+            if fail:done.index_fill_(0,torch.tensor(fail,device=dev),False)
+            graph.replay()
+            q=selected_bucket(failed,forced,m,qs)
+            self.assertEqual(int(count.item()),failed)
+            self.assertEqual(flags.tolist(),[q==b for b in qs])
+            self.assertEqual(bool(full.item()),q==m)
+            self.assertEqual(route.item(),0 if q==m else 2 if q else 1)
+            self.assertEqual(routes[3:].tolist(),[real-failed,failed if q in qs else 0,failed if q==m else 0,q])
+            if q in qs:self.assertEqual(ids[:failed].tolist(),fail)
+
+    def test_multi_dense_rescue_graph(self):
+        for compact in (False,True):
+            with self.subTest(compact=compact):
+                self._rowwise_rescue_graph(compact,multi=True)
+
+    def _rowwise_rescue_graph(self,compact,multi=False):
 
         import torch.nn.functional as F
         from lighthead.integration.graph_runtime.conditional import capture_if
@@ -287,7 +329,7 @@ class SpecSamplingGPU(unittest.TestCase):
         p=SimpleNamespace(x=x,m=m,n=n,d=d,capmax=c,active_caps=[c],
             force=torch.zeros((),device=dev,dtype=torch.bool),
             spec_force_rows=torch.zeros(m,device=dev,dtype=torch.bool),
-            spec_rescue_q=1,spec_actual_m=torch.full((),m,device=dev,dtype=torch.int32),policy='qualified',head=SimpleNamespace(w=w,native_linear=F.linear),
+            spec_rescue_q=1,spec_rescue_qs=(1,2) if multi else (),spec_actual_m=torch.full((),m,device=dev,dtype=torch.int32),policy='qualified',head=SimpleNamespace(w=w,native_linear=F.linear),
             gather=gather,enabled=torch.ones(1,device=dev,dtype=torch.bool),
             y=torch.empty((m,n),device=dev,dtype=x.dtype),
             route=torch.zeros((),device=dev,dtype=torch.int32),
@@ -334,7 +376,10 @@ class SpecSamplingGPU(unittest.TestCase):
                 self.assertTrue(torch.equal(actual[row],expected))
         check([False]*m,False,1,[4,0,0,0])
         check([False,True,False,False],False,2,[3,1,0,1])
-        check([True,False,True,False],False,0,[2,0,2,4])
+        if multi:
+            check([True,False,True,False],False,2,[2,2,0,2])
+            check([True,True,True,False],False,0,[1,0,3,4])
+        else:check([True,False,True,False],False,0,[2,0,2,4])
         check([False]*m,True,0,[0,0,4,4])
         check([False]*m,False,1,[4,0,0,0])
         if compact:

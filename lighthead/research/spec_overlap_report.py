@@ -41,6 +41,15 @@ def report(log):
     md+=table([r for r in data['timing'] if r['role']=='target'],
         ('Q','LH total','LH project','LH post','Stock head','Stock rejection','Direct','Native union','Sampler rescue','Dense rescue'),
         ('q','lh_us','lh_project_us','lh_post_us','stock_head_us','stock_reject_us','direct_us','native_union_us','sampler_rescue_us','dense_rescue_us'))
+    targets=[r for r in data['timing'] if r['role']=='target']
+    if any('dense_failed_rows' in r for r in targets):
+        buckets=sorted({int(k[7:-4]) for r in targets for k in r if re.fullmatch(r'dense_q\d+_pct',k)})
+        md+=['','## Dense rescue work per sampled replay','']
+        md+=table(targets,('Q','Failed rows','Computed rows','Full step %','Partial step %')+
+            tuple(f'Q{q} step %' for q in buckets),
+            ('q','dense_failed_rows','dense_computed_rows','dense_full_pct','dense_partial_pct')+
+            tuple(f'dense_q{q}_pct' for q in buckets))
+        md+=['','Computed rows include padding: original M-bucket on full rescue, selected Q on partial rescue.']
     md+=['','## Same-request candidate overlap (non-seed IDs only)','']
     md+=table(data['overlap'],('Q','Stage','Samples','Groups','Rows','Occurrences','Distinct within requests','Ideal reuse %','Adjacent Jaccard %','Excluded groups','Position','Screen invalid','Count/cap','IDs'),
         ('q','stage','samples','groups','rows','occurrences','unique','ideal_reuse_pct','adjacent_jaccard_pct','excluded_groups','excluded_position','excluded_bad','excluded_count','excluded_ids'))

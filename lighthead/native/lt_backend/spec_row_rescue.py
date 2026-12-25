@@ -4,7 +4,8 @@ Native candidate values, original token IDs and vLLM rejection sampling are
 unchanged. Invalid rows never poison the rest of the batch. A bounded rescue
 GEMM evaluates only packed failed rows; if its shape cannot reproduce the
 stock top-k support, or the number of failed rows exceeds Q, retain the original
-M-row dense projection. No host decisions or nested conditional graph nodes.
+M-row dense projection. Multiple qualified Q buckets are opt-in; a flat GPU
+planner selects exactly one. No host decisions or nested conditional graph nodes.
 """
 import torch
 import torch.nn.functional as F
@@ -16,6 +17,7 @@ from lighthead.bounds.screening.union_dispatch import compact_candidates,select_
 from lighthead.core.metadata.kernels import pack_union
 from .union_rescue import run_grouped_native_rescue
 from .spec_sampling import certify_support,topk_equivalent
+from .dense_rescue_policy import rescue_buckets
 
 
 def rescue_sizes(m):
@@ -72,7 +74,7 @@ def _plan_dense(Done,Force,Ids,Count,Small,Full,Route,Routes,ActualM,
     partial=(n>0)&(n<=Q)&~tl.load(Force)
     full=(n>0)&~partial
     if Q>0:
-        ordered=tl.sort(tl.where(fail,r,M))
+        ordered=tl.sort(tl.where(fail,r,M),descending=False)
         tl.store(Ids+r,tl.where(partial&(ordered<M),ordered,0).to(tl.int64),r<Q)
     tl.store(Count,n)
     tl.store(Small,partial)
@@ -84,6 +86,33 @@ def _plan_dense(Done,Force,Ids,Count,Small,Full,Route,Routes,ActualM,
     tl.atomic_add(Routes+5,tl.where(full,n,0).to(tl.int64),sem='relaxed')
     tl.atomic_add(Routes+6,tl.where(full,M,tl.where(partial,Q,0)).to(tl.int64),sem='relaxed')
 
+
+
+@tr.jit
+def _plan_dense_multi(Done,Force,Ids,Count,Flags,Full,Route,Routes,ActualM,
+                      M:tl.constexpr,QS:tl.constexpr,MAXQ:tl.constexpr,B:tl.constexpr):
+    r=tl.arange(0,B)
+    real=tl.load(ActualM)
+    active=r<real
+    fail=active&~tl.load(Done+r,active,True)
+    n=tl.sum(fail.to(tl.int32),0)
+    allowed=(n>0)&~tl.load(Force)
+    selected=tl.full((),0,tl.int32)
+    for i in tl.static_range(len(QS)):
+        use=allowed&(selected==0)&(n<=QS[i])
+        tl.store(Flags+i,use)
+        selected=tl.where(use,QS[i],selected)
+    partial=selected>0
+    full=(n>0)&~partial
+    ordered=tl.sort(tl.where(fail,r,M),descending=False)
+    tl.store(Ids+r,tl.where(partial&(ordered<M),ordered,0).to(tl.int64),r<MAXQ)
+    tl.store(Count,n)
+    tl.store(Full,full)
+    tl.store(Route,tl.where(full,0,tl.where(partial,2,1)))
+    tl.atomic_add(Routes+3,(real-n).to(tl.int64),sem='relaxed')
+    tl.atomic_add(Routes+4,tl.where(partial,n,0).to(tl.int64),sem='relaxed')
+    tl.atomic_add(Routes+5,tl.where(full,n,0).to(tl.int64),sem='relaxed')
+    tl.atomic_add(Routes+6,tl.where(full,M,selected).to(tl.int64),sem='relaxed')
 
 @tr.jit
 def _scatter_dense(Logits,Ids,Count,Out,N:tl.constexpr,B:tl.constexpr):
@@ -105,24 +134,36 @@ def _copy_full_failed(Logits,Done,Out,N:tl.constexpr,B:tl.constexpr):
 
 
 def finish_dense(path,if_body,done,project):
-    m,n,q=path.m,path.n,path.spec_rescue_q
+    m,n=path.m,path.n
+    qs=rescue_buckets(path.spec_rescue_q,getattr(path,'spec_rescue_qs',()),m)
     dev=path.x.device
+    q=qs[-1] if qs else 0
     ids=torch.zeros(max(1,q),device=dev,dtype=torch.long)
     count=torch.zeros((),device=dev,dtype=torch.int32)
-    small=torch.empty((),device=dev,dtype=torch.bool)
-    full=torch.empty_like(small)
-    _plan_dense[(1,)](done,path.force,ids,count,small,full,path.route,
-                      path.route_counts,path.spec_actual_m,m,q,tr.next_power_of_2(m),num_warps=1)
-    if q:
-        def rescue():
-            values=project(path.x.index_select(0,ids))
-            # Warmup runs every body: bound writes by Q even if the plan
-            # selected a full-M fallback, and leave its output untouched then.
+    full=torch.empty((),device=dev,dtype=torch.bool)
+    if len(qs)>1:
+        flags=torch.empty(len(qs),device=dev,dtype=torch.bool)
+        _plan_dense_multi[(1,)](done,path.force,ids,count,flags,full,path.route,
+            path.route_counts,path.spec_actual_m,m,qs,q,tr.next_power_of_2(m),num_warps=1)
+    else:
+        small=torch.empty((),device=dev,dtype=torch.bool)
+        _plan_dense[(1,)](done,path.force,ids,count,small,full,path.route,
+                          path.route_counts,path.spec_actual_m,m,q,tr.next_power_of_2(m),num_warps=1)
+        flags=(small,)
+    # Keep the graph-owned count alive for the paired diagnostic and startup
+    # qualification. No extra GPU op, nor a readback during timed serving.
+    path.spec_dense_count=count
+    for i,q in enumerate(qs):
+        small=flags[i]
+        selected_ids=ids if q==ids.numel() else ids[:q]
+        def rescue(q=q,small=small,selected_ids=selected_ids):
+            values=project(path.x.index_select(0,selected_ids))
+            # Warmup runs every body: bound inactive writes by selected Q.
             safe_count=torch.where(small,count,0)
-            _scatter_dense[(tr.cdiv(n,256),q)](values,ids,safe_count,path.y,n,256,num_warps=4)
+            _scatter_dense[(tr.cdiv(n,256),q)](values,selected_ids,safe_count,path.y,n,256,num_warps=4)
             if getattr(path,"spec_compact",False):
                 from .spec_compact_path import dense_rescue
-                dense_rescue(path,values,ids,count,small)
+                dense_rescue(path,values,selected_ids,count,small)
         if_body(small,rescue)
     def dense():
         values=project(path.x)
