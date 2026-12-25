@@ -16,6 +16,7 @@ def main():
     torch.cuda.set_device(local);dev=torch.device('cuda',local)
     dist.init_process_group('nccl')
     group=new_graph_group(rank)
+    graph=None
     try:
         t=torch.zeros(8,device=dev,dtype=torch.float32)
         bad=torch.zeros(8,device=dev,dtype=torch.int32)
@@ -39,9 +40,19 @@ def main():
                 if other==forced_rank or (other==bad_rank and i==1):continue
                 expected[i]=max(i+rank*10,i+other*10)
             if not torch.equal(t,expected):raise RuntimeError(f'rank {rank} cutoff mismatch')
-        if rank==0:print('TP2 Spec captured global cutoff: PASS (force, bad rows, padding, replay)',flush=True)
+        if rank==0:print('TP2 Spec captured global cutoff comparisons: PASS (force, bad rows, padding, replay)',flush=True)
     finally:
-        dist.destroy_process_group(group);dist.destroy_process_group()
+        # A captured NCCL collective retains communicator resources until
+        # the CUDA graph is destroyed. Release it before shutting down NCCL.
+        torch.cuda.synchronize(dev)
+        if graph is not None:
+            graph.reset()
+            del graph
+        torch.cuda.synchronize(dev)
+        if rank==0:print('TP2 Spec captured global cutoff: graph released; shutting down NCCL',flush=True)
+        dist.destroy_process_group(group)
+        dist.destroy_process_group()
+    if rank==0:print('TP2 Spec captured global cutoff: PASS (including NCCL shutdown)',flush=True)
 
 
 if __name__=='__main__':main()
