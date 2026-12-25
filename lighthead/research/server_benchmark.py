@@ -115,6 +115,7 @@ def parser():
     p.add_argument("--skip-witness", action="store_true",
                    help="Measure stock without claiming Qrita dispatch (unverified stock label)")
     p.add_argument("--reuse-stock", type=Path, help="Reuse completed benchmark Stock rows and witness; measure only LightHead")
+    p.add_argument("--stock-only", action="store_true", help="Measure Stock only, without LightHead or shadow verification")
     p.add_argument("--stock-last", action="store_true", help="Reverse the order of the timed arms")
     return p
 
@@ -143,6 +144,8 @@ def device_requested(a,*,speculative=False):
 
 
 def validate(a):
+    if getattr(a,"stock_only",False) and (a.reuse_stock or a.stock_last or a.spec_shadow or a.spec_timing or a.coverage_audit or a.tp2_serving_shadow or a.tp2_serving_profile):
+        raise ValueError("--stock-only excludes Stock reuse, reversed order and diagnostics")
     if getattr(a,"mtp",False) and a.draft_model:raise ValueError("--mtp and --draft-model are mutually exclusive")
     if getattr(a,"mtp_index_share",False) and not getattr(a,"mtp",False):raise ValueError("--mtp-index-share requires --mtp")
     if getattr(a,"mtp",False) and (a.dtype!="half" or a.tp2_spec_draft):raise ValueError("MTP requires FP16 target and Native draft")
@@ -536,19 +539,21 @@ def summary(rows,a,evidence,shapes,spec_evidence=None):
     result=[]
     for c in a.concurrency:
         d={mode:[r["output_tok_s"] for r in rows if r["mode"]==mode and r["c"]==c] for mode in MODES}
-        if not all(d.values()):continue
-        s,l=(statistics.median(d[mode]) for mode in MODES)
+        stock_only=getattr(a,"stock_only",False)
+        if not d["stock"] or (not stock_only and not d["lighthead"]):continue
+        s=statistics.median(d["stock"])
+        l=None if stock_only else statistics.median(d["lighthead"])
         result.append(dict(model=a.model,platform=a.platform,tp=a.tp,c=c,stock_sampler=evidence["sampler"] if evidence["per_c_witness"].get(str(c),False) else "stock_unverified",
                            stock_dispatch_witnessed=evidence["per_c_witness"].get(str(c),False),
                            lighthead_qualified_shapes=";".join(map(str,shapes)),
                            decoding=spec_method(a),
                            draft_model=a.draft_model or "",num_speculative_tokens=a.num_speculative_tokens if spec_enabled(a) else 0,
-                           acceleration_status=spec_evidence["status"] if spec_evidence else ("qualified" if shapes else "not_qualified"),
+                           acceleration_status="stock_only" if stock_only else spec_evidence["status"] if spec_evidence else ("qualified" if shapes else "not_qualified"),
                            draft_qualified_shapes=";".join(map(str,spec_evidence["draft_shapes"])) if spec_evidence else "",
-                           stock_tok_s=s,lighthead_tok_s=l,gain_pct=100*(l/s-1),
+                           stock_tok_s=s,lighthead_tok_s=l,gain_pct=None if l is None else 100*(l/s-1),
                            stock_repeats=len(d["stock"]),lighthead_repeats=len(d["lighthead"]),
                            stock_min=min(d["stock"]),stock_max=max(d["stock"]),
-                           lighthead_min=min(d["lighthead"]),lighthead_max=max(d["lighthead"])))
+                           lighthead_min=min(d["lighthead"],default=None),lighthead_max=max(d["lighthead"],default=None)))
     return result
 
 
@@ -820,7 +825,7 @@ def run(a):
     print("[serving] stock sampler:",evidence["sampler"],"per-C witness:",evidence["per_c_witness"],flush=True)
     if not evidence["full_vocab_dispatch_confirmed"]:
         print("[serving] WARNING: no native Triton dispatch evidence; results are unverified Stock, not Qrita.",flush=True)
-    modes=("lighthead",) if a.reuse_stock else (tuple(reversed(MODES)) if a.stock_last else MODES)
+    modes=("stock",) if a.stock_only else ("lighthead",) if a.reuse_stock else (tuple(reversed(MODES)) if a.stock_last else MODES)
     for mode in modes:
         folder=root/mode;folder.mkdir()
         print(f"[serving] starting timed {mode}",flush=True)
@@ -875,7 +880,9 @@ def run(a):
     write(root/"manifest.json",manifest)
     print(f"Stock sampler: {evidence['sampler']} (per-C evidence in summary.csv)")
     print(f"{'C':>4} {'Stock tok/s':>14} {'LightHead tok/s':>17} {'Gain':>10}",flush=True)
-    for r in result:print(f"{r['c']:4d} {r['stock_tok_s']:14.2f} {r['lighthead_tok_s']:17.2f} {r['gain_pct']:+9.2f}%")
+    for r in result:
+        if a.stock_only:print(f"{r['c']:4d} {r['stock_tok_s']:14.2f} {'—':>17} {'—':>10}")
+        else:print(f"{r['c']:4d} {r['stock_tok_s']:14.2f} {r['lighthead_tok_s']:17.2f} {r['gain_pct']:+9.2f}%")
     return root
 
 

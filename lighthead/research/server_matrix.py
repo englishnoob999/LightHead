@@ -212,6 +212,23 @@ def read_completed(out, case, a):
         return None
 
 
+def read_stock_only(out,case,a):
+    """Partial result, never counted as a qualified comparison."""
+    try:
+        child=read(out/"manifest.json");st=child["settings"]
+        if not child.get("complete") or not st.get("stock_only"):return None
+        if any(st.get(k)!=v for k,v in dict(model=case.model,tp=case.tp,dtype=case.dtype,
+                   mtp=case.mtp,concurrency=a.concurrency,repeats=a.repeats).items()):return None
+        with (out/"summary.csv").open(newline="",encoding="utf-8") as f:
+            rows=list(csv.DictReader(f))
+        if len(rows)!=len(a.concurrency) or {int(r["c"]) for r in rows}!=set(a.concurrency):return None
+        if any(r["model"]!=case.model or int(r["tp"])!=case.tp or r["decoding"]!=case.decoding or
+               int(r["stock_repeats"])!=a.repeats or int(r["lighthead_repeats"])!=0 or
+               not math.isfinite(float(r["stock_tok_s"])) or float(r["stock_tok_s"])<=0 for r in rows):return None
+        return child,rows
+    except (OSError,ValueError,TypeError,KeyError):return None
+
+
 def report(root, manifest, a):
     rows=[]
     head="| Model | TP | Decoding | Status | Stock sampler | "+" | ".join(f"C{c}" for c in a.concurrency)+" |"
@@ -239,12 +256,22 @@ def report(root, manifest, a):
             cell=" | ".join(cells)
         else:
             status=entry.get("status","pending");sampler="—";cell=" | ".join("—" for _ in a.concurrency)
+            stock_path=entry.get("stock_path")
+            partial=read_stock_only(root/stock_path,case,a) if stock_path else None
+            if partial:
+                child,rr=partial
+                by_c={int(r["c"]):r for r in rr}
+                labels={r["stock_sampler"] for r in rr}
+                sampler=next(iter(labels)) if len(labels)==1 else "mixed"
+                status="stock_only (MTP audit unresolved)"
+                cell=" | ".join(f"{float(by_c[c]['stock_tok_s']):.2f} → —" for c in a.concurrency)
+                rows.extend(dict(case=case.key,run_path=stock_path,git_revision=child.get("git_revision"),**r) for r in rr)
         decoding=f"MTP ({a.mtp_tokens} tokens, Native draft)" if case.mtp else "EAGLE3 (3 tokens)" if case.draft else "Plain"
         lines.append(f"| {case.model} | {case.tp} | {decoding} | {status} | {sampler} | {cell} |")
     lines += ["","\\* Stock native Triton dispatch was not established for this concurrency.",
               "† LightHead qualification or expected replay evidence was not established. Inspect server logs.",
               "TP2 EAGLE3 requests Native compact greedy draft and stochastic target acceleration. The status reports observed replay."]
-    if any(c.mtp for c in cases(a)):lines.append("MTP uses unchanged Native draft; target-only acceleration must pass its separate same-state audit.")
+    if any(c.mtp for c in cases(a)):lines.append("MTP measures Stock first; target-only acceleration must pass its separate same-state audit. Stock-only rows are not qualified comparisons.")
     if rows:csvwrite(root/"matrix_summary.csv",rows)
     (root/"matrix_summary.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
     return lines
@@ -266,8 +293,12 @@ def execute(a, *, runner=subprocess.run):
     if a.dry_run:
         for case in cases(a):
             path=root/case.key/"attempt-001"
-            if case.mtp:print(shlex.join(mtp_shadow_command(a,case,path)))
-            print(shlex.join(command(a,case,path)))
+            if case.mtp:
+                stock_path=path.with_name(path.name+"-stock")
+                print(shlex.join(command(a,case,stock_path)+["--stock-only"]))
+                print(shlex.join(mtp_shadow_command(a,case,path)))
+                print(shlex.join(command(a,case,path)+["--reuse-stock",str(stock_path)]))
+            else:print(shlex.join(command(a,case,path)))
         return 0
     for case in cases(a):
         if case.model==QWEN36 and case.draft and not (Path(case.draft)/"config.json").is_file():
@@ -301,6 +332,12 @@ def run_locked(a,root,runner):
     for case in cases(a):
         entry=manifest["results"][case.key]
         entry.pop("completed_path",None)
+        entry.pop("stock_path",None)
+        for attempt in reversed(entry["attempts"]):
+            path=attempt.get("stock_path")
+            if path and read_stock_only(root/path,case,a):
+                entry["stock_path"]=path
+                break
         for attempt in reversed(entry["attempts"]):
             path=attempt["path"]
             if read_completed(root/path,case,a):
@@ -338,21 +375,36 @@ def run_locked(a,root,runner):
                 with log.open("w",encoding="utf-8") as f:
                     can_measure=True
                     if case.mtp:
-                        shadow_cmd=mtp_shadow_command(a,case,path)
-                        attempt["shadow_command"]=shadow_cmd
-                        attempt["shadow_path"]=str(path.with_name(path.name+"-shadow").relative_to(root))
-                        f.write(shlex.join(shadow_cmd)+"\n");f.flush()
-                        result=runner(shadow_cmd,stdout=f,stderr=subprocess.STDOUT,cwd=REPO,
-                                      env={**os.environ,"PYTHONUNBUFFERED":"1"})
-                        try:
-                            audit=read(path.with_name(path.name+"-shadow")/"shadow_accuracy.json")
-                            can_measure=result.returncode==0 and audit.get("passed") is True
-                        except (OSError,ValueError,TypeError):can_measure=False
-                        attempt["shadow_passed"]=can_measure
+                        if not entry.get("stock_path"):
+                            stock_path=path.with_name(path.name+"-stock")
+                            stock_cmd=command(a,case,stock_path)+["--stock-only"]
+                            attempt["stock_path"]=str(stock_path.relative_to(root))
+                            f.write(shlex.join(stock_cmd)+"\n");f.flush()
+                            stock_result=runner(stock_cmd,stdout=f,stderr=subprocess.STDOUT,cwd=REPO,
+                                                env={**os.environ,"PYTHONUNBUFFERED":"1"})
+                            attempt["stock_returncode"]=stock_result.returncode
+                            if read_stock_only(stock_path,case,a):
+                                entry["stock_path"]=attempt["stock_path"]
+                                write(mp,manifest);report(root,manifest,a)
+                        can_measure=bool(entry.get("stock_path"))
+                        if can_measure:
+                            shadow_cmd=mtp_shadow_command(a,case,path)
+                            attempt["shadow_command"]=shadow_cmd
+                            attempt["shadow_path"]=str(path.with_name(path.name+"-shadow").relative_to(root))
+                            f.write(shlex.join(shadow_cmd)+"\n");f.flush()
+                            result=runner(shadow_cmd,stdout=f,stderr=subprocess.STDOUT,cwd=REPO,
+                                          env={**os.environ,"PYTHONUNBUFFERED":"1"})
+                            try:
+                                audit=read(path.with_name(path.name+"-shadow")/"shadow_accuracy.json")
+                                can_measure=result.returncode==0 and audit.get("passed") is True
+                            except (OSError,ValueError,TypeError):can_measure=False
+                            attempt["shadow_passed"]=can_measure
                         if not can_measure:
-                            f.write("MTP shadow failed; skipping timed comparison for this case.\n")
+                            f.write("MTP Stock or shadow failed; skipping LightHead timing.\n")
                             attempt["returncode"]=1
                     if can_measure:
+                        if case.mtp and entry.get("stock_path"):
+                            cmd += ["--reuse-stock",str(root/entry["stock_path"])]
                         f.write(shlex.join(cmd)+"\n");f.flush()
                         result=runner(cmd,stdout=f,stderr=subprocess.STDOUT,cwd=REPO,
                                       env={**os.environ,"PYTHONUNBUFFERED":"1"})

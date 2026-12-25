@@ -77,22 +77,23 @@ class ServerMatrixTests(unittest.TestCase):
                 if c.mtp:self.assertEqual(args.mtp_index_share,c.mtp_index_share)
             a.matrix_case=['qwen38_27b_mtp_tp1'];calls=[];passing=False
             def fake(cmd,**kwargs):
-                args=b.parser().parse_args(cmd[2:]);out=args.out;out.mkdir();calls.append(args.spec_shadow)
+                args=b.parser().parse_args(cmd[2:]);out=args.out;out.mkdir();calls.append((args.spec_shadow,args.stock_only,bool(args.reuse_stock)))
                 if args.spec_shadow:
                     write(out/'shadow_accuracy.json',dict(passed=passing))
                     return SimpleNamespace(returncode=0 if passing else 1)
                 write(out/'manifest.json',dict(complete=True,speculative_evidence={'target_replay':True},
-                    settings={k:getattr(args,k) for k in ('model','tp','dtype','draft_model','mtp','concurrency','repeats')}))
+                    settings={k:getattr(args,k) for k in ('model','tp','dtype','draft_model','mtp','concurrency','repeats','stock_only')}))
                 csvwrite(out/'summary.csv',[dict(model=args.model,tp=args.tp,c=c,decoding='mtp',
-                    stock_repeats=args.repeats,lighthead_repeats=args.repeats,stock_tok_s=100,lighthead_tok_s=110,
-                    stock_sampler='native_triton_top_k_top_p',acceleration_status='target_replay_only') for c in args.concurrency])
+                    stock_repeats=args.repeats,lighthead_repeats=0 if args.stock_only else args.repeats,stock_tok_s=100,lighthead_tok_s=None if args.stock_only else 110,
+                    stock_sampler='native_triton_top_k_top_p',acceleration_status='stock_only' if args.stock_only else 'target_replay_only') for c in args.concurrency])
                 return SimpleNamespace(returncode=0)
             with patch.object(m.shutil,'which',return_value='/fake/vllm'):
                 self.assertEqual(m.execute(a,runner=fake),1)
-                self.assertEqual(calls,[True])
+                self.assertEqual(calls,[(False,True,False),(True,False,False)])
+                self.assertIn('100.00 → —',(a.out/'matrix_summary.md').read_text())
                 passing=True;calls.clear()
                 self.assertEqual(m.execute(a,runner=fake),0)
-                self.assertEqual(calls,[True,False])
+                self.assertEqual(calls,[(True,False,False),(False,False,True)])
                 calls.clear()
                 self.assertEqual(m.execute(a,runner=fake),0)
                 self.assertEqual(calls,[])

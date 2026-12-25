@@ -514,6 +514,27 @@ class ServerBenchmarkTests(unittest.TestCase):
             self.assertEqual(b.read(new/'qrita_evidence.json'),b.read(root/'qrita_evidence.json'))
             self.assertEqual((new/'summary.csv').read_text(),(root/'summary.csv').read_text())
 
+            # Standalone Stock measures no LightHead, retains witness and reusable data.
+            a.reuse_stock=None
+            a.out=Path(d)/'stock-only'
+            a.temperature=.6
+            a.stock_only=True
+            calls.clear()
+            with patch.object(b,'server',server),patch.object(b,'run_client',client),patch.object(b,'capture_command',return_value='fake'),patch.object(b.shutil,'which',return_value='vllm'),patch.object(b,'checkpoint_metadata',return_value={'vocab_size':100}):
+                stock=b.run(a)
+                self.assertEqual(calls,[('stock',True),('stock',False)])
+                with (stock/'summary.csv').open() as f:
+                    partial=list(csv.DictReader(f))
+                self.assertEqual(len(partial),2)
+                self.assertEqual(partial[0]['lighthead_tok_s'],'')
+                self.assertEqual(partial[0]['acceleration_status'],'stock_only')
+                a.stock_only=False
+                a.reuse_stock=stock
+                a.out=Path(d)/'stock-only-paired'
+                calls.clear()
+                b.run(a)
+                self.assertEqual(calls,[('lighthead',False)])
+
             # Spec target and draft logs are distinct from ordinary ready logs.
             a.reuse_stock=None
             a.out=Path(d)/'spec'
