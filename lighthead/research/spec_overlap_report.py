@@ -1,0 +1,49 @@
+"""Summarize final cumulative per-bucket timing and candidate overlap records."""
+import re
+
+
+def report(log):
+    timing={};overlap={}
+    for line in log.splitlines():
+        m=re.search(r'\[LightHead\] spec timing (target|draft) Q=(\d+) (.*)',line)
+        if not m:
+            m=re.search(r'\[LightHead\] spec candidate overlap Q=(\d+) stage=(initial|terminal) (.*)',line)
+            if not m:continue
+            q,stage,tail=m.groups()
+            row=dict(q=int(q),stage=stage)
+            for key,value in re.findall(r'(\w+)=([^\s]+)',tail):
+                row[key]=None if value=='NA' else float(value) if '.' in value else int(value)
+            key=(row['q'],stage)
+            if key not in overlap or row['samples']>=overlap[key]['samples']:overlap[key]=row
+        else:
+            role,q,tail=m.groups()
+            row=dict(q=int(q),role=role)
+            for key,value in re.findall(r'(\w+)=([^\s]+)',tail):row[key]=float(value)
+            key=(role,row['q'])
+            if key not in timing or row['samples']>=timing[key]['samples']:timing[key]=row
+    data=dict(timing=[timing[k] for k in sorted(timing)],overlap=[overlap[k] for k in sorted(overlap)])
+    fields=('q','samples','mean_M','mismatches','coarse_us','seed_us','initial_bounds_us',
+            'refine_us','validate_us','graph_us','stock_us','initial_candidates_per_row','terminal_candidates_per_row')
+    labels=('Q','Samples','Mean M','Mismatches','Coarse µs','Seed µs','Initial µs','Refine µs',
+            'Validate µs','Graph µs','Stock µs','Initial/row','Terminal/row')
+    def table(rows, labels, fields):
+        lines=['| '+' | '.join(labels)+' |','|'+'|'.join(['---:']*len(labels))+'|']
+        for row in rows:
+            def val(k):
+                v=row.get(k)
+                return '—' if v is None else f'{v:.2f}' if isinstance(v,float) else str(v)
+            lines.append('| '+' | '.join(val(k) for k in fields)+' |')
+        return lines
+    md=['# TP1 speculative target diagnostic','',
+        'Untimed paired GPU spans. Q is the graph bucket, M the actual verification rows. Do not use HTTP throughput from this run.','']
+    md+=table([r for r in data['timing'] if r['role']=='target'],labels,fields)
+    md+=['','## Projection and sampling graph (µs)','']
+    md+=table([r for r in data['timing'] if r['role']=='target'],
+        ('Q','LH total','LH project','LH post','Stock head','Stock rejection','Direct','Native union','Sampler rescue','Dense rescue'),
+        ('q','lh_us','lh_project_us','lh_post_us','stock_head_us','stock_reject_us','direct_us','native_union_us','sampler_rescue_us','dense_rescue_us'))
+    md+=['','## Same-request candidate overlap (non-seed IDs only)','']
+    md+=table(data['overlap'],('Q','Stage','Samples','Groups','Rows','Occurrences','Distinct within requests','Ideal reuse %','Adjacent Jaccard %','Excluded groups'),
+        ('q','stage','samples','groups','rows','occurrences','unique','ideal_reuse_pct','adjacent_jaccard_pct','excluded_groups'))
+    md+=['','Ideal reuse = 1 − sum of per-request union sizes / total candidate occurrences. This bounds weight-row reads under perfect reuse, not latency. Adjacent Jaccard is intersection/union summed over adjacent positions.',
+        'Only same-state matched sampled replays, complete multi-row requests, valid distinct IDs, and rows with ≤16,384 candidates are included. Excluded groups are reported. Missing initial data is not zero overlap. Seed IDs are not counted.','']
+    return data,'\n'.join(md)

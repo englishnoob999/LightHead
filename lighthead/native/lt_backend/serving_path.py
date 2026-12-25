@@ -171,6 +171,7 @@ class DynamicServingPath(DynamicCapacityPath):
             if self.spec_timing:self.spec_timing.mark('start')
             self.state=h.candidates_dynamic(x,self.seed_cap,self.seed_count,rowwise=True,actual_m=self.spec_actual_m,
                 head_events=self.spec_timing.head_events if self.spec_timing else None,
+                candidate_overlap=bool(self.spec_timing and self.spec_timing.candidate_overlap),
                 seed_mode='native' if self.spec_direct and self.spec_direct_mode=='qualified' else None)
             if self.spec_timing:self.spec_timing.mark('screen')
             logits=execute_rowwise_sampling(self,if_body,self.state)

@@ -57,6 +57,10 @@ def parser():
     p.add_argument("--spec-shadow", action="store_true",
                    help="Untimed LightHead-only same-state speculative target audit, not a throughput benchmark")
     p.add_argument("--spec-timing", action="store_true", help="Untimed TP1 paired spec timing (standalone); TP2 timing requires --spec-shadow")
+    p.add_argument("--spec-candidate-overlap", action="store_true",
+                   help="With standalone TP1 --spec-timing, measure per-request candidate-list overlap")
+    p.add_argument("--spec-timing-every", type=int, default=32,
+                   help="Sample one of every N target/draft replays in TP1 --spec-timing")
     p.add_argument("--fused-restore", action="store_true",
                    help="Fuse exact FP32 upper-bound restoration with residual refinement (experimental)")
     p.add_argument("--spec-sparse-union", action=argparse.BooleanOptionalAction, default=True,
@@ -134,6 +138,12 @@ def validate(a):
     if a.spec_timing and (not a.draft_model or a.reuse_stock or
                          (a.tp==2 and not a.spec_shadow) or (a.tp==1 and a.spec_shadow)):
         raise ValueError("--spec-timing: TP1 standalone, TP2 with --spec-shadow; no Stock reuse")
+    if a.spec_candidate_overlap and (not a.spec_timing or a.tp!=1 or a.fused_restore):
+        raise ValueError("--spec-candidate-overlap needs TP1 --spec-timing without fused restore")
+    if a.spec_timing_every<1:
+        raise ValueError("spec timing interval must be positive")
+    if a.spec_timing_every!=32 and (not a.spec_timing or a.tp!=1):
+        raise ValueError("--spec-timing-every only controls standalone TP1 spec timing")
     if (a.tp2_serving_profile or a.tp2_serving_shadow) and (
             a.tp!=2 or a.draft_model or a.reuse_stock or (a.tp2_serving_profile and a.tp2_serving_shadow)):
         raise ValueError("TP2 serving profiling/shadow requires ordinary TP2, no Stock reuse; run separately")
@@ -228,6 +238,9 @@ def server_env(a, mode, witness_dir=None, base=None):
             env["LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK"]="1" if device_requested(a,speculative=True) else "0"
             if a.tp2_spec_device_profile:env["LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE"]="1"
             if a.spec_timing:env["LIGHTHEAD_TP2_SPEC_TIMING" if a.tp==2 else "LIGHTHEAD_SPEC_TIMING"]="1"
+            if a.spec_timing and a.tp==1:
+                env["LIGHTHEAD_SPEC_TIMING_EVERY"]=str(a.spec_timing_every)
+                if a.spec_candidate_overlap:env["LIGHTHEAD_SPEC_CANDIDATE_OVERLAP"]="1"
             if a.tp==2:
                 if tp2_draft_requested(a):env["LIGHTHEAD_TP2_SPEC_DRAFT_MODE"]=a.tp2_spec_draft_mode
                 env["LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF"]="1" if a.tp2_spec_global_cutoff and not a.tp2_spec_legacy else "0"
@@ -559,7 +572,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_SPEC_TIMING_EVERY","LIGHTHEAD_SPEC_CANDIDATE_OVERLAP","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
@@ -643,12 +656,24 @@ def run(a):
             for repeat in range(1,a.repeats+1):
                 for c in a.concurrency:
                     run_client(a,c,folder/f"c{c}_r{repeat}.log")
-        lines=[line for line in (folder/"server.log").read_text(errors="replace").splitlines()
-               if "[LightHead] spec timing target" in line]
-        (root/"profile.log").write_text("\n".join(lines)+("\n" if lines else ""))
-        manifest.update(complete=bool(lines),profile_samples_observed=bool(lines))
+        log=(folder/"server.log").read_text(errors="replace")
+        lines=[line for line in log.splitlines() if "[LightHead] spec timing target" in line]
+        overlap=[line for line in log.splitlines() if "[LightHead] spec candidate overlap " in line]
+        (root/"profile.log").write_text("\n".join(lines+overlap)+("\n" if lines or overlap else ""))
+        if a.spec_candidate_overlap:
+            from .spec_overlap_report import report
+            data,md=report(log)
+            write(root/"candidate_overlap.json",data)
+            (root/"profile_summary.md").write_text(md)
+            print(md,flush=True)
+            # A missing initial list is not equivalent to zero overlap.
+            observed=any(row["stage"]=="initial" and row["groups"]>0 for row in data["overlap"])
+            manifest["candidate_overlap_observed"]=observed
+        else:observed=True
+        manifest.update(complete=bool(lines) and observed,profile_samples_observed=bool(lines))
         write(root/"manifest.json",manifest)
         if not lines:raise RuntimeError("no target timing evidence; see lighthead/server.log")
+        if not observed:raise RuntimeError("no initial multi-row candidate overlap evidence; see profile_summary.md")
         print("\n".join(lines[-8:]),flush=True)
         return root
     if a.spec_shadow:

@@ -124,6 +124,30 @@ class ServerBenchmarkTests(unittest.TestCase):
             self.assertEqual(lh['LIGHTHEAD_TP2_SPEC_TIMING'],'1')
             self.assertNotIn('LIGHTHEAD_SPEC_TIMING',lh)
 
+    def test_tp1_candidate_overlap_diagnostic(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d)
+            a.draft_model='example/draft';a.spec_candidate_overlap=True
+            with self.assertRaises(ValueError):b.validate(a)
+            a.spec_timing=True;a.spec_timing_every=16
+            b.validate(a)
+            lh=b.server_env(a,'lighthead',base={})
+            self.assertEqual(lh['LIGHTHEAD_SPEC_CANDIDATE_OVERLAP'],'1')
+            self.assertEqual(lh['LIGHTHEAD_SPEC_TIMING_EVERY'],'16')
+            self.assertNotIn('LIGHTHEAD_SPEC_CANDIDATE_OVERLAP',b.server_env(a,'stock',base=lh))
+            @contextlib.contextmanager
+            def fake_server(arg,mode,log,*,witness_dir=None):
+                self.assertEqual(mode,'lighthead')
+                Path(log).write_text('[LightHead] spec timing target Q=128 samples=8 mean_M=121.0 mismatches=0 refine_us=350.0\n'
+                    '[LightHead] spec candidate overlap Q=128 stage=initial samples=8 ideal_reuse_pct=25.00 adjacent_jaccard_pct=33.33 groups=2 rows=4 occurrences=8 unique=6 adjacent_pairs=2 adjacent_intersection=2 adjacent_union=6 all_common=2 excluded_groups=0\n')
+                yield
+            with patch.object(b,'server',fake_server),patch.object(b,'run_client'),patch.object(b,'capture_command',return_value='fake'),patch.object(b.shutil,'which',return_value='vllm'),patch.object(b,'checkpoint_metadata',return_value={'vocab_size':100}):
+                root=b.run(a)
+                self.assertTrue(b.read(root/'manifest.json')['candidate_overlap_observed'])
+                self.assertEqual(b.read(root/'candidate_overlap.json')['overlap'][0]['ideal_reuse_pct'],25.)
+                self.assertIn('350.00',(root/'profile_summary.md').read_text())
+                self.assertFalse((root/'summary.csv').exists())
+
     def test_env_isolation_and_equal_commands(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)

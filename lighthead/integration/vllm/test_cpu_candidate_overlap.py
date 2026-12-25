@@ -1,0 +1,39 @@
+import unittest
+from .candidate_overlap import summarize,format_line
+from lighthead.research.spec_overlap_report import report
+
+
+class CandidateOverlapTests(unittest.TestCase):
+    def test_same_request_only_and_position_order(self):
+        t=summarize([9,4,9,9,4,3],[2,0,0,1,1,0],[2,2,2,2,2,2],
+                    [[2,3],[1,2],[1,2],[1,3],[1,2],[1,2]],[0]*6,10)
+        self.assertEqual(t['groups'],2)
+        self.assertEqual(t['rows'],5)
+        self.assertEqual(t['occurrences'],10)
+        self.assertEqual(t['unique'],5)
+        self.assertEqual(t['adjacent_pairs'],3)
+        self.assertEqual(t['adjacent_intersection'],4)
+        self.assertEqual(t['adjacent_union'],8)
+        self.assertIn('ideal_reuse_pct=50.00',format_line(128,'initial',1,t))
+
+    def test_bad_duplicate_overflow_and_positions_exclude_whole_groups(self):
+        t=summarize([1,1,2,2,3,3,4,4,5,5],[0,1,0,1,0,1,0,2,0,1],
+                    [1,1,2,1,3,1,1,1,1,1],
+                    [[1],[2],[1,1],[2],[1,2,3],[2],[1],[2],[1],[2]],
+                    [0,1,0,0,0,0,0,0,0,0],10,cap=2)
+        self.assertEqual(t['excluded_groups'],4)
+        self.assertEqual(t['groups'],1)
+        self.assertEqual(t['rows'],2)
+
+    def test_report_latest_cumulative_and_missing_data(self):
+        t=summarize([1,1],[0,1],[2,2],[[1,2],[2,3]],[0,0],10)
+        log='\n'.join(['[LightHead] spec timing target Q=128 samples=1 mean_M=120.0 mismatches=0 refine_us=350.0',
+                       format_line(128,'initial',1,t),format_line(128,'initial',2,{k:v*2 for k,v in t.items()})])
+        d,md=report(log)
+        self.assertEqual(d['overlap'][0]['groups'],2)
+        self.assertEqual(d['overlap'][0]['ideal_reuse_pct'],25.)
+        self.assertIn('350.00',md)
+        self.assertEqual(len(d['overlap']),1)
+
+
+if __name__=='__main__':unittest.main()

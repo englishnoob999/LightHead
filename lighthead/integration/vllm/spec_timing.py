@@ -11,6 +11,7 @@ from collections import defaultdict
 class SpecGraphTiming:
     def __init__(self,head_detail=False):
         import torch
+        self.candidate_overlap=os.getenv('LIGHTHEAD_SPEC_CANDIDATE_OVERLAP')=='1'
         self.head_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if head_detail else None
         self.events={n:torch.cuda.Event(enable_timing=True,external=True)
                      for n in ('start','screen','direct','native','sampler','dense')}
@@ -85,6 +86,11 @@ class SpecTimingProbe:
                   and torch.equal(out.sampled_token_ids[:,:width][active],
                                   reference.sampled_token_ids[:,:width][active]))
         self._finish(same,True)
+        if self.profiler.candidate_overlap and same:
+            from .candidate_overlap import collect
+            state=getattr(self.path,'state',None)
+            if state is not None:
+                self.profiler.add_overlap(self.path.m,collect(state,batch,self.m,self.path.n))
         if same:return result
         return reference,reference.num_sampled,reference.num_rejected
 
@@ -104,6 +110,8 @@ class SpecTiming:
         self.every=max(1,int(every))
         self.seen=defaultdict(int)
         self.groups={}
+        self.candidate_overlap=os.getenv('LIGHTHEAD_SPEC_CANDIDATE_OVERLAP')=='1'
+        self.overlap_groups={}
 
     def maybe(self,role,m,path):
         if path is None or m<16:return None
@@ -114,6 +122,17 @@ class SpecTiming:
             return SpecTimingProbe(self,role,m,path)
         return None
 
+    def add_overlap(self,q,values):
+        from .candidate_overlap import FIELDS,format_line
+        for kind,row in values.items():
+            key=(q,kind)
+            g=self.overlap_groups.setdefault(key,dict(samples=0,total=dict.fromkeys(FIELDS,0)))
+            g['samples']+=1
+            for name,value in row.items():g['total'][name]+=value
+            # Report every sampled replay, so final aggregation is exact even
+            # if a server is stopped before an eight-sample boundary.
+            print(format_line(q,kind,g['samples'],g['total']),flush=True)
+
     def add(self,role,m,q,values,matched):
         key=(role,q)
         g=self.groups.setdefault(key,dict(n=0,rows=0,bad=0,totals=defaultdict(float)))
@@ -121,7 +140,7 @@ class SpecTiming:
         for name,value in values.items():g['totals'][name]+=value
         # Report cumulative paired means; first sample and every eight.
         n=g['n']
-        if n==1 or n%8==0 or not matched:
+        if self.candidate_overlap or n==1 or n%8==0 or not matched:
             means=' '.join(f'{key}={value/n:.1f}' for key,value in g['totals'].items())
             print(f'[LightHead] spec timing {role} Q={q} samples={n} mean_M={g["rows"]/n:.1f} mismatches={g["bad"]} {means}',flush=True)
 

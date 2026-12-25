@@ -311,7 +311,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         if profile:result['counts']=counts
         return result
 
-    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None,seed_mode=None,seed_events=None,head_events=None,threshold_reduce=None,profile_counts=False,actual_m=None):
+    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None,seed_mode=None,seed_events=None,head_events=None,threshold_reduce=None,profile_counts=False,actual_m=None,candidate_overlap=False):
         m,d=x.shape;n=self.n;dev=x.device
         if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
         rows_per_seed_gemm=m if seed_rows is None else seed_rows
@@ -380,6 +380,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 reemit_large[(tr.cdiv(n,256),m)](hi,sm,t,runtime_k,src,ct,bad,n,seed_count,256,ActualM=actual_m,num_warps=4)
         fused_restore=self.fused_restore_active(m,sparse_store,snapshots=snapshots,
             profile_counts=profile_counts)
+        initial_ids=None
         if fused_restore and large_k_needed is not None:
             initial=torch.zeros_like(ct);stages=[];stage_counts=[]
             small_k=~large_k_needed
@@ -426,6 +427,11 @@ class NativeRescoreHead(ProgressiveResidualHead):
             if large_k_needed is not None:
                 if_body(large_k_needed,large_k)
             initial=torch.zeros_like(ct) if fused_restore else (ct if direct_int8 else ct.clone());stages=[];stage_counts=[]
+            # Diagnostic only: the ordinary one-pass refinement writes to dst.
+            # Its input src stays intact until the next replay. Split ping-pong
+            # and fused-restore do not have a guaranteed comparable input list.
+            initial_ids=(src if candidate_overlap and not fused_restore and
+                         (direct_int8 or getattr(self,'split_bits',None) is not None or self.pipeline!='split') else None)
             if head_events is not None:head_events[3].record()
             if snapshots:stages.append((lo.clone(),hi.clone(),ct.clone()))
             if fused_restore:
@@ -474,4 +480,6 @@ class NativeRescoreHead(ProgressiveResidualHead):
             validate_mask[(tr.cdiv(n,512),m)](lo,hi,sm,t,mask,counts,bad,n,512,rowwise,prune_bounds,ActualM=actual_m,num_warps=4)
         validate_meta[(m,)](x,sl,su,t,initial,ct,counts,bad,n,d,seed_count,db,tr.next_power_of_2(max(2,seed_count)),rowwise,ActualM=actual_m,num_warps=4)
         if head_events is not None:head_events[5].record()
-        return dict(fused_restore=fused_restore,stage_counts=stage_counts,mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        result=dict(fused_restore=fused_restore,stage_counts=stage_counts,mask=mask,lower=lo,upper=hi,seed=seed,seed_values=sv,seed_mask=sm,seed_lower=sl,seed_upper=su,threshold=t,initial=initial,terminal=ct,terminal_lists=list(src.unbind(0)),terminal_ids=src,ok=(bad==0 if rowwise else bad[0]==0),counts=counts,hn=hn,stages=stages,bad=bad,domain_bad=domain_bad)
+        if candidate_overlap and initial_ids is not None:result['initial_ids']=initial_ids
+        return result
