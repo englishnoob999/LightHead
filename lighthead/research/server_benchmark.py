@@ -17,6 +17,7 @@ import time
 from urllib.request import urlopen
 
 from lighthead.utils.common import csvwrite, read, sha, write
+from .route_coverage import report as route_coverage_report
 
 MODES = ("stock", "lighthead")
 CANDIDATE_GRAPHS = (1,2,3,4,5,6,7,8,16,24,32,40,48,56,64)
@@ -66,6 +67,8 @@ def parser():
                    help="Native candidate-only sampling rescue on complete TP2 packets (default on)")
     p.add_argument("--tp2-token-repair", action=argparse.BooleanOptionalAction, default=True,
                    help="Repair only incomplete sampler decisions with an invariant token proof (ordinary FP16 TP2)")
+    p.add_argument("--coverage-audit",action="store_true",
+                   help="Untimed natural ordinary serving route coverage; no Stock comparison or forced shadow")
     p.add_argument("--tp2-serving-profile", action="store_true",
                    help="Untimed ordinary TP2 dynamic serving stage timing and fallback counters")
     p.add_argument("--tp2-serving-shadow", action="store_true",
@@ -126,6 +129,8 @@ def validate(a):
         raise ValueError("TP2 serving profiling/shadow requires ordinary TP2, no Stock reuse; run separately")
     if a.tp2_device_fallback and (a.tp!=2 or a.draft_model or a.dtype!="half" or a.tp2_serving_profile or a.tp2_decision_readback!="blocking"):
         raise ValueError("--tp2-device-fallback requires ordinary FP16 TP2 without host-only profile/readback ablation")
+    if a.coverage_audit and (a.draft_model or a.reuse_stock or a.tp2_serving_profile or a.tp2_serving_shadow):
+        raise ValueError("--coverage-audit requires ordinary serving without Stock reuse or shadow/profile")
     if a.tp2_spec_draft and (a.tp!=2 or not a.draft_model or a.dtype!="half"):
         raise ValueError("--tp2-spec-draft requires FP16 TP2 EAGLE3")
     if a.tp2_spec_device_profile and (not a.tp2_spec_device_fallback or not a.spec_shadow or a.spec_timing):
@@ -202,6 +207,9 @@ def server_env(a, mode, witness_dir=None, base=None):
                    LIGHTHEAD_TOP_K=str(a.top_k),LIGHTHEAD_TOP_P=str(a.top_p),
                    LIGHTHEAD_TEMPERATURE=str(a.temperature))
         if a.fused_restore:env["LIGHTHEAD_FUSED_RESTORE"]="1"
+        if a.coverage_audit:
+            if a.tp==1:env["LIGHTHEAD_SERVING_DIAGNOSTICS_FILE"]=str(a.out.resolve()/"lighthead"/"route_diagnostics.json")
+            else:env.update(LIGHTHEAD_TP2_SERVING_DIAGNOSTICS="1",LIGHTHEAD_TP2_DEVICE_COVERAGE="1")
         if a.draft_model:
             env["LIGHTHEAD_SPEC_SPARSE_UNION"]="1" if a.spec_sparse_union else "0"
             env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 or tp2_draft_requested(a) else "0",
@@ -555,6 +563,23 @@ def run(a):
         print(f"[serving] reusing {len(rows)} Stock measurements from {a.reuse_stock}; timing LightHead only",flush=True)
     root.mkdir(parents=True,exist_ok=False)
     write(root/"manifest.json",manifest)
+    if a.coverage_audit:
+        manifest["diagnostic"]="ordinary_coverage"
+        write(root/"manifest.json",manifest)
+        folder=root/"lighthead";folder.mkdir()
+        print("[serving] untimed natural route coverage; no Stock comparison",flush=True)
+        with server(a,"lighthead",folder/"server.log"):
+            for repeat in range(1,a.repeats+1):
+                for c in a.concurrency:
+                    run_client(a,c,folder/f"c{c}_r{repeat}.log")
+        log=(folder/"server.log").read_text(errors="replace")
+        diag=read(folder/"route_diagnostics.json") if (folder/"route_diagnostics.json").exists() else None
+        coverage=route_coverage_report(log,a.tp,False,diag)
+        write(root/"route_coverage.json",coverage)
+        manifest.update(complete=True,route_coverage=coverage)
+        write(root/"manifest.json",manifest)
+        print("[serving] route coverage:",json.dumps(coverage),flush=True)
+        return root
     if a.tp2_serving_profile or a.tp2_serving_shadow:
         manifest["diagnostic"]="tp2_serving_profile" if a.tp2_serving_profile else "tp2_serving_shadow"
         write(root/"manifest.json",manifest)
@@ -703,6 +728,10 @@ def run(a):
             spec_evidence=speculative_evidence((folder/"server.log").read_text(errors="replace"),a.tp)
             shapes=spec_evidence["target_shapes"]
             print("[serving] speculative LightHead:",spec_evidence,flush=True)
+        if mode=="lighthead":
+            coverage=route_coverage_report((folder/"server.log").read_text(errors="replace"),a.tp,bool(a.draft_model))
+            write(root/"route_coverage.json",coverage)
+            manifest["route_coverage"]=coverage
         if mode=="lighthead" and a.tp2_device_fallback:
             device_evidence=device_fallback_evidence((folder/"server.log").read_text(errors="replace"))
             manifest["device_fallback_evidence"]=device_evidence

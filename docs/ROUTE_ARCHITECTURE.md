@@ -131,3 +131,60 @@ coverage, and zero mismatched tokens/steps:
 
 Do not use the old overnight matrix as the refactor control: its TP2 device
 fallback settings and draft mode differ from the most recent accelerated runs.
+
+## Phase 3: separate route coverage and four-route HTTP regression
+
+`scripts/benchmark_refactor.py` runs the four Qwen3.5-9B FP16 serving
+variants, with the measured TP2 device-only recovery, global Spec cutoff
+and Native compact draft explicitly selected. No audit options are
+enabled during timed runs. Each subprocess uses the same existing serving
+benchmark and owns its own server; the active repository is not switched.
+
+Measure the current checkout, reusing compatible Stock measurements:
+
+```bash
+python scripts/benchmark_refactor.py --out runs/refactor_after \
+  --reuse-stock-root runs/server_night
+cat runs/refactor_after/regression_summary.md
+```
+
+For a controlled before/after comparison, create a separate baseline
+worktree at 80a7cd1 and run it using the new controller. This can reuse the
+same Stock measurements in both runs; it does not reinstall the plugin or
+alter the active working tree. The child server gets the selected checkout
+on PYTHONPATH.
+
+```bash
+git worktree add --detach /tmp/lighthead-before-refactor 80a7cd1
+python scripts/benchmark_refactor.py --checkout /tmp/lighthead-before-refactor \
+  --out runs/refactor_before --reuse-stock-root runs/server_night
+python scripts/benchmark_refactor.py --out runs/refactor_after_pair \
+  --reuse-stock-root runs/server_night --compare runs/refactor_before
+cat runs/refactor_after_pair/regression_summary.md
+```
+
+Use separate output directories on retries. The comparison refuses to
+calculate a relative LightHead gain for mismatched manifests (including
+model, dataset, server arguments, sampling parameters, acceleration flags
+and environment). Use three repeats if measuring small differences.
+
+Natural coverage for the ordinary routes and same-state shadows for Spec
+are untimed independent runs (do not reuse Stock):
+
+```bash
+python scripts/benchmark_refactor.py --audit-only --out runs/refactor_audit \
+  --concurrency 32 --num-prompts 32 --output-len 128
+cat runs/refactor_audit/coverage_summary.md
+```
+
+The JSON report preserves measurement scope: sampled GPU graph rows,
+host route rows, device-only replay coverage, or shape-only evidence.
+Unavailable counters are null, not zero. TP2 ordinary device-only
+natural coverage uses a bounded asynchronous snapshot of its existing
+decision buffer every 16 steps, only in the explicit coverage audit;
+it does not change the captured route or issue timed diagnostic copies.
+The Spec shadow deliberately exercises forced recovery, so its fallback
+rate must not be interpreted as timed natural fallback frequency.
+TP1 ordinary coverage is sampled batch-route row equivalents (mixed
+rescue batches are kept separate). Existing TP1 same-state and TP2
+ordinary shadow checks remain useful as independent correctness gates.

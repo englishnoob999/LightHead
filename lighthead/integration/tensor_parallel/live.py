@@ -617,6 +617,10 @@ def install(runtime_config):
         if device_fallbacks:
             state['device_policy']=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=True,allow_mixed=True,max_k=cfg['seed_count'],positive_temp_only=True)
             state['device_schedule']=0
+            if rank==0 and os.getenv('LIGHTHEAD_TP2_DEVICE_COVERAGE')=='1':
+                from .speculative_diagnostics import AsyncIntSnapshots
+                ring=AsyncIntSnapshots(capacity=8,width=8)
+                if ring.prepare():state['device_coverage_snapshots']=ring
         state['meta']['dispatch_m']={str(m):b for m,b in state['dispatch'].items()}
         state['meta'].update(ready=True,local_n=s,padded_n=padded,hidden_size=h.d,coarse_hidden_size=getattr(h,'coarse_d',h.d),additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,temperature_cases=temp_cases,profiler_qualification=False,isolated_qualification=True,caps={str(m):p.cap for m,p in paths.items()},tuned_configs=configs,strategy=cfg.get('strategy'),packet_caps={str(m):p.packet_cap for m,p in paths.items()},packet_bytes={str(m):16*m*(p.packet_cap+4) for m,p in paths.items()},sync_contract=state.get('sync_contract'),normal_collectives=2 if global_threshold else 1,normal_host_decisions=1,device_fallback_host_decisions=0 if device_fallbacks else None);
         state['meta'].update(dtype=str(w.dtype),softcap=softcap.cap if softcap is not None else None)
@@ -819,6 +823,19 @@ def install(runtime_config):
             c['device_replay_steps']+=1;c['device_replay_rows']+=m
             if state['rank']==0 and (c['device_replay_steps']==1 or c['device_replay_steps']%128==0):
                 print(f'[LightHead] TP2 device fallback replay M={m} Q={selected}; no CPU decision readback steps={c["device_replay_steps"]}/{c["device_total_steps"]} rows={c["device_replay_rows"]}/{c["device_total_rows"]}',flush=True)
+            coverage=state.get('device_coverage_snapshots')
+            if coverage is not None:
+                coverage.poll()
+                if c['device_replay_steps']==1 or c['device_replay_steps']%16==0:
+                    def report_coverage(v,m=m):
+                        ok=v[0]==1 and v[1]==0
+                        primary,rescue,dense,retry=v[4:8] if ok else (0,0,0,0)
+                        c['coverage_steps']+=1;c['coverage_rows']+=m
+                        c['coverage_primary']+=primary;c['coverage_rescue']+=rescue
+                        c['coverage_dense']+=dense;c['coverage_retry']+=retry
+                        c['coverage_stock']+=0 if ok else m
+                        print(f'[LightHead] TP2 ordinary device coverage steps={c["coverage_steps"]} rows={c["coverage_rows"]} primary={c["coverage_primary"]} sparse_rescue={c["coverage_rescue"]} dense_rescue={c["coverage_dense"]} sampler_rescue={c["coverage_retry"]} stock={c["coverage_stock"]} dropped={coverage.dropped}',flush=True)
+                    coverage.submit(collective.readback,report_coverage)
             if serving_shadow:
                 # Diagnostic-only readback; validate the actual final output
                 # whether the GPU used the primary or replicated Native path.
