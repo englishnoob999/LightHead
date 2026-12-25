@@ -39,6 +39,14 @@ class SpecDeviceProbe:
             values.update({name:us(a,b) for name,a,b in zip(
                 ('direct_us','union_us','local_dense_us'),routes,routes[1:])})
         state=getattr(self.path,'state',None)
+        cutoff_events=getattr(self.path,'paired_cutoff_events',None)
+        if cutoff_events is not None:values['cutoff_share_us']=us(*cutoff_events)
+        local_cutoff=getattr(self.path,'paired_local_cutoff',None)
+        if local_cutoff is not None and state is not None:
+            local=local_cutoff[:self.rows];shared=state['threshold'][:self.rows]
+            values['local_cutoff']=float(local.mean().item())
+            values['shared_cutoff']=float(shared.mean().item())
+            values['raised_cutoff_pct']=float((shared>local).float().mean().item())*100.
         if state is not None:
             for key in ('initial','terminal'):
                 if key in state:values[key+'_candidates_per_row']=float(state[key][:self.rows].float().mean().item())

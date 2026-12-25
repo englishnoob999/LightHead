@@ -43,6 +43,8 @@ def parser():
                    help="Experimental ordinary FP16 TP2: replicated LM-head shard and GPU-only conditional Native fallback (extra VRAM)")
     p.add_argument("--tp2-spec-device-fallback", action="store_true",
                    help="Experimental TP2 FP16 EAGLE3: GPU-only compact target recovery with replicated peer head")
+    p.add_argument("--tp2-spec-global-cutoff", action=argparse.BooleanOptionalAction, default=True,
+                   help="Share certified rank-local lower bounds for high-M TP2 spec target (default on); --no-* ablates")
     p.add_argument("--tp2-spec-device-profile", action="store_true",
                    help="Untimed same-state GPU-only TP2 target stage timings; requires --spec-shadow and device fallback")
     p.add_argument("--draft-model", help="Enable EAGLE3 using this compatible draft checkpoint")
@@ -197,6 +199,8 @@ def server_env(a, mode, witness_dir=None, base=None):
             if a.tp2_spec_device_fallback:env["LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK"]="1"
             if a.tp2_spec_device_profile:env["LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE"]="1"
             if a.spec_timing:env["LIGHTHEAD_TP2_SPEC_TIMING" if a.tp==2 else "LIGHTHEAD_SPEC_TIMING"]="1"
+            if a.tp==2:
+                env["LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF"]="1" if a.tp2_spec_global_cutoff and not a.tp2_spec_legacy else "0"
             if a.tp2_spec_legacy:env["LIGHTHEAD_TP2_SPEC_FAST"]="0"
         elif a.tp==2:
             env.update(LIGHTHEAD_TP2_QUERY_FALLBACK="1",LIGHTHEAD_TP2_QUERY_MODE=a.tp2_query_mode,
@@ -358,8 +362,20 @@ def speculative_evidence(log,tp):
     status=("target_and_draft_replay" if target_replay and draft_replay else
             "target_replay_only" if target_replay else
             "draft_replay_only" if draft_replay else "no_spec_replay_observed")
-    return dict(target_shapes=target_shapes,draft_shapes=draft_shapes,target_replay=target_replay,
+    result=dict(target_shapes=target_shapes,draft_shapes=draft_shapes,target_replay=target_replay,
                 draft_replay=draft_replay,status=status)
+    if tp==2:
+        shared=re.findall(r"TP2 speculative global cutoff rank=(\d+) ready Q=\[([^\]]*)\] actual M=\[([^\]]*)\]",log)
+        if shared:
+            def common(i):
+                by_rank={int(v[0]):set(int(x) for x in v[i].split(",") if x.strip()) for v in shared}
+                return sorted(set.intersection(*by_rank.values())) if len(by_rank)==tp else []
+            result.update(global_cutoff_shapes=common(1),global_cutoff_actual_m=common(2))
+            replays=re.findall(r"TP2 speculative global cutoff replay M=(\d+) Q=(\d+) steps=(\d+)/(\d+) rows=(\d+)/(\d+)",log)
+            result.update(global_cutoff_replay=bool(replays),
+                global_cutoff_sampled_steps=max((int(x[2]) for x in replays),default=0),
+                global_cutoff_sampled_rows=max((int(x[4]) for x in replays),default=0))
+    return result
 
 
 def device_fallback_evidence(log):

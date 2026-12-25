@@ -86,6 +86,7 @@ def install(runtime_config):
         (serving_timing or serving_shadow or os.getenv('LIGHTHEAD_TP2_SERVING_DIAGNOSTICS')=='1'))
     profile=bool(cfg.get('profile',False)) or serving_timing
     query_fallback=bool(cfg.get('tp2_query_fallback',False))
+    spec_global_requested=bool(dynamic and cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF','1')!='0')
     spec_device_requested=bool(dynamic and cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK')=='1')
     device_fallback_requested=bool(dynamic and query_fallback and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_DEVICE_FALLBACK')=='1')
     skip_padding_rows=bool(pad_m and query_fallback and cfg.get('skip_padding_rows',True))
@@ -237,7 +238,7 @@ def install(runtime_config):
             # the timed decode path; no rank-specific native sampler is used.
             import hashlib,triton
             props=torch.cuda.get_device_properties(w.device)
-            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,speculative_k=spec_k,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],mixed_prefill=mixed_prefill,padding=pad_m,skip_padding_rows=skip_padding_rows,query_fallback=query_fallback,query_mode=query_mode,seed_mode=seed_mode,query_shadow=query_shadow,device_fallback_requested=device_fallback_requested,spec_device_requested=spec_device_requested,device_admission_contract=(
+            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,speculative_k=spec_k,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],mixed_prefill=mixed_prefill,padding=pad_m,skip_padding_rows=skip_padding_rows,query_fallback=query_fallback,query_mode=query_mode,seed_mode=seed_mode,query_shadow=query_shadow,device_fallback_requested=device_fallback_requested,spec_device_requested=spec_device_requested,spec_global_requested=spec_global_requested,device_admission_contract=(
                 dict(sampler_type=class_name(self.sampler),processors=[type(t).__name__ for t in self.sampler.logits_processors],
                      flashinfer=bool(self.sampler.use_flashinfer),xpu=bool(self.sampler.use_xpu_sampler),
                      compute_nans=bool(self.sampler.compute_nans),return_sampling_mask=bool(self.sampler.return_sampling_mask))
@@ -274,9 +275,9 @@ def install(runtime_config):
         key=fingerprint(w,wh,fixed,old_sample,old_runner);key['lt_version']=int(lib.lib.hs_version());key['rank']=rank;key['fp64_gumbel']=bool(self.sampler.use_fp64_gumbel);key['dispatch_env']={k:v for k,v in os.environ.items() if k.startswith(('CUBLAS_','TORCH_CUBLAS_','PYTORCH_CUDA_','NVIDIA_TF32_','VLLM_MARLIN_'))};key['tp']=tp;key['asset_sha256']=r['sha256'];key['projection_sha']=sha(inspect.getsourcefile(old_apply));key['quant_method_sha']=sha(inspect.getsourcefile(type(lm.quant_method)));key['model_state_sha']=sha(inspect.getsourcefile(type(self.model_state).compute_sample_logits));key['tensor_parallel_sources']={p.name:sha(p) for p in Path(__file__).parent.glob('*.py')};key['precision']={'tf32':torch.backends.cuda.matmul.allow_tf32,'fp16_reduced':torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,'fp16_accum':getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',None),'bf16_reduced':torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction}
         key['tensor_layout']=dict(shape=list(w.shape),stride=list(w.stride()),dtype=str(w.dtype))
         if softcap is not None:key['softcap']=dict(cap=softcap.cap,source=sha(inspect.getsourcefile(type(lp))),adapter=sha(inspect.getsourcefile(type(softcap))))
-        if spec_target:key['vocab_shard']=[start,end,stride];key['spec_sampling_k']=spec_k;key['spec_fast']=os.getenv('LIGHTHEAD_TP2_SPEC_FAST','1');key['spec_device_requested']=spec_device_requested
+        if spec_target:key['vocab_shard']=[start,end,stride];key['spec_sampling_k']=spec_k;key['spec_fast']=os.getenv('LIGHTHEAD_TP2_SPEC_FAST','1');key['spec_device_requested']=spec_device_requested;key['spec_global_requested']=spec_global_requested
         # Canonical JSON normalizes any tuples before evidence comparison.
-        if not spec_target:key['collective_graph_contract']=dict(nccl=str(torch.cuda.nccl.version()),backend='dedicated_nccl_group',environment={k:v for k,v in os.environ.items() if k.startswith(('NCCL_','TORCH_NCCL_'))})
+        if not spec_target or spec_global_requested:key['collective_graph_contract']=dict(nccl=str(torch.cuda.nccl.version()),backend='dedicated_nccl_group',environment={k:v for k,v in os.environ.items() if k.startswith(('NCCL_','TORCH_NCCL_'))})
         signature_fallback=bool(compatible and mode=='speed')
         key['allow_signature_fallback']=signature_fallback
         key=json.loads(json.dumps(key,sort_keys=True));state['key']=key
@@ -320,6 +321,13 @@ def install(runtime_config):
             spec_compact=spec_fast and compact_enabled(self)
         else:spec_fast=spec_compact=False
         configs={}
+        spec_global=bool(spec_global_requested and spec_fast and spec_k is not None and
+            cfg['variant'] in ('progressive_int5','progressive_int6','progressive_int7'))
+        spec_threshold_group=None
+        if spec_global and any(m>=16 for m in shape_ms):
+            from .collective_graph import new_graph_group
+            spec_threshold_group=new_graph_group(rank)
+            state['spec_threshold_group']=spec_threshold_group
         if not spec_target:
             from .collective_graph import new_graph_group,CollectiveHeadGraph
             state['graph_group']=new_graph_group(rank)
@@ -391,7 +399,7 @@ def install(runtime_config):
                 policy='interval' if seed_rows is not None else cfg['policy']
                 if spec_k is not None:
                     from lighthead.native.lt_backend.spec_sampling import validate_sampling_projection,topk_equivalent
-                    def make_local(optimized):
+                    def make_local(optimized,shared=False):
                         if optimized:
                             from .speculative_local import StochasticLocalPath
                             from lighthead.native.lt_backend.spec_row_rescue import qualify_rescue_sizes
@@ -400,24 +408,34 @@ def install(runtime_config):
                             rescue=tuple(q for q in rescue if q>=4) or rescue
                             return StochasticLocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],
                                 stock,policy,rank=rank,seed_rows=seed_rows,spec_vocab_start=start,
-                                spec_vocab=n,rescue_sizes=rescue,direct=optimized!='union')
+                                spec_vocab=n,rescue_sizes=rescue,direct=optimized!='union',global_threshold=shared)
                         return LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
                             policy,rank=rank,dynamic=True,seed_rows=seed_rows,
                             spec_vocab_start=start,spec_vocab=n)
                     probe=torch.randn(x.shape,device=w.device,dtype=w.dtype,generator=gen)
                     ref2=self.model_state.compute_sample_logits(probe)
                     optimized=spec_fast and m>=16
-                    # All ranks follow the same ordered probes and vote before
-                    # replacing an optimized path with the legacy Native union.
-                    for attempt in ((True,'union',False) if optimized else (False,)):
+                    # Global direct and union use the same fixed-K packet
+                    # certificate and unconditional MAX. Keep the original
+                    # local route as a qualified startup fallback/ablation.
+                    attempts=([(True,True),('union',True)] if optimized and spec_threshold_group is not None else [])
+                    attempts+=([(True,False),('union',False),(False,False)] if optimized else [(False,False)])
+                    for attempt,shared in attempts:
                         problem=None
-                        try:path=make_local(attempt)
+                        try:
+                            path=make_local(attempt,shared)
+                            if shared:path.warm_local()
                         except Exception as exc:problem=str(exc);path=None
                         if agree(path is not None,w.device)!=tp:
-                            print(f'[LightHead] TP2 speculative M={m} local route unavailable: {problem or "peer failed"}',flush=True)
+                            print(f'[LightHead] TP2 speculative M={m} local route unavailable global_cutoff={shared}: {problem or "peer failed"}',flush=True)
                             accepted=False
                             if path is not None:del path
                             continue
+                        # No collective is issued until both ranks vote that
+                        # their local warmup and resources are ready.
+                        # Capture errors are fatal rather than retrying a
+                        # potentially half-captured NCCL communicator.
+                        if shared:path.capture_global(spec_threshold_group)
                         path.force.fill_(rank==0)
                         try:
                             forced_packet=tensor_model_parallel_all_gather(path.run(test),dim=-1)
@@ -446,7 +464,7 @@ def install(runtime_config):
                                         'support/filter match' if ok else
                                         'native filter mismatch' if topk_equivalent(ref,sp,spec_k) else 'support/values mismatch')
                             print(f'[LightHead] TP2 speculative qualification M={m} rank={rank} route={attempt} '
-                                  f'accepted={accepted} force_rejected={forced_ok} probe1={detail(packet,sparse,valid1,reference)} '
+                                  f'global_cutoff={shared} accepted={accepted} force_rejected={forced_ok} probe1={detail(packet,sparse,valid1,reference)} '
                                   f'probe2={detail(packet2,sparse2,valid2,ref2)} rescue1={rescue1} rescue2={rescue2}',flush=True)
                         if accepted:
                             if attempt:
@@ -455,7 +473,7 @@ def install(runtime_config):
                                 if path.packet_trace is not None:path.packet_trace.zero_()
                             break
                         del path
-                        if attempt:print(f'[LightHead] TP2 speculative M={m} row-local {attempt} qualification failed; trying next route',flush=True)
+                        if attempt:print(f'[LightHead] TP2 speculative M={m} row-local {attempt} global_cutoff={shared} qualification failed; trying next route',flush=True)
                     if not accepted:
                         b.close();missing.append(m);continue
                     if spec_compact and (sparse is not None or sparse2 is not None):
@@ -530,6 +548,11 @@ def install(runtime_config):
                     tensor_model_parallel_all_gather,agree,n,stride,tp,spec_k,padding=pad_m,
                     verifiers=spec_verifiers,compact_dispatch=compact_dispatch)
                 compact_dispatch={m for m in compact_dispatch if spec_dispatch.get(m) in spec_verifiers}
+                global_q=sorted(q for q,path in paths.items() if getattr(path,'global_threshold',False))
+                global_actual=sorted(m for m,q in spec_dispatch.items() if q in global_q)
+                print(f'[LightHead] TP2 speculative global cutoff rank={rank} ready Q={global_q} actual M={global_actual}',flush=True)
+                state['meta']['speculative_global_cutoff_shapes']=global_q
+                state['meta']['speculative_global_cutoff_actual_m']=global_actual
                 spec_device_fallbacks={};spec_device_stats=None
                 if spec_device_requested:
                     compatible_device=(w.dtype==torch.float16 and softcap is None and n==tp*stride

@@ -81,3 +81,28 @@ compare `status=1 forced=0`. Local candidate graph events split coarse, seed,
 initial bounds, refinement, validation, direct, union and local dense repair.
 The paired stock head and rejection are timed separately; host shadow
 readback and the input clone for native rejection are excluded.
+
+## Global threshold for high-M TP2 Spec
+
+Default on for the optimized row-local capture shapes Q>=16. Use
+`--no-tp2-spec-global-cutoff` to reproduce the former local threshold.
+Both ranks first compute their safe seed Kth lower bounds; an unconditional
+dedicated NCCL MAX shares the stronger lower bound for each sampling row
+before initial screening. Failed/disabled/padded rows contribute -infinity.
+A locally disabled rank replays the same graph with effective screen rows=0
+and sends a sentinel, avoiding collective-order divergence.
+
+For any row L=max(L0,L1) is a lower bound on the true global Kth logit.
+The actual request K is <= the configured packet K, so L is safe for all
+admitted requests. Any nonseed with upper < L cannot belong to the global
+top-K. Every seed remains in the candidate list (at least K per rank).
+Taking the local top-K **of the survivors**, preserving all ties, cannot
+drop a global top-K member. Thus the existing packet ABI and global compact
+rejection sampler stay unchanged. Startup qualifies full-vocabulary support
+and filtering, padding, and one-rank forced bypass. The original local
+graph remains a startup fallback if the global candidate route fails
+qualification.
+
+Run `torchrun --standalone --nproc-per-node=2 -m lighthead.integration.tensor_parallel.speculative_global_smoke`
+for a small captured-collective regression. The same-state profile also
+reports local/shared cutoffs, raised fraction, and cutoff sharing GPU span.

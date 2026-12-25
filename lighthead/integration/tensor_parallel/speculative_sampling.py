@@ -1,8 +1,8 @@
 """Sharded finite-top-k target packets, native stochastic rejection.
 
-Local certificates preserve every possible local top-K logit. The union of
-those sets across vocabulary shards contains every possible global top-K
-logit, including all cutoff ties. The native rejection sampler still receives
+Local certificates retain either the local top-K or the top-K of candidates
+which survive a certified shared global lower bound (always including seeds).
+The union contains every possible global top-K logit, including cutoff ties. The native rejection sampler still receives
 original vocabulary indices, temperatures, and RNG metadata. No probabilistic
 draft or unbounded top-k is admitted here.
 """
@@ -199,6 +199,7 @@ class DistributedStochasticProjection:
                 hidden_states.dtype==path.x.dtype and hidden_states.device==path.x.device and
                 (self.scratch is None or self.scratch.admits(torch.cuda.current_stream(path.x.device)))):
             if hasattr(path,"spec_actual_m"):path.spec_actual_m.fill_(rows)
+            if getattr(path,'global_threshold',False):path.force.zero_()
             replayed=True
             if rows==path.m:packet=path.run(hidden_states)
             else:
@@ -206,11 +207,21 @@ class DistributedStochasticProjection:
                 path.graph.replay();packet=path.y[:rows]
         else:
             if device:raise RuntimeError("TP2 spec device fallback: local tensor/workspace contract violated")
-            # Every rank enters the same collective even if its local path
-            # cannot replay. Sentinel invalidates the entire gathered packet.
-            packet=path.x.new_full((rows,path.spec_wire_cap+1),-1,dtype=torch.int64)
+            # With global cutoff the local graph contains an unconditional
+            # NCCL MAX *before* its packet gather. On a local bypass replay
+            # it with force set, zero effective screen rows and a sentinel.
+            # Both ranks enter the exact same collective sequence.
+            if getattr(path,'global_threshold',False):
+                path.force.fill_(True);path.spec_actual_m.fill_(rows)
+                path.graph.replay();packet=path.y[:rows]
+            else:
+                packet=path.x.new_full((rows,path.spec_wire_cap+1),-1,dtype=torch.int64)
         self.counts['spec_sampling_attempted_steps']+=1
         self.counts['spec_sampling_attempted_rows']+=rows
+        if getattr(path,'global_threshold',False):
+            c=self.counts;c['spec_global_steps']+=1;c['spec_global_rows']+=rows
+            if path.rank==0 and (c['spec_global_steps']==1 or c['spec_global_steps']%128==0):
+                print(f'[LightHead] TP2 speculative global cutoff replay M={rows} Q={path.m} steps={c["spec_global_steps"]}/{c["spec_sampling_attempted_steps"]} rows={c["spec_global_rows"]}/{c["spec_sampling_attempted_rows"]}',flush=True)
         base=f'spec_sampling_m{rows}_'
         self.counts[base+'attempted_rows']+=rows
         if not replayed:self.counts[base+'local_replay_skipped_rows']+=rows

@@ -3,6 +3,8 @@
 Native union is restricted to unresolved rows. A small qualified local dense
 projection rescues failed rows before the collective. Every possible local
 top-k tie is retained, including for uneven physical vocabulary shards.
+With global pruning the packet is top-k of all retained candidates (including
+seeds), which still contains every possible global cutoff tie.
 """
 import torch
 import triton as tr
@@ -119,11 +121,13 @@ def _plan_full(Packet,Force,Actual,Full,Count,Trace,Last,
 class StochasticLocalPath(LocalPath):
     """Only used by the TP2 stochastic target; ordinary TP and TP1 unchanged."""
     def __init__(self,head,x,native,cap,seed_count,stock,policy,*,rank,
-                 seed_rows,spec_vocab_start,spec_vocab,rescue_q=0,rescue_sizes=None,direct=True):
+                 seed_rows,spec_vocab_start,spec_vocab,rescue_q=0,rescue_sizes=None,direct=True,global_threshold=False):
         self.rescue_sizes=tuple(sorted(set(rescue_sizes if rescue_sizes is not None else ((rescue_q,) if rescue_q else ()))))
         if any(not 0<q<x.shape[0] for q in self.rescue_sizes):raise ValueError('invalid local rescue size')
         self.rescue_q=max(self.rescue_sizes,default=0)
         self.direct=bool(direct)
+        self.global_threshold=bool(global_threshold)
+        self.threshold_group=None
         # Direct native-qualified point rescore matches TP1 performance
         # mode; stricter interval policy uses the exact interval certificate.
         self.enabled=torch.ones(1,device=x.device,dtype=torch.bool)
@@ -136,16 +140,64 @@ class StochasticLocalPath(LocalPath):
         self.paired_head_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if paired else None
         self.paired_route_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(4)] if paired else None
         self.spec_actual_m=torch.full((),x.shape[0],device=x.device,dtype=torch.int32)
+        self.screen_actual_m=torch.full((),x.shape[0],device=x.device,dtype=torch.int32) if global_threshold else None
+        self.paired_local_cutoff=torch.empty(x.shape[0],device=x.device,dtype=torch.float32) if paired and global_threshold else None
+        self.paired_cutoff_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(2)] if paired and global_threshold else None
         super().__init__(head,x,native,cap,seed_count,stock,policy,rank=rank,
-            dynamic=True,seed_rows=seed_rows,spec_vocab_start=spec_vocab_start,spec_vocab=spec_vocab)
+            dynamic=True,graph=not global_threshold,seed_rows=seed_rows,spec_vocab_start=spec_vocab_start,spec_vocab=spec_vocab)
+
+    def warm_local(self):
+        """Compile local kernels before entering any captured collective."""
+        if not self.global_threshold or self.threshold_group is not None or self.graph is not None:
+            raise RuntimeError('invalid speculative global warmup state')
+        side=torch.cuda.Stream(device=self.x.device);side.wait_stream(torch.cuda.current_stream(self.x.device))
+        with torch.cuda.stream(side):self.execute(lambda pred,body:body(),warm=True)
+        torch.cuda.current_stream(self.x.device).wait_stream(side);torch.cuda.synchronize(self.x.device)
+
+    def capture_global(self,group):
+        """Both ranks call in identical order after successful local warmup."""
+        import torch.distributed as dist
+        from lighthead.integration.graph_runtime.conditional import capture_if
+        if not self.global_threshold or self.graph is not None or group is None:
+            raise RuntimeError('invalid speculative global capture state')
+        if dist.get_world_size(group)!=2 or str(dist.get_backend(group))!='nccl':
+            raise RuntimeError('speculative global cutoff needs a dedicated TP2 NCCL group')
+        self.threshold_group=group
+        side=torch.cuda.Stream(device=self.x.device);side.wait_stream(torch.cuda.current_stream(self.x.device))
+        with torch.cuda.stream(side):self.execute(lambda pred,body:body(),warm=True)
+        torch.cuda.current_stream(self.x.device).wait_stream(side);torch.cuda.synchronize(self.x.device)
+        self.graph=torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):self.execute(lambda pred,body:capture_if(self.graph,pred,body))
+        self.stats.zero_()
+
+    def reduce_threshold(self,t,bad):
+        # This hook is called after valid native seed lower bounds but before
+        # initial screening, unconditionally even on locally disabled rows.
+        # All seeds survive; the global cutoff prunes only nonseeds. Packet
+        # construction still has >= K candidates and preserves all global ties.
+        if self.paired_local_cutoff is not None:self.paired_local_cutoff.copy_(t)
+        if self.paired_cutoff_events is not None:self.paired_cutoff_events[0].record()
+        if self.threshold_group is not None:
+            from .global_threshold import share_cutoff
+            share_cutoff(t,bad,self.force,self.threshold_group,actual_m=self.spec_actual_m)
+        if self.paired_cutoff_events is not None:self.paired_cutoff_events[1].record()
 
     def execute(self,if_body,warm=False):
         h,x,m,n,c=self.head,self.x,self.m,self.n,self.cap
         dev=x.device;w=self.spec_wire_cap;k=h.sample_k
+        screen_m=self.spec_actual_m
+        if self.global_threshold:
+            # A rank-local bypass must enter the collective but must not
+            # screen stale hidden states. Preserve the real wire geometry.
+            from .query_optimized import _effective_screen_rows
+            _effective_screen_rows[(1,)](self.force,self.screen_actual_m,m,self.spec_actual_m,num_warps=1)
+            screen_m=self.screen_actual_m
         s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,max_k=self.seed_count,
             if_body=if_body,rowwise=True,seed_rows=self.seed_rows,
             # Native seed values are used by the qualified direct projection.
-            seed_mode='native',prune_bounds=self.policy!='interval',actual_m=self.spec_actual_m,head_events=self.paired_head_events)
+            seed_mode='native',prune_bounds=self.policy!='interval',actual_m=screen_m,
+            head_events=self.paired_head_events,
+            threshold_reduce=self.reduce_threshold if self.global_threshold else None)
         self.state=s
         inactive=torch.arange(m,device=dev)>=self.spec_actual_m
         if self.paired_route_events is not None:self.paired_route_events[0].record()

@@ -27,6 +27,30 @@ class TopKUnionProof(unittest.TestCase):
                 self.assertTrue(expected<=union)
 
 
+    def test_shared_lower_bound_and_seed_packet_contains_all_global_ties(self):
+        # All 3^6 raw assignments, all 2-of-3 seed sets on each shard,
+        # both K=1 and K=2, and a deliberately loose seed lower bound.
+        for values in itertools.product((-1,0,1),repeat=6):
+            for k in (1,2):
+                kth=sorted(values,reverse=True)[k-1]
+                expected={i for i,z in enumerate(values) if z>=kth}
+                for sa in itertools.combinations(range(3),2):
+                    for sb in itertools.combinations(range(3,6),2):
+                        seeds=(sa,sb)
+                        local=[sorted((values[i]-.25 for i in ss),reverse=True)[k-1] for ss in seeds]
+                        shared=max(local)
+                        self.assertLessEqual(shared,kth)
+                        packet=set()
+                        for r,ss in enumerate(seeds):
+                            # Seeds retain >=K entries even when ALL true
+                            # local nonseed top-k are below the shared bound.
+                            retained=[i for i in range(3*r,3*r+3) if i in ss or values[i]+.25>=shared]
+                            self.assertGreaterEqual(len(retained),k)
+                            cut=sorted((values[i] for i in retained),reverse=True)[k-1]
+                            packet.update(i for i in retained if values[i]>=cut)
+                        self.assertTrue(expected<=packet)
+
+
 @unittest.skipUnless(torch is not None,'requires PyTorch')
 class StochasticPackets(unittest.TestCase):
     def inputs(self, device):
@@ -122,6 +146,28 @@ class StochasticPackets(unittest.TestCase):
         self.assertEqual(count['spec_sampling_fallback_rows'],0)
         self.assertEqual(count['spec_sampling_m3_compact_rejected_valid_packet_rows'],3)
         self.assertEqual(count['spec_sampling_attempted_rows'],9)
+
+    def test_global_cutoff_graph_replays_on_local_bypass(self):
+        reference,packets=self.packets('cpu')
+        x=torch.zeros((3,8),dtype=torch.float16)
+        path=NS(x=x,m=3,rank=1,spec_wire_cap=4,global_threshold=True,
+                spec_actual_m=torch.tensor(3),force=torch.tensor(False),
+                y=packets[0].clone())
+        def replay():
+            path.y.copy_(torch.full_like(packets[0],-1) if bool(path.force) else packets[0])
+        path.graph=NS(replay=Mock(side_effect=replay))
+        def run(h):
+            path.graph.replay();return path.y
+        path.run=Mock(side_effect=run)
+        gather=Mock(side_effect=lambda p,**kw:torch.cat((p,packets[1]),1))
+        proj=DistributedStochasticProjection({3:path},None,Counter(),gather,10,6,2,NS(draft_logits=None),2)
+        self.assertIsNone(proj.project(None,rows=3))
+        self.assertTrue(bool(path.force))
+        path.graph.replay.assert_called_once()
+        self.check_support(reference,proj.project(x),2)
+        self.assertFalse(bool(path.force))
+        self.assertEqual(path.graph.replay.call_count,2)
+        self.assertEqual(proj.counts['spec_global_steps'],2)
 
     def test_device_route_never_requests_host_readback(self):
         reference,packets=self.packets('cpu')

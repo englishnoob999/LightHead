@@ -72,6 +72,10 @@ class ServerBenchmarkTests(unittest.TestCase):
             a.tp=2;a.devices='0,1';a.draft_model='example/draft'
             b.validate(a)
             self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK'],'1')
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF'],'1')
+            a.tp2_spec_global_cutoff=False
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF'],'0')
+            a.tp2_spec_global_cutoff=True
             self.assertNotIn('LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK',b.server_env(a,'stock',base={}))
             a.tp2_spec_device_profile=True
             with self.assertRaises(ValueError):b.validate(a)
