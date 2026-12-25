@@ -20,16 +20,22 @@ admission gate tracks replicated request metadata. No GPU-to-host decision
 readback occurs on a qualified device replay. Other requests use the existing
 host route. Same-state shadow deliberately reads back and forces both rescue
 branches; do not time it. Per-rank exact-shape qualification tests full native
-projection bits and both recovery branches. CUDA graph private scratch is
-shared across recovery shapes; graphs are serialized, and outputs are copied
-into external verifier/assembly tensors. CUDA event ordering protects buffer
-reuse if the stream changes.
+projection bits and both recovery branches. The actual-M graph contains only the two F.linear projections and packet
+scatter. Dense Native filtering and rejection use a separate graph per
+existing verifier bucket Q, with reusable full-width raw and FP32 scratch.
+Padded rows duplicate a valid row; only actual rows write results. Startup
+checks actual-M filter bits against the padded Q graph on real projection
+probes and adversarial cutoff ties, as well as accept/reject and correction
+tokens. Untimed shadow also compares the *actual* captured filter output.
+CUDA event ordering protects serialized buffer reuse if the stream changes.
 
 A peer shard costs approximately 1 GiB/GPU for a vocabulary of 250k and
 hidden size 4096 in FP16. Actual extra allocations/reservations are logged;
-native filter/rejection and graph workspace add memory. The shared graph pool
-avoids separate full-vocabulary temporaries for every M. The CUDA regression
-test replays different actual shapes out of capture order.
+native filter/rejection and graph workspace add memory. The shared graph pools and bucket-native sampler avoid retaining dense
+sampler temporaries and growing Native filter caches for every actual M.
+The largest bucket reserves its filter workspace first; eager reference
+probes do not retain their scratch. The CUDA regression test replays
+different actual shapes through the same bucket out of capture order.
 
 Spec diagnostics now use bounded pinned host snapshots and event polling,
 not blocking .tolist()/.item() on CUDA tensors. Logs are sampled lower bounds,

@@ -703,7 +703,10 @@ def install(runtime_config):
                             # recovered full/packet logits and native result.
                             if logits.device_fallback is not None and logits.status!=1:
                                 raw=logits.device_fallback.raw
-                                actual_filter=None
+                                # Compare the ACTUAL bucket-filtered FP32
+                                # tensor, not a recomputation at actual M.
+                                def actual_filter(native):
+                                    return logits.device_fallback.bucket.filtered[:m]
                             else:
                                 raw=verifier.materialize_rows()[:m]
                                 def actual_filter(native):

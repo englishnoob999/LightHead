@@ -14,7 +14,7 @@ except ImportError:
 class SpecDeviceGPU(unittest.TestCase):
     def test_full_packet_and_noop_interleaved_actual_m(self):
         from .device_fallback import ReplicatedHead
-        from .speculative_device import SpecDeviceFallback
+        from .speculative_device import SpecDeviceFallback,SpecBucketSampler
         from .speculative_compact import PacketVerifier
         dev=torch.device('cuda');q=8;n=1024;d=256;k=20
         gen=torch.Generator(device=dev).manual_seed(413)
@@ -25,8 +25,11 @@ class SpecDeviceGPU(unittest.TestCase):
         verifier=PacketVerifier(q,n,n//2,2,k,64,dev,False)
         raw=torch.empty((q,n),device=dev,dtype=torch.float16)
         stats=torch.zeros(6,device=dev,dtype=torch.int64)
+        filtered=torch.empty((q,n),device=dev,dtype=torch.float32)
+        bucket=SpecBucketSampler(verifier,raw,filtered,torch.cuda.graph_pool_handle())
         pool=torch.cuda.graph_pool_handle()
-        graph={m:SpecDeviceFallback(head,path,verifier,m,raw,stats,pool) for m in (3,5)}
+        graph={m:SpecDeviceFallback(head,path,verifier,m,raw,stats,bucket,pool) for m in (3,5)}
+        self.assertIs(graph[3].bucket,graph[5].bucket)
         stats.zero_()
         # Exercise non-capture replay order and changing input on each replay.
         for m in (5,3,5,3):
@@ -34,6 +37,7 @@ class SpecDeviceGPU(unittest.TestCase):
             verifier.spec_accept.zero_()
             x=torch.randn((m,d),device=dev,dtype=torch.float16,generator=gen)
             self.assertIsNone(graph[m].qualify(x,head.project(x)))
+            self.assertIsNone(graph[m].qualify_sampler_ties())
             self.assertTrue(bool((verifier.spec_token[m:]==-13).all().item()))
         self.assertEqual(stats.tolist(),[12,48,16,0,16,16])
 
