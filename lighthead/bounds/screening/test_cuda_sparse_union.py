@@ -11,7 +11,7 @@ except ImportError:
 class SparseUnionGPU(unittest.TestCase):
     def test_graph_replay_membership_padding_and_overflow(self):
         import triton as tr
-        from .sparse_union import compact
+        from .union_dispatch import compact_candidates
         from .kernels import union_compact
         dev='cuda';m,n,s=17,259,4;cap=32
         seed=torch.arange(s,device=dev,dtype=torch.long)[None,:].expand(m,s).contiguous()
@@ -32,7 +32,7 @@ class SparseUnionGPU(unittest.TestCase):
         bc=torch.zeros_like(nc);br=torch.zeros_like(nc)
         def run():
             nc.zero_();nr.zero_();bc.zero_();br.zero_()
-            compact(state,got,nc,bc,n,m,cap,real)
+            compact_candidates(state,got,nc,bc,n,m,cap,use_sparse=True,actual_m=real)
             union_compact[(tr.cdiv(n,64),)](mask,ref,nr,br,n,m,tr.next_power_of_2(m),cap,64,ActualM=real,num_warps=4)
         side=torch.cuda.Stream();side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):run()
@@ -62,7 +62,7 @@ class SparseUnionGPU(unittest.TestCase):
 
     def test_spec_group_membership_retry_graph_and_overflow(self):
         import triton as tr
-        from .sparse_union import compact
+        from .union_dispatch import compact_candidates
         from .kernels import union_compact
         dev='cuda';m,n,s=17,259,4;cap=12
         seed=torch.arange(s,device=dev,dtype=torch.long)[None,:].expand(m,s).contiguous()
@@ -92,10 +92,11 @@ class SparseUnionGPU(unittest.TestCase):
                 got,ref,nc,nr,bc,br=output
                 nc.zero_();nr.zero_();bc.zero_();br.zero_()
                 # group=None keeps the historical True/False Rows API.
-                compact(state,got,nc,bc,n,m,cap,real,
+                compact_candidates(state,got,nc,bc,n,m,cap,use_sparse=True,actual_m=real,
                         rows=labels if group is not None else pending,group=group)
-                union_compact[(tr.cdiv(n,64),)](mask,ref,nr,br,n,m,tr.next_power_of_2(m),cap,64,
-                    labels,0 if group is None else group,ActualM=real,num_warps=4)
+                compact_candidates(state,ref,nr,br,n,m,cap,use_sparse=False,actual_m=real,
+                    rows=labels if group is not None else pending,group=group,
+                    dense_rows=labels,dense_group=0 if group is None else group)
         side=torch.cuda.Stream();side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):run()
         torch.cuda.current_stream().wait_stream(side);torch.cuda.synchronize()
@@ -149,4 +150,20 @@ class SparseUnionGPU(unittest.TestCase):
         self.assertNotEqual(int(outputs[1][4].item()),0)
 
 
+    def test_dense_group_uses_existing_label_mask(self):
+        from .union_dispatch import compact_candidates
+        m,n=4,16
+        mask=(torch.arange(m,device='cuda')[:,None]==torch.arange(n,device='cuda')[None,:]).contiguous()
+        ids=torch.empty(n,device='cuda',dtype=torch.int32)
+        count=torch.zeros(1,device='cuda',dtype=torch.int32)
+        bad=torch.zeros_like(count)
+        real=torch.tensor(2,device='cuda',dtype=torch.int32)
+        labels=torch.tensor([0,0,-1,-1],device='cuda',dtype=torch.int32)
+        state={'mask':mask}
+        compact_candidates(state,ids,count,bad,n,m,n,use_sparse=False,actual_m=real,
+                           rows=labels,group=0,dense_uses_actual_m=False)
+        self.assertEqual(count.item(),2)
+        self.assertEqual(set(ids[:2].tolist()),{0,1})
+
 if __name__=='__main__':unittest.main()
+

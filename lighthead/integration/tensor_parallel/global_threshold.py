@@ -5,6 +5,14 @@ import triton as tr
 import triton.language as tl
 
 
+@tr.jit
+def effective_screen_rows(Force,Out,M:tl.constexpr,ActualM=None):
+    # A disabled local rank must not screen stale X, yet must still enter
+    # every NCCL node with the original wire geometry. Never change ActualM.
+    real=M if ActualM is None else tl.load(ActualM)
+    tl.store(Out,tl.where(tl.load(Force),0,real))
+
+
 def share_cutoff(t,bad,force,group,actual_m=None):
     """Max of valid rank-local kth lower bounds, query by query.
 

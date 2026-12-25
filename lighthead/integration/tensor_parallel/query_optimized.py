@@ -7,16 +7,9 @@ import triton.language as tl
 from lighthead.integration.defaults import TP2_QUERY_MODES
 from lighthead.kernels.direct_rescore import terminal_dot
 from .path import LocalPath
+from .global_threshold import effective_screen_rows
 from .wire import wire_dtype
 from .query_fallback import _emit, _dense_packet, _plan_sparse, buckets
-
-
-@tr.jit
-def _effective_screen_rows(Force,Out,M:tl.constexpr,ActualM=None):
-    # A disabled local rank must not screen stale X, yet must still enter
-    # every NCCL node with the original wire geometry. Never change ActualM.
-    real=M if ActualM is None else tl.load(ActualM)
-    tl.store(Out,tl.where(tl.load(Force),0,real))
 
 
 @tr.jit
@@ -187,7 +180,7 @@ class OptimizedQueryFallbackPath(LocalPath):
         # -inf), and the composite graph retains its real-M wire metadata.
         # Existing candidate counters are initialized on every replay, so
         # this also prevents stale candidate counts in timed diagnostics.
-        _effective_screen_rows[(1,)](self.force,self.screen_actual_m,m,self.actual_m,num_warps=1)
+        effective_screen_rows[(1,)](self.force,self.screen_actual_m,m,self.actual_m,num_warps=1)
         s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,rowwise=True,
                                runtime_k=k if self.dynamic else None,
                                max_k=self.seed_count,if_body=if_body,seed_mode=self.seed_mode,seed_events=self.seed_events,

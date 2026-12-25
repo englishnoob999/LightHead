@@ -10,11 +10,10 @@ import torch
 import triton as tr
 import triton.language as tl
 from .path import LocalPath
-from lighthead.bounds.screening.kernels import union_compact
-from lighthead.bounds.screening.sparse_union import compact as sparse_union,select_spec
+from lighthead.bounds.screening.union_dispatch import compact_candidates,select_spec
 from lighthead.bounds.directed.kernels import native_rows
 from lighthead.core.metadata.kernels import pack_union
-from lighthead.native.lt_backend.row_fallback import _plan_rows
+from lighthead.native.lt_backend.union_rescue import run_grouped_native_rescue
 
 
 @tr.jit
@@ -189,8 +188,8 @@ class StochasticLocalPath(LocalPath):
         if self.global_threshold:
             # A rank-local bypass must enter the collective but must not
             # screen stale hidden states. Preserve the real wire geometry.
-            from .query_optimized import _effective_screen_rows
-            _effective_screen_rows[(1,)](self.force,self.screen_actual_m,m,self.spec_actual_m,num_warps=1)
+            from .global_threshold import effective_screen_rows
+            effective_screen_rows[(1,)](self.force,self.screen_actual_m,m,self.spec_actual_m,num_warps=1)
             screen_m=self.screen_actual_m
         s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,max_k=self.seed_count,
             if_body=if_body,rowwise=True,seed_rows=self.seed_rows,
@@ -232,15 +231,13 @@ class StochasticLocalPath(LocalPath):
         ct=torch.zeros(1,device=dev,dtype=torch.int32)
         ub=torch.zeros_like(ct)
         self.packed_count=ct
-        mb=tr.next_power_of_2(m);tile=min(64,4096//mb) if m>16 else 256
-        grid=(tr.cdiv(n,tile),)
+        mb=tr.next_power_of_2(m)
         use_sparse=select_spec(self,s)
         def compact(rows,group):
-            if use_sparse:
-                sparse_union(s,ids,ct,ub,n,m,c,self.spec_actual_m,rows=rows,group=group)
-            else:
-                union_compact[grid](s['mask'],ids,ct,ub,n,m,mb,c,tile,rows,group,num_warps=4)
-        def rescore(rows,group):
+            compact_candidates(s,ids,ct,ub,n,m,c,use_sparse=use_sparse,
+                               actual_m=self.spec_actual_m,rows=rows,group=group,
+                               dense_uses_actual_m=False)
+        def rescore(cap,rows,group):
             z=h.native_linear(x,self.gather(ids,ct,c,ub))
             if self.policy=='interval':
                 native_rows[(c,m)](x,h.w,h.wn,s['hn'],ids,ct,s['mask'],z,
@@ -255,18 +252,8 @@ class StochasticLocalPath(LocalPath):
         # Skip the vocabulary-wide union scan itself when all rows are direct.
         need=(row_bad==0).any()&~self.force
         if_body(need,lambda:compact(row_bad,0))
-        flag=torch.empty(1,device=dev,dtype=torch.bool)
-        groups=torch.empty(m,device=dev,dtype=torch.int32)
-        recover=torch.empty(2,device=dev,dtype=torch.bool)
-        _plan_rows[(1,)](ct,s['counts'],row_bad,ub,self.force,self.enabled,
-            flag,groups,recover,m,mb,n,(c,),num_warps=1)
-        if_body(flag[0],lambda:rescore(row_bad,0))
-        for group in range(2):
-            def retry(group=group):
-                ct.zero_();ub.zero_()
-                compact(groups,group)
-                rescore(groups,group)
-            if_body(recover[group],retry)
+        run_grouped_native_rescue(self,s,row_bad,ct,ub,if_body,
+                                  compact,rescore,(c,))
         if self.paired_route_events is not None:self.paired_route_events[2].record()
         # Native rescue by the smallest independently qualified bucket. A
         # failed row in one shard must not invalidate all the other rows.

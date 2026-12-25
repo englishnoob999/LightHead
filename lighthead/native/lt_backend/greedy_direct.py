@@ -13,8 +13,7 @@ import triton as tr
 import triton.language as tl
 
 from lighthead.bounds.directed.kernels import ad, au, mu, finite, native_rows
-from lighthead.bounds.screening.kernels import union_compact
-from lighthead.bounds.screening.sparse_union import compact as sparse_union,select_spec
+from lighthead.bounds.screening.union_dispatch import compact_candidates,select_spec
 from lighthead.integration.vllm.greedy_target import stock_target_tokens
 
 # A per-row cap bounds latency and temporary memory, rather than scaling the
@@ -230,17 +229,11 @@ def _native_rescue(path,if_body,state,done,tokens,mapped,enabled,before_direct):
     ids=torch.empty(cap,device=dev,dtype=torch.int32)
     count=torch.zeros(1,device=dev,dtype=torch.int32)
     union_bad=torch.zeros_like(count)
-    vocab_tile=min(64,4096//row_tile) if m>16 else 256
     use_sparse=select_spec(path,state)
 
     def compact():
-        if use_sparse:
-            sparse_union(state,ids,count,union_bad,n,m,cap,rows=groups,group=0)
-        else:
-            union_compact[(tr.cdiv(n,vocab_tile),)](
-                state['mask'],ids,count,union_bad,n,m,row_tile,cap,vocab_tile,
-                groups,0,num_warps=4,
-            )
+        compact_candidates(state,ids,count,union_bad,n,m,cap,use_sparse=use_sparse,
+                           rows=groups,group=0)
 
     if_body(flag,compact)
     # Planning runs on the parent graph, not nested inside compact or rescore.

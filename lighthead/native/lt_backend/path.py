@@ -9,8 +9,8 @@ import triton.language as tl
 from lighthead.core.batch.path import BatchPath
 from lighthead.core.metadata.path import ProgressiveSamplingPath
 from lighthead.core.metadata.kernels import pack_union,pack_m1
-from lighthead.bounds.screening.kernels import union_compact,fallback_flag
-from lighthead.bounds.screening.sparse_union import compact as sparse_union,enabled as sparse_union_enabled
+from lighthead.bounds.screening.kernels import fallback_flag
+from lighthead.bounds.screening.union_dispatch import compact_candidates,ordinary_sparse_enabled
 from lighthead.kernels.final_pack.kernels import pack_final
 from lighthead.bounds.directed.kernels import native_rows
 from lighthead.sampling.sampler import BatchSampler
@@ -185,9 +185,9 @@ class DynamicCapacityPath(ProgressiveSamplingPath):
         else:
             ui=torch.empty(capmax,device=dev,dtype=torch.int32);uc=torch.zeros(1,device=dev,dtype=torch.int32)
             if m==1:pack_final[(tr.cdiv(capmax,128),)](s['seed'],s['terminal_lists'][0],s['terminal'],s['mask'],ui,uc,bad,n,self.seed_count,capmax,128,num_warps=4)
-            elif sparse_union_enabled() and getattr(h,'sparse_initial_store',False):
-                sparse_union(s,ui,uc,bad,n,m,capmax,self.active_m)
-            else:union_compact[(tr.cdiv(n,256 if m<=16 else 64),)](s['mask'],ui,uc,bad,n,m,tr.next_power_of_2(m),capmax,256 if m<=16 else 64,ActualM=self.active_m,num_warps=4)
+            else:
+                compact_candidates(s,ui,uc,bad,n,m,capmax,use_sparse=ordinary_sparse_enabled(h),
+                                   actual_m=self.active_m,dense_tile=256 if m<=16 else 64)
             self.packed_ids=ui;self.packed_count=uc
             flags=torch.empty(len(self.active_caps),device=dev,dtype=torch.bool)
             plan[(1,)](uc,s['ok'],self.force,bad,self.enabled,flags,n,tuple(self.active_caps),num_warps=1)

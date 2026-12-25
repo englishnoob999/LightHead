@@ -10,8 +10,7 @@ import triton as tr
 import triton.language as tl
 
 from .stochastic_direct import direct_pack
-from lighthead.bounds.screening.sparse_union import compact as sparse_union,enabled as sparse_union_enabled
-from lighthead.bounds.screening.kernels import union_compact
+from lighthead.bounds.screening.union_dispatch import compact_candidates,ordinary_sparse_enabled
 
 
 @tr.jit
@@ -134,13 +133,10 @@ def execute_exact_direct(path,state,bad,if_body):
     uc=torch.zeros(1,device=dev,dtype=torch.int32)
     union_bad=torch.zeros_like(uc)
     def union():
-        if sparse_union_enabled() and getattr(h,'sparse_initial_store',False):
-            sparse_union(state,ui,uc,union_bad,n,m,c,path.active_m,rows=pending)
-        else:
-            rb=tr.next_power_of_2(m);vb=min(64,4096//rb) if m>16 else 256
-            groups=torch.where(pending,0,-1).to(torch.int32)
-            union_compact[(tr.cdiv(n,vb),)](state['mask'],ui,uc,union_bad,n,m,rb,c,vb,
-                 groups,0,path.active_m,num_warps=4)
+        use_sparse=ordinary_sparse_enabled(h)
+        groups=None if use_sparse else torch.where(pending,0,-1).to(torch.int32)
+        compact_candidates(state,ui,uc,union_bad,n,m,c,use_sparse=use_sparse,
+                           actual_m=path.active_m,rows=pending,dense_rows=groups,dense_group=0)
     if timing:timing.mark('union_start')
     if_body(needs_rescue,union)
     if timing:timing.mark('union')

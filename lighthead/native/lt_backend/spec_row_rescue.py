@@ -12,10 +12,9 @@ import triton as tr
 import triton.language as tl
 
 from lighthead.bounds.directed.kernels import native_rows
-from lighthead.bounds.screening.kernels import union_compact
-from lighthead.bounds.screening.sparse_union import compact as sparse_union,select_spec
+from lighthead.bounds.screening.union_dispatch import compact_candidates,select_spec
 from lighthead.core.metadata.kernels import pack_union
-from .row_fallback import _plan_rows
+from .union_rescue import run_grouped_native_rescue
 from .spec_sampling import certify_support,topk_equivalent
 
 
@@ -151,9 +150,6 @@ def execute_rowwise_sampling(path,if_body,state):
     ids=torch.empty(capmax,device=device,dtype=torch.int32)
     count=torch.zeros(1,device=device,dtype=torch.int32)
     union_bad=torch.zeros_like(count)
-    row_tile=tr.next_power_of_2(m)
-    vocab_tile=min(64,4096//row_tile) if m>16 else 256
-    union_grid=(tr.cdiv(n,vocab_tile),)
     use_sparse=select_spec(path,state)
     path.used_capacity.zero_()
 
@@ -183,12 +179,9 @@ def execute_rowwise_sampling(path,if_body,state):
     if timing:timing.mark("direct")
 
     def compact(rows,group):
-        if use_sparse:
-            sparse_union(state,ids,count,union_bad,n,m,capmax,path.spec_actual_m,
-                         rows=rows,group=group)
-        else:
-            union_compact[union_grid](mask,ids,count,union_bad,n,m,row_tile,
-                                      capmax,vocab_tile,rows,group,num_warps=4)
+        compact_candidates(state,ids,count,union_bad,n,m,capmax,use_sparse=use_sparse,
+                           actual_m=path.spec_actual_m,rows=rows,group=group,
+                           dense_uses_actual_m=False)
 
     def rescore(cap,rows,group):
         # Preserve the qualified original-M Native descriptor for candidate
@@ -215,25 +208,8 @@ def execute_rowwise_sampling(path,if_body,state):
 
     compact(row_bad,0)
     path.packed_ids,path.packed_count=ids,count
-    flags=torch.empty(len(path.active_caps),device=device,dtype=torch.bool)
-    groups=torch.empty(m,device=device,dtype=torch.int32)
-    recover=torch.empty(2,device=device,dtype=torch.bool)
-    _plan_rows[(1,)](count,state['counts'],row_bad,union_bad,path.force,path.enabled,
-                    flags,groups,recover,m,row_tile,n,tuple(path.active_caps),num_warps=1)
-    for i,cap in enumerate(path.active_caps):
-        def primary(cap=cap):
-            rescore(cap,row_bad,0)
-            path.used_capacity[0].fill_(cap)
-        if_body(flags[i],primary)
-    # Overflow of the cross-row candidate union is recoverable by partitioning
-    # valid rows. Oversized or invalid individual rows go to dense rescue.
-    for group in range(2):
-        def retry(group=group):
-            count.zero_();union_bad.zero_()
-            compact(groups,group)
-            rescore(capmax,groups,group)
-            path.used_capacity[0].fill_(capmax)
-        if_body(recover[group],retry)
+    run_grouped_native_rescue(path,state,row_bad,count,union_bad,if_body,
+                              compact,rescore,path.active_caps,account_capacity=True)
 
     if timing:timing.mark("native")
     if spec_compact:

@@ -6,45 +6,9 @@ import triton as tr
 import triton.language as tl
 
 from lighthead.bounds.directed.kernels import finite, native_rows
-from lighthead.bounds.screening.kernels import union_compact
-from lighthead.bounds.screening.sparse_union import compact as sparse_union,select_spec
+from lighthead.bounds.screening.union_dispatch import compact_candidates,select_spec
 from lighthead.integration.vllm.greedy_target import stock_target_tokens
-
-
-@tr.jit
-def _plan_rows(Count, RowCounts, RowBad, UnionBad, Force, Enabled, Flags,
-               Groups, Recover, M: tl.constexpr, BLOCK: tl.constexpr,
-               N: tl.constexpr, CAPS: tl.constexpr):
-    count = tl.load(Count)
-    usable = (count > 0) & (count <= N) & (tl.load(UnionBad) == 0) & ~tl.load(Force).to(tl.int1)
-    selected = tl.full((), False, tl.int1)
-    for i in tl.static_range(len(CAPS)):
-        take = usable & ~selected & (count <= CAPS[i]) & tl.load(Enabled + i)
-        tl.store(Flags + i, take)
-        selected |= take
-
-    first = 0
-    second = 0
-    cap: tl.constexpr = CAPS[-1]
-    if usable & (count > cap) & tl.load(Enabled + len(CAPS) - 1):
-        # The sum of per-row counts bounds each group's union, even when
-        # several rows share candidates. Two retries bound the extra GEMMs.
-        for row in range(M):
-            size = tl.load(RowCounts + row)
-            valid = (tl.load(RowBad + row) == 0) & (size > 0)
-            group = -1
-            if valid & (size <= cap - first):
-                first += size
-                group = 0
-            elif valid & (size <= cap - second):
-                second += size
-                group = 1
-            tl.store(Groups + row, group)
-    else:
-        lanes = tl.arange(0, BLOCK)
-        tl.store(Groups + lanes, -1, lanes < M)
-    tl.store(Recover, first > 0)
-    tl.store(Recover + 1, second > 0)
+from .union_rescue import run_grouped_native_rescue
 
 
 @tr.jit
@@ -91,18 +55,11 @@ def execute_rowwise_target(path, if_body, state):
     count = torch.zeros(1, device=device, dtype=torch.int32)
     union_bad = torch.zeros_like(count)
     row_tile = tr.next_power_of_2(m)
-    vocab_tile = min(64, 4096 // row_tile) if m > 16 else 256
-    union_grid = (tr.cdiv(n, vocab_tile),)
     use_sparse=select_spec(path,state)
 
     def compact(rows, group):
-        if use_sparse:
-            sparse_union(state,ids,count,union_bad,n,m,capmax,rows=rows,group=group)
-        else:
-            union_compact[union_grid](
-                mask, ids, count, union_bad, n, m, row_tile, capmax, vocab_tile,
-                rows, group, num_warps=4,
-            )
+        compact_candidates(state,ids,count,union_bad,n,m,capmax,use_sparse=use_sparse,
+                           rows=rows,group=group)
 
     def rescore(cap, rows, group):
         values = head.native_linear(x, path.gather(ids, count, cap, union_bad))
@@ -121,27 +78,8 @@ def execute_rowwise_target(path, if_body, state):
     compact(row_bad, 0)
     path.used_capacity.zero_()
     path.packed_ids, path.packed_count = ids, count
-    flags = torch.empty(len(path.active_caps), device=device, dtype=torch.bool)
-    groups = torch.empty(m, device=device, dtype=torch.int32)
-    recover = torch.empty(2, device=device, dtype=torch.bool)
-    _plan_rows[(1,)](
-        count, state["counts"], row_bad, union_bad, path.force, path.enabled,
-        flags, groups, recover, m, row_tile, n, tuple(path.active_caps), num_warps=1,
-    )
-    for i, cap in enumerate(path.active_caps):
-        def primary(cap=cap):
-            rescore(cap, row_bad, 0)
-            path.used_capacity[0].fill_(cap)
-        if_body(flags[i], primary)
-
-    for group in range(2):
-        def retry(group=group):
-            count.zero_()
-            union_bad.zero_()
-            compact(groups, group)
-            rescore(capmax, groups, group)
-            path.used_capacity[0].fill_(capmax)
-        if_body(recover[group], retry)
+    run_grouped_native_rescue(path,state,row_bad,count,union_bad,if_body,
+                              compact,rescore,path.active_caps,account_capacity=True)
 
     fallback = torch.empty((), device=device, dtype=torch.bool)
     _finish_rows[(1,)](done, path.route, fallback, m, row_tile, num_warps=1)
