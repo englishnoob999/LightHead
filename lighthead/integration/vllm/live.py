@@ -613,6 +613,9 @@ def install(runtime_config):
                         torch.cuda.synchronize(w.device)
                         torch.cuda.empty_cache()
                         print(f'[LightHead] TP1 speculative M={m} multi dense rescue qualification unavailable: {exc}; keeping Q={q_rescue}',flush=True)
+                if (compatible and m>=64 and w.dtype==torch.float16
+                        and os.getenv('LIGHTHEAD_SPEC_TILED_SEED')=='1'):
+                    path_options['spec_tiled_seed']=True
                 from .spec_sampling import compact_enabled
                 use_compact=bool(compatible and compact_enabled(runner))
                 stoch_direct=os.getenv('LIGHTHEAD_SPEC_STOCH_DIRECT','1')
@@ -759,10 +762,12 @@ def install(runtime_config):
                     if path_options.get('draft_rescue_q'):
                         attempts.append(dict(path_options,draft_rescue_q=0))
                     if path_options.get('spec_rowwise'):
+                        if path_options.get('spec_tiled_seed'):
+                            attempts.append(dict(attempts[-1],spec_tiled_seed=False))
                         if path_options.get('spec_rescue_qs'):
                             # Retry the identical legacy path first, before
                             # disabling unrelated compact/direct optimizations.
-                            attempts.append(dict(path_options,spec_rescue_qs=()))
+                            attempts.append(dict(attempts[-1],spec_rescue_qs=()))
                         if path_options.get('spec_candidate_rescue'):
                             attempts.append(dict(attempts[-1],spec_candidate_rescue=False))
                         if path_options.get('spec_direct'):
@@ -770,7 +775,7 @@ def install(runtime_config):
                         if path_options.get('spec_compact'):
                             if path_options.get('spec_rescue_q'):
                                 attempts.append(dict(attempts[-1],spec_rescue_q=0,spec_rescue_qs=()))
-                            attempts.append(dict(path_options,spec_compact=False,spec_direct=False,spec_rescue_qs=()))
+                            attempts.append(dict(path_options,spec_compact=False,spec_direct=False,spec_rescue_qs=(),spec_tiled_seed=False))
                         if path_options.get('spec_rescue_q'):
                             attempts.append(dict(attempts[-1],spec_rescue_q=0,spec_rescue_qs=()))
                         attempts.append(dict(attempts[-1],spec_rowwise=False,spec_rescue_q=0,spec_rescue_qs=()))
@@ -939,6 +944,9 @@ def install(runtime_config):
                 plugin.LOADED['lighthead_runtime']['speculative_target_sampling_rescue_buckets']=rescue_buckets_ms
                 print(f'[LightHead] TP1 speculative target_sampling dense rescue buckets qualified M:Q={rescue_buckets_ms}',flush=True)
                 if rescue_ms:mode_label+=' (row fallback enabled)'
+                tiled_seed_ms=[m for m,p in paths.items() if p.spec_tiled_seed]
+                plugin.LOADED['lighthead_runtime']['speculative_target_sampling_tiled_seed_shapes']=tiled_seed_ms
+                print(f'[LightHead] TP1 speculative target_sampling tiled seed qualified M={tiled_seed_ms}',flush=True)
                 compact_ms=[m for m,p in paths.items() if p.spec_compact]
                 stoch_direct_ms=[m for m,p in paths.items() if p.spec_direct]
                 meta_runtime=plugin.LOADED['lighthead_runtime']

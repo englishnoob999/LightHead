@@ -42,6 +42,10 @@ def report(log):
         ('Q','LH total','LH project','LH post','Stock head','Stock rejection','Direct','Native union','Sampler rescue','Dense rescue'),
         ('q','lh_us','lh_project_us','lh_post_us','stock_head_us','stock_reject_us','direct_us','native_union_us','sampler_rescue_us','dense_rescue_us'))
     targets=[r for r in data['timing'] if r['role']=='target']
+    if any('seed_select_us' in r for r in targets):
+        md+=['','## Seed stage breakdown (µs)','']
+        md+=table(targets,('Q','Norm','Select','Setup','Gather/projection','Bounds','Finalize','Tiled active'),
+            ('q','seed_norm_us','seed_select_us','seed_setup_us','seed_project_us','seed_bounds_us','seed_finalize_us','tiled_seed_active'))
     if any('dense_failed_rows' in r for r in targets):
         buckets=sorted({int(k[7:-4]) for r in targets for k in r if re.fullmatch(r'dense_q\d+_pct',k)})
         md+=['','## Dense rescue work per sampled replay','']

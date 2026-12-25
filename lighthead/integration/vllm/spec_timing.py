@@ -13,6 +13,7 @@ class SpecGraphTiming:
         import torch
         self.candidate_overlap=os.getenv('LIGHTHEAD_SPEC_CANDIDATE_OVERLAP')=='1'
         self.head_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if head_detail else None
+        self.seed_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(5)] if head_detail else None
         self.events={n:torch.cuda.Event(enable_timing=True,external=True)
                      for n in ('start','screen','direct','native','sampler','dense')}
 
@@ -31,6 +32,15 @@ class SpecGraphTiming:
         if self.head_events is not None:
             for i,name in enumerate(('coarse_us','seed_us','initial_bounds_us','refine_us','validate_us')):
                 values[name]=self.head_events[i].elapsed_time(self.head_events[i+1])*1000
+            if self.seed_events is not None:
+                se=self.seed_events
+                pairs=(('seed_norm_us',self.head_events[1],se[0]),
+                       ('seed_select_us',se[0],se[1]),
+                       ('seed_setup_us',se[1],se[2]),
+                       ('seed_project_us',se[2],se[3]),
+                       ('seed_bounds_us',se[3],se[4]),
+                       ('seed_finalize_us',se[4],self.head_events[2]))
+                for name,a,b in pairs:values[name]=a.elapsed_time(b)*1000
         return values
 
 
@@ -56,6 +66,7 @@ class SpecTimingProbe:
                           stock_reject_us=e['stock_head'].elapsed_time(e['stock_end'])*1000)
             timer=getattr(self.path,'spec_timing',None)
             if timer is not None:values.update(timer.spans())
+            values['tiled_seed_active']=float(getattr(self.path,'spec_tiled_seed',False))
             count=getattr(self.path,'spec_dense_count',None)
             if count is not None:
                 from lighthead.native.lt_backend.dense_rescue_policy import selected_bucket

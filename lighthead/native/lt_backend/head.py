@@ -311,7 +311,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
         if profile:result['counts']=counts
         return result
 
-    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None,seed_mode=None,seed_events=None,head_events=None,threshold_reduce=None,profile_counts=False,actual_m=None,candidate_overlap=False):
+    def candidates_dynamic(self,x,seed_capacity,seed_count,snapshots=False,approximate_logits=None,*,runtime_k=None,max_k=None,if_body=None,rowwise=False,prune_bounds=False,seed_rows=None,seed_mode=None,seed_events=None,head_events=None,threshold_reduce=None,profile_counts=False,actual_m=None,candidate_overlap=False,seed_selector="native",seed_detail_events=None):
         m,d=x.shape;n=self.n;dev=x.device
         if x.dtype!=self.w.dtype or not x.is_contiguous() or d!=self.d:raise ValueError('contiguous native 16-bit head input only')
         rows_per_seed_gemm=m if seed_rows is None else seed_rows
@@ -343,7 +343,15 @@ class NativeRescoreHead(ProgressiveResidualHead):
         hp,y,hn,an,bad=self.coarse_and_norm(x,approximate_logits,
             rowwise=rowwise,head_events=head_events)
         # Restore the hierarchical seed selector for M1 and FP16 top-k seed FP16 topk for M>1.
-        seed=select_seed_ids(self,y,m,seed_count)
+        if seed_detail_events is not None:
+            if len(seed_detail_events)!=5:raise ValueError('seed detail requires five events')
+            seed_detail_events[0].record()
+            if seed_events is not None:raise ValueError('duplicate seed event sets')
+            seed_events=seed_detail_events[2:]
+        if seed_selector!='native' and (not rowwise or snapshots):
+            raise ValueError('experimental tiled seeds require rowwise inference')
+        seed=select_seed_ids(self,y,m,seed_count,selector=seed_selector,bad=bad)
+        if seed_detail_events is not None:seed_detail_events[1].record()
         sv,sl,su,t,sm,_seed_live=project_seed_bounds(self,x,seed,hn,bad,seed_capacity,seed_count,seed_mode,
             dynamic=True,rows_per_seed_gemm=rows_per_seed_gemm,runtime_k=runtime_k,
             rowwise=rowwise,seed_events=seed_events)

@@ -11,7 +11,11 @@ from lighthead.kernels.seed_gather.kernels import seed_gather
 from lighthead.core.metadata.kernels import seed_interval
 
 
-def select_seed_ids(head,y,m,seed_count):
+def select_seed_ids(head,y,m,seed_count,*,selector='native',bad=None):
+    if selector=='tiled':
+        from .tiled_seed import tiled_seed_ids
+        return tiled_seed_ids(y,seed_count,bad)
+    if selector!='native':raise ValueError('unknown seed selector')
     # Preserve hierarchical M1 and native 16-bit topk for all other shapes.
     return (select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:]
             if m==1 and head.seed_backend=='hierarchical'

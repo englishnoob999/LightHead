@@ -124,6 +124,19 @@ class ServerBenchmarkTests(unittest.TestCase):
             self.assertEqual(lh['LIGHTHEAD_TP2_SPEC_TIMING'],'1')
             self.assertNotIn('LIGHTHEAD_SPEC_TIMING',lh)
 
+    def test_tp1_tiled_seed_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d)
+            a.spec_tiled_seed=True
+            with self.assertRaises(ValueError):b.validate(a)
+            a.draft_model='example/draft'
+            b.validate(a)
+            lh=b.server_env(a,'lighthead',base={})
+            self.assertEqual(lh['LIGHTHEAD_SPEC_TILED_SEED'],'1')
+            self.assertNotIn('LIGHTHEAD_SPEC_TILED_SEED',b.server_env(a,'stock',base=lh))
+            a.spec_tiled_seed=False
+            self.assertNotIn('LIGHTHEAD_SPEC_TILED_SEED',b.server_env(a,'lighthead',base=lh))
+
     def test_tp1_multi_dense_rescue_env(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)
