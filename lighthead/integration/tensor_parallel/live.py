@@ -86,6 +86,7 @@ def install(runtime_config):
         (serving_timing or serving_shadow or os.getenv('LIGHTHEAD_TP2_SERVING_DIAGNOSTICS')=='1'))
     profile=bool(cfg.get('profile',False)) or serving_timing
     query_fallback=bool(cfg.get('tp2_query_fallback',False))
+    spec_device_requested=bool(dynamic and cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK')=='1')
     device_fallback_requested=bool(dynamic and query_fallback and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_DEVICE_FALLBACK')=='1')
     skip_padding_rows=bool(pad_m and query_fallback and cfg.get('skip_padding_rows',True))
     seed_mode=cfg.get('tp2_seed_mode','native')
@@ -236,11 +237,11 @@ def install(runtime_config):
             # the timed decode path; no rank-specific native sampler is used.
             import hashlib,triton
             props=torch.cuda.get_device_properties(w.device)
-            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,speculative_k=spec_k,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],mixed_prefill=mixed_prefill,padding=pad_m,skip_padding_rows=skip_padding_rows,query_fallback=query_fallback,query_mode=query_mode,seed_mode=seed_mode,query_shadow=query_shadow,device_fallback_requested=device_fallback_requested,device_admission_contract=(
+            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,speculative_k=spec_k,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],mixed_prefill=mixed_prefill,padding=pad_m,skip_padding_rows=skip_padding_rows,query_fallback=query_fallback,query_mode=query_mode,seed_mode=seed_mode,query_shadow=query_shadow,device_fallback_requested=device_fallback_requested,spec_device_requested=spec_device_requested,device_admission_contract=(
                 dict(sampler_type=class_name(self.sampler),processors=[type(t).__name__ for t in self.sampler.logits_processors],
                      flashinfer=bool(self.sampler.use_flashinfer),xpu=bool(self.sampler.use_xpu_sampler),
                      compute_nans=bool(self.sampler.compute_nans),return_sampling_mask=bool(self.sampler.return_sampling_mask))
-                if device_fallback_requested else None),dtype=str(w.dtype),softcap=softcap.cap if softcap is not None else None,variant=cfg['variant'])
+                if device_fallback_requested or spec_device_requested else None),dtype=str(w.dtype),softcap=softcap.cap if softcap is not None else None,variant=cfg['variant'])
             signature=hashlib.sha256(json.dumps(contract,sort_keys=True).encode()).digest()
             local=torch.tensor(list(signature),device=w.device,dtype=torch.uint8)
             peers=[torch.empty_like(local) for _ in range(2)]
@@ -273,7 +274,7 @@ def install(runtime_config):
         key=fingerprint(w,wh,fixed,old_sample,old_runner);key['lt_version']=int(lib.lib.hs_version());key['rank']=rank;key['fp64_gumbel']=bool(self.sampler.use_fp64_gumbel);key['dispatch_env']={k:v for k,v in os.environ.items() if k.startswith(('CUBLAS_','TORCH_CUBLAS_','PYTORCH_CUDA_','NVIDIA_TF32_','VLLM_MARLIN_'))};key['tp']=tp;key['asset_sha256']=r['sha256'];key['projection_sha']=sha(inspect.getsourcefile(old_apply));key['quant_method_sha']=sha(inspect.getsourcefile(type(lm.quant_method)));key['model_state_sha']=sha(inspect.getsourcefile(type(self.model_state).compute_sample_logits));key['tensor_parallel_sources']={p.name:sha(p) for p in Path(__file__).parent.glob('*.py')};key['precision']={'tf32':torch.backends.cuda.matmul.allow_tf32,'fp16_reduced':torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,'fp16_accum':getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',None),'bf16_reduced':torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction}
         key['tensor_layout']=dict(shape=list(w.shape),stride=list(w.stride()),dtype=str(w.dtype))
         if softcap is not None:key['softcap']=dict(cap=softcap.cap,source=sha(inspect.getsourcefile(type(lp))),adapter=sha(inspect.getsourcefile(type(softcap))))
-        if spec_target:key['vocab_shard']=[start,end,stride];key['spec_sampling_k']=spec_k;key['spec_fast']=os.getenv('LIGHTHEAD_TP2_SPEC_FAST','1')
+        if spec_target:key['vocab_shard']=[start,end,stride];key['spec_sampling_k']=spec_k;key['spec_fast']=os.getenv('LIGHTHEAD_TP2_SPEC_FAST','1');key['spec_device_requested']=spec_device_requested
         # Canonical JSON normalizes any tuples before evidence comparison.
         if not spec_target:key['collective_graph_contract']=dict(nccl=str(torch.cuda.nccl.version()),backend='dedicated_nccl_group',environment={k:v for k,v in os.environ.items() if k.startswith(('NCCL_','TORCH_NCCL_'))})
         signature_fallback=bool(compatible and mode=='speed')
@@ -529,9 +530,26 @@ def install(runtime_config):
                     tensor_model_parallel_all_gather,agree,n,stride,tp,spec_k,padding=pad_m,
                     verifiers=spec_verifiers,compact_dispatch=compact_dispatch)
                 compact_dispatch={m for m in compact_dispatch if spec_dispatch.get(m) in spec_verifiers}
+                spec_device_fallbacks={};spec_device_stats=None
+                if spec_device_requested:
+                    compatible_device=(w.dtype==torch.float16 and softcap is None and n==tp*stride
+                        and tp==2 and not self.sampler.use_flashinfer and not self.sampler.use_xpu_sampler
+                        and self.batch_sharder is None and spec_compact
+                        and os.getenv('LIGHTHEAD_TP2_SPEC_TIMING')!='1')
+                    if agree(compatible_device,w.device)==tp:
+                        from .speculative_device import build_spec_device_fallbacks
+                        spec_device_fallbacks,spec_device_stats=build_spec_device_fallbacks(
+                            w,rank,get_tp_group().device_group,spec_dispatch,paths,spec_verifiers,
+                            compact_dispatch,self.model_state.compute_sample_logits,agree)
+                    else:print(f'[LightHead] TP2 spec device fallback rank={rank} unavailable: requires standard one-hot FP16 compact verifier',flush=True)
+                    if spec_device_fallbacks:
+                        state['device_policy']=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=True,
+                            allow_mixed=True,max_k=spec_k,positive_temp_only=True,allow_speculative=True)
+                        state['device_schedule']=0
                 verification=DistributedStochasticProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,
                     n,stride,tp,self.speculator,spec_k,dispatch=spec_dispatch,verifiers=spec_verifiers,
-                    compact_dispatch=compact_dispatch,timing=os.getenv('LIGHTHEAD_TP2_SPEC_TIMING')=='1')
+                    compact_dispatch=compact_dispatch,timing=os.getenv('LIGHTHEAD_TP2_SPEC_TIMING')=='1',
+                    device_fallbacks=spec_device_fallbacks,device_stats=spec_device_stats)
                 print(f'[LightHead] TP2 speculative target_sampling row-local M={sorted(spec_rescue_shapes)}; direct M={spec_direct_shapes}; local rescue Q={spec_rescue_shapes}; compact M={sorted(spec_verifiers)}; compact actual M={sorted(compact_dispatch)}; sampler rescue Q={dict((m,v.rescue_sizes) for m,v in spec_verifiers.items())}',flush=True)
                 role='target_sampling'
             else:
@@ -660,22 +678,48 @@ def install(runtime_config):
                 # Avoid a sentinel collective for this common native bypass.
                 if not ib.num_draft_tokens:return old_runner(self,hidden_states,ib,grammar_output)
                 if m in verification.dispatch:
+                    # The replicated SchedulerOutput proves that every request
+                    # has supported stochastic parameters. A device route must
+                    # not independently branch on a rank-local GPU predicate.
+                    spec_device=(m in verification.device_fallbacks and
+                        device_schedule in (ib.num_reqs,MIXED_SCHEDULE) and device_schedule!=0
+                        and grammar_output is None and ib.num_reqs+ib.num_draft_tokens==m
+                        and getattr(self.speculator,'draft_logits',None) is None)
+                    if spec_device and reason is not None:
+                        raise RuntimeError('TP2 spec device fallback: replicated sampler contract violated: '+reason)
+                    if spec_device_requested and not spec_device:
+                        key=f'spec_device_host_steps_m{m}'
+                        state['counts'][key]+=1
+                        if state['rank']==0 and state['counts'][key]==1:
+                            print(f'[LightHead] TP2 spec device fallback host path M={m} qualified={m in verification.device_fallbacks} schedule={device_schedule} reason={reason}',flush=True)
                     sample_hidden=hidden_states[ib.logits_indices] if reason is None else None
-                    logits=verification.project(sample_hidden,rows=m,runner=self,batch=ib)
+                    logits=verification.project(sample_hidden,rows=m,runner=self,batch=ib,device=spec_device)
                     if isinstance(logits,DistributedCompactOutput):
                         from lighthead.integration.vllm.spec_compact_assembly import assemble
                         verifier=logits.verifier
                         result=assemble(verifier,ib,self.sampler,self.rejection_sampler.num_speculative_steps)
                         if os.getenv('LIGHTHEAD_SPEC_TARGET_SHADOW')=='1':
-                            raw=verifier.materialize_rows()[:m]
-                            def actual_filter(native):
-                                actual=verifier.materialize_rows(filtered=True)[:m]
-                                return torch.where(verifier.certain[:m,None],actual,native)
-                            return native_verify(self,raw,ib,sample_hidden,state['counts'],shadow_agree=agree,
+                            # For the GPU-native branch, compare the actual
+                            # recovered full/packet logits and native result.
+                            if logits.device_fallback is not None and logits.status!=1:
+                                raw=logits.device_fallback.raw
+                                actual_filter=None
+                            else:
+                                raw=verifier.materialize_rows()[:m]
+                                def actual_filter(native):
+                                    actual=verifier.materialize_rows(filtered=True)[:m]
+                                    return torch.where(verifier.certain[:m,None],actual,native)
+                            checked=native_verify(self,raw,ib,sample_hidden,state['counts'],shadow_agree=agree,
                                 result_override=result,filtered_override=actual_filter)
+                            verification.mark_stream(hidden_states.device)
+                            return checked
+                        verification.mark_stream(hidden_states.device)
                         return result,result.num_sampled,result.num_rejected
                     if logits is not None:
-                        return native_verify(self,logits,ib,sample_hidden,state['counts'],shadow_agree=agree)
+                        checked=native_verify(self,logits,ib,sample_hidden,state['counts'],shadow_agree=agree)
+                        verification.mark_stream(hidden_states.device)
+                        return checked
+                    verification.mark_stream(hidden_states.device)
             elif reason is None:
                 tokens = verification.project(hidden_states[ib.logits_indices])
                 if tokens is not None:

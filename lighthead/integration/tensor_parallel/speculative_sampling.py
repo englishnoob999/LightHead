@@ -146,10 +146,12 @@ class DistributedCompactOutput(NamedTuple):
     verifier: object
     rows: int
     packet: object
+    device_fallback: object=None
+    status: int|None=None
 
 
 class DistributedStochasticProjection:
-    def __init__(self,paths,scratch,counts,gather,vocab,padded_shard,tp,speculator,k,*,dispatch=None,verifiers=None,compact_dispatch=None,timing=False):
+    def __init__(self,paths,scratch,counts,gather,vocab,padded_shard,tp,speculator,k,*,dispatch=None,verifiers=None,compact_dispatch=None,timing=False,device_fallbacks=None,device_stats=None):
         self.paths=paths;self.scratch=scratch;self.counts=counts;self.gather=gather
         self.vocab=vocab;self.padded_shard=padded_shard;self.tp=tp;self.speculator=speculator
         self.sampling_k=k
@@ -159,11 +161,28 @@ class DistributedStochasticProjection:
         import os
         self.diagnostics=timing or os.getenv('LIGHTHEAD_TP2_SPEC_DIAGNOSTICS')=='1'
         self.dispatch=dispatch_shapes(paths) if dispatch is None else dispatch
+        from .speculative_diagnostics import SpecProjectionDiagnostics
+        self.spec_diag=SpecProjectionDiagnostics(counts,tp)
+        self.device_fallbacks=device_fallbacks or {}
+        self.device_stats=device_stats
+        self.device_event=None
+        self.device_stream=None
 
-    def project(self,hidden_states,*,rows=None,runner=None,batch=None):
+    def mark_stream(self,device):
+        if not self.device_fallbacks:return
+        import torch
+        stream=torch.cuda.current_stream(device)
+        if self.device_event is None:self.device_event=torch.cuda.Event()
+        self.device_event.record(stream);self.device_stream=stream
+
+    def project(self,hidden_states,*,rows=None,runner=None,batch=None,device=False):
         import torch
         rows=hidden_states.shape[0] if rows is None else rows
         path=self.paths[self.dispatch[rows]]
+        self.spec_diag.poll()
+        if self.device_event is not None:
+            stream=torch.cuda.current_stream(path.x.device)
+            if stream!=self.device_stream:stream.wait_event(self.device_event)
         sample_timing=self.timing and path.rank==0 and self.counts['spec_sampling_attempted_steps']%32==0
         if sample_timing:
             events=[torch.cuda.Event(enable_timing=True) for _ in range(4)]
@@ -180,6 +199,7 @@ class DistributedStochasticProjection:
                 stage_speculative_input(path.x,hidden_states)
                 path.graph.replay();packet=path.y[:rows]
         else:
+            if device:raise RuntimeError("TP2 spec device fallback: local tensor/workspace contract violated")
             # Every rank enters the same collective even if its local path
             # cannot replay. Sentinel invalidates the entire gathered packet.
             packet=path.x.new_full((rows,path.spec_wire_cap+1),-1,dtype=torch.int64)
@@ -192,6 +212,45 @@ class DistributedStochasticProjection:
         gathered=self.gather(packet,dim=-1)
         if sample_timing:events[2].record()
         verifier=self.verifiers.get(path.m) if rows in self.compact_dispatch else None
+        if device:
+            if verifier is None or runner is None:
+                raise RuntimeError("TP2 spec device fallback: missing qualified verifier")
+            recovery=self.device_fallbacks[rows]
+            verifier.replay(gathered,runner,batch,wait=False)
+            import os
+            shadow=os.getenv('LIGHTHEAD_SPEC_TARGET_SHADOW')=='1'
+            c=self.counts;step=c['spec_device_steps']
+            forced_full=shadow and step%64==0
+            forced_packet=shadow and not forced_full and (not c['spec_device_shadow_forced_packet'] or step%64==32)
+            if forced_full:verifier.read[0].zero_()
+            elif forced_packet:
+                flag=verifier.read[0]
+                flag.copy_(torch.where(flag==1,2,flag))
+            recovery.replay()
+            c['spec_device_steps']+=1;c['spec_device_rows']+=rows
+            if path.rank==0 and c['spec_device_steps']==1:
+                print(f'[LightHead] TP2 speculative target_sampling replay M={path.m}; device-only',flush=True)
+            if path.rank==0 and (c['spec_device_steps']==1 or c['spec_device_steps']%128==0):
+                print(f'[LightHead] TP2 spec device fallback replay M={rows} Q={path.m}; no CPU decision readback steps={c["spec_device_steps"]}/{c["spec_sampling_attempted_steps"]} rows={c["spec_device_rows"]}/{c["spec_sampling_attempted_rows"]}',flush=True)
+                def report_device(v):
+                    print(f'[LightHead] TP2 spec device stats steps={v[0]} rows={v[1]} compact={v[2]} sampler_rescue={v[3]} native_packet={v[4]} full_head={v[5]}',flush=True)
+                self.spec_diag.submit(self.device_stats,report_device)
+            status=None
+            if shadow:
+                status,direct,rescue=map(int,verifier.read.tolist())
+                c['spec_device_shadow_steps']+=1
+                c['spec_device_shadow_rows']+=rows
+                c['spec_device_shadow_forced_full']+=int(forced_full and status==0)
+                c['spec_device_shadow_forced_packet']+=int(forced_packet and status==2)
+                if status==1:
+                    c['spec_sampling_compact_rows']+=direct
+                    c['spec_sampling_sampler_rescue_rows']+=rescue
+                elif status==2:c['spec_sampling_native_rows']+=rows
+                else:c['spec_sampling_fallback_rows']+=rows
+                if path.rank==0 and (step==0 or forced_full or forced_packet or step%32==31):
+                    print(f'[LightHead] TP2 spec device shadow steps={c["spec_device_shadow_steps"]} rows={c["spec_device_shadow_rows"]} forced_full={c["spec_device_shadow_forced_full"]} forced_packet={c["spec_device_shadow_forced_packet"]}',flush=True)
+            self.spec_diag.local(path,rows,c['spec_device_steps'])
+            return DistributedCompactOutput(verifier,rows,gathered,recovery,status)
         status=2
         if verifier is not None and hidden_states is not None and runner is not None:
             status,direct,rescue=verifier.replay(gathered,runner,batch)
@@ -214,15 +273,8 @@ class DistributedStochasticProjection:
                 self.counts[base+'native_packet_rows']+=rows
                 if status==0:self.counts[base+'compact_rejected_valid_packet_rows']+=rows
         if sample_timing:
-            events[3].record();events[3].synchronize()
-            local,gather_us,verify=(a.elapsed_time(b)*1000 for a,b in zip(events,events[1:]))
-            detail=''
-            state=getattr(path,'state',None) if replayed else None
-            if state is not None:
-                for key in ('fused_restore','spec_sparse_union'):
-                    flag=state.get(key,False)
-                    detail+=f' {key}_active={int(flag.item() if hasattr(flag,"item") else flag)}'
-            print(f'[LightHead] TP2 spec timing M={rows} Q={path.m} local_us={local:.1f} gather_us={gather_us:.1f} packet_verify_us={verify:.1f} status={status}'+detail,flush=True)
+            events[3].record()
+            self.spec_diag.timing(path,rows,events,status,replayed)
         if merged is None:
             self.counts['spec_sampling_fallback_steps']+=1
             self.counts['spec_sampling_fallback_rows']+=rows
@@ -231,20 +283,7 @@ class DistributedStochasticProjection:
             # explicitly requested. Do not add a GPU wait on every fallback.
             first_shape=self.counts[base+'stock_rows']==rows
             if self.diagnostics or first_shape or self.counts['spec_sampling_attempted_steps']%64==0:
-                self.counts[base+'diagnostic_stock_rows']+=rows
-                statuses=gathered[:,::path.spec_wire_cap+1]
-                bad=(statuses!=1)
-                per_rank=bad.sum(0).tolist()
-                invalid=int(bad.any(1).sum().item())
-                self.counts[base+'invalid_sender_rows']+=invalid
-                for rank,bad_rows in enumerate(per_rank):
-                    self.counts[base+f'rank{rank}_invalid_sender_rows']+=int(bad_rows)
-                if not invalid:self.counts[base+'malformed_payload_rows']+=rows
-                if path.rank==0 and self.counts[base+'stock_rows']==rows:
-                    print(f'[LightHead] TP{self.tp} spec fallback M={rows} Q={path.m} status={status} '
-                          f'local_path={type(path).__name__} invalid_rows={invalid}/{rows} '
-                          f'per_rank_invalid={per_rank} local_replayed={replayed} '
-                          f'force={bool(path.force.item()) if hasattr(path,"force") else None}',flush=True)
+                self.spec_diag.fallback(path,rows,gathered,status,replayed,first_shape=first_shape)
             if self.counts['spec_sampling_fallback_steps']==1 and path.rank==0:
                 print(f'[LightHead] TP{self.tp} speculative target_sampling collective fallback M={path.m}',flush=True)
             self.report(path,rows)
@@ -274,15 +313,4 @@ class DistributedStochasticProjection:
                   f'compact_rejected={c[base+"compact_rejected_rows"]} '
                   f'compact_rejected_valid={c[base+"compact_rejected_valid_packet_rows"]} '
                   f'sampled_malformed={c[base+"malformed_payload_rows"]}',flush=True)
-        last=getattr(path,'rescue_state',None)
-        if last is not None and (steps==1 or steps%64==0):
-            v=last.tolist()
-            print(f'[LightHead] TP{self.tp} spec local rescue rank={path.rank} M={rows} Q={path.m} '
-                  f'unresolved={v[0]} bucket={v[1]} full_rows={v[2]}',flush=True)
-        trace=getattr(path,'packet_trace',None)
-        if trace is not None and (steps==1 or steps%64==0):
-            v=trace.tolist();q=path.rescue_sizes
-            print(f'[LightHead] TP{self.tp} spec local packet rank={path.rank} Q={path.m} '
-                  f'direct={v[0]} after_union={v[1]} unresolved_before_bucket={v[2]} '
-                  f'buckets={dict(zip(q,v[3:3+len(q)]))} full_steps={v[-3]} '
-                  f'full_rows={v[-2]} final_invalid={v[-1]}',flush=True)
+        self.spec_diag.local(path,rows,steps)

@@ -182,10 +182,10 @@ class PacketVerifier:
         stage_sampling(self,rows,batch.expanded_idx_mapping,st.top_k.gpu,st.top_p.gpu,st.temperature.gpu)
         stage_extra(self,rows,batch.expanded_idx_mapping,draft,pos,local,seeds)
 
-    def replay(self,packet,runner,batch):
+    def replay(self,packet,runner,batch,*,wait=True):
         self.stage_packet(packet);self.stage_metadata(runner,batch,packet.shape[0])
         self.graph.replay()
-        return tuple(self.read.tolist())
+        return tuple(self.read.tolist()) if wait else None
 
     def qualify(self,packet,reference):
         """Compare actual compact filtered values and native row outputs.

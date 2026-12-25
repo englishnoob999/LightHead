@@ -83,7 +83,7 @@ def install(runtime_config):
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.distributed import get_tensor_model_parallel_world_size,get_pp_group
-    from lighthead.integration.bootstrap import plugin
+    from lighthead.integration.bootstrap import plugin,periodic_diagnostics_enabled
     from .speculative import GreedyProjection, draft_enabled, row_fallback_enabled, valid_draft_targets, verification_issue, qualify_tp1_padding
     from .greedy_target import sample_target
     from lighthead.data.checkpoint_tools.capture import digest
@@ -155,13 +155,13 @@ def install(runtime_config):
         from .spec_timing import SpecTiming
         spec_profiler=SpecTiming(os.getenv('LIGHTHEAD_SPEC_TIMING_EVERY','32'))
 
-    explicit=os.getenv("LIGHTHEAD_EXPLICIT_DIAGNOSTICS")=="1"
+    periodic_diagnostics=periodic_diagnostics_enabled()
     if profile:
         from .profiling import ProfileSamples,install_stock_hooks,profile_stock
         state['profile_samples']=ProfileSamples()
     prev_flush=plugin.flush
     def flush():
-        if state['snapshots'] is not None:state['snapshots'].poll(counts)
+        if periodic_diagnostics and state['snapshots'] is not None:state['snapshots'].poll(counts)
         # Bootstrap load_model can flush before this runtime is initialized.
         if ordinary_profiler is not None and 'lighthead_runtime' in plugin.LOADED:
             plugin.LOADED['lighthead_runtime']['ordinary_timing']=ordinary_profiler.summary()
@@ -951,12 +951,12 @@ def install(runtime_config):
         print(f"[LightHead] TP1 exact direct M={plugin.LOADED['lighthead_runtime']['direct_exact_ms']}; token certificate M={plugin.LOADED['lighthead_runtime']['direct_token_ms']}; seed modes={plugin.LOADED['lighthead_runtime']['seed_modes']}",flush=True)
         state['paths']=paths;state['fingerprint']=key;state['scratch']=scratch
         state['dispatch']=dispatch_shapes(paths,padding=pad_m)
-        if mode=='speed' and not explicit:state['snapshots']=Snapshots({m:paths[b] for m,b in state['dispatch'].items()})
+        if mode=='speed' and periodic_diagnostics:state['snapshots']=Snapshots({m:paths[b] for m,b in state['dispatch'].items()})
         from lighthead.bounds.screening.sparse_union import enabled as sparse_union_enabled
         plugin.LOADED['lighthead_runtime']['sparse_union']=bool(sparse_union_enabled())
         plugin.LOADED['lighthead_runtime']['query_candidate_rescue_ms']=[
             m for m,p in paths.items() if p.query_rescue and p.sampler.candidate_query_rescue]
-        if not explicit and dynamic:
+        if periodic_diagnostics and dynamic:
             print('[LightHead] serving diagnostics enabled (dynamic graph unchanged)',flush=True)
         plugin.LOADED['lighthead_runtime'].update(padding_enabled=pad_m,mixed_prefill_enabled=mixed_prefill,skip_padding_rows_enabled=skip_padding_rows,query_rescue_ms=[m for m,p in paths.items() if getattr(p,'query_rescue',False)],pruned_bounds_ms=[m for m,p in paths.items() if getattr(p,'prune_bounds',False)],active_rows_checked_ms=active_rows_checked,graph_memory=graph_memory,compact_graph_memory=compact,dispatch_m={str(m):b for m,b in state['dispatch'].items()},capture_memory_by_m=shape_memory)
         if query_rescue or prune_bounds:print(f"[LightHead] TP1 performance query rescue M={plugin.LOADED['lighthead_runtime']['query_rescue_ms']} pruned bounds M={plugin.LOADED['lighthead_runtime']['pruned_bounds_ms']}",flush=True)
@@ -1095,6 +1095,6 @@ def install(runtime_config):
         # Disjoint diagnostic buffers; run only after the live token and all
         # candidate/statistics readers are finished. Never replace the token.
         if seed_comparison is not None:seed_comparison.observe(p,m)
-        if not explicit and counts[f'lighthead_runtime_m{m}_attempted']%16==0:flush()
+        if periodic_diagnostics and counts[f'lighthead_runtime_m{m}_attempted']%16==0:flush()
         return result,num_sampled,num_rejected
     GPUModelRunner.load_model=load;GPUModelRunner.execute_model=execute;GPUModelRunner.sample=runner;_installed=True;print('[native qualification] live hook',mode,flush=True)

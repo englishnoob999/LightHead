@@ -35,6 +35,23 @@ class DynamicSamplingTests(unittest.TestCase):
             for p in policies:p.update(new(name,k,t))
             self.assertEqual([p.update(cached(name)) for p in policies],[want,want])
 
+    def test_spec_device_admission_is_common_scheduler_metadata(self):
+        from lighthead.sampling.policy import MIXED_SCHEDULE
+        spec=Policy(20,.95,.6,dynamic=True,allow_mixed=True,max_k=20,positive_temp_only=True,allow_speculative=True)
+        plain=Policy(20,.95,.6,dynamic=True,allow_mixed=True,max_k=20,positive_temp_only=True)
+        first=NS(finished_req_ids=[],scheduled_new_reqs=[NS(req_id='x',prompt_token_ids=[0,1],sampling_params=params())],
+            scheduled_cached_reqs=NS(req_ids=[],num_computed_tokens=[],num_output_tokens=[]),num_scheduled_tokens={'x':2},scheduled_spec_decode_tokens={})
+        for p in (spec,plain):p.update(first)
+        step=NS(finished_req_ids=[],scheduled_new_reqs=[],scheduled_cached_reqs=NS(req_ids=['x'],num_computed_tokens=[2],num_output_tokens=[1]),
+            num_scheduled_tokens={'x':4},scheduled_spec_decode_tokens={'x':[1,2,3]})
+        self.assertEqual(spec.update(step),MIXED_SCHEDULE)
+        self.assertEqual(plain.update(step),0)
+        step.scheduled_spec_decode_tokens={'y':[1]}
+        self.assertEqual(spec.update(step),0)
+        step.scheduled_spec_decode_tokens={'x':[1]}
+        spec.requests['x']=(2,False)
+        self.assertEqual(spec.update(step),0)
+
     def test_nonfinite_and_extreme(self):
         for t in (float('inf'),float('nan'),-1.,2.**-90,2.**90):self.assertIsNone(effective_parameters(20,.95,t))
         for p in (0.,-1.,1.5,float('nan')):self.assertIsNone(effective_parameters(20,p,1.))

@@ -1,6 +1,15 @@
 """Opt-in vLLM plugin entry point. No hook unless explicitly configured."""
 import os
 
+def periodic_diagnostics_enabled():
+    """Only an actual output sink opts into periodic GPU stat snapshots.
+
+    Explicit diagnostic RPCs remain available with or without a sink and
+    never opt the timed generation loop into asynchronous snapshots.
+    """
+    return bool(os.getenv('LIGHTHEAD_DIAGNOSTICS_FILE')) and os.getenv('LIGHTHEAD_EXPLICIT_DIAGNOSTICS')!='1'
+
+
 def rn_assumptions_accepted(*, legacy_truthy=False):
     selected = os.getenv('USE_LIGHTHEAD')
     if selected is not None:

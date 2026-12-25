@@ -65,6 +65,28 @@ class ServerBenchmarkTests(unittest.TestCase):
             a.tp2_serving_profile=True
             with self.assertRaises(ValueError):b.validate(a)
 
+    def test_spec_device_flag_and_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.tp2_spec_device_fallback=True
+            with self.assertRaises(ValueError):b.validate(a)
+            a.tp=2;a.devices='0,1';a.draft_model='example/draft'
+            b.validate(a)
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK'],'1')
+            self.assertNotIn('LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK',b.server_env(a,'stock',base={}))
+            a.spec_timing=True;a.spec_shadow=True
+            with self.assertRaises(ValueError):b.validate(a)
+        log="""[LightHead] TP2 spec device fallback rank=0 ready M=[1, 2, 32] extra_allocated_bytes=42
+[LightHead] TP2 spec device fallback rank=1 ready M=[2, 32] extra_allocated_bytes=43
+[LightHead] TP2 spec device fallback replay M=32 Q=32; no CPU decision readback steps=128/130 rows=4000/4100
+[LightHead] TP2 spec device stats steps=127 rows=3900 compact=3800 sampler_rescue=30 native_packet=40 full_head=30
+[LightHead] TP2 spec device shadow steps=65 rows=2000 forced_full=2 forced_packet=1
+"""
+        ev=b.spec_device_evidence(log)
+        self.assertEqual(ev['ready_shapes'],[2,32])
+        self.assertTrue(ev['replay'])
+        self.assertEqual(ev['sampled_gpu_counters']['rows'],3900)
+        self.assertEqual(ev['shadow_forced_packet'],1)
+
     def test_fusion_ablation_and_tp1_profile_env(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)

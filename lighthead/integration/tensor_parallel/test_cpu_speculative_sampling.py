@@ -86,6 +86,11 @@ class StochasticPackets(unittest.TestCase):
         path=NS(x=x,m=3,rank=1,spec_wire_cap=4,run=Mock(return_value=packets[0]))
         gather=Mock(side_effect=lambda p,**kw:torch.cat((p,packets[1]),1))
         projection=DistributedStochasticProjection({3:path},None,Counter(),gather,10,6,2,NS(draft_logits=None),2)
+        # CPU fixture: execute the snapshot callback on an already-host tensor.
+        # The separate queue test verifies real asynchronous callback ordering.
+        def host_snapshot(values,callback):
+            callback(values.tolist());return True
+        projection.spec_diag.submit=host_snapshot
         self.check_support(reference,projection.project(x),2)
         self.assertIsNone(projection.project(None,rows=3))
         self.assertTrue((gather.call_args.args[0]==-1).all())
@@ -117,6 +122,27 @@ class StochasticPackets(unittest.TestCase):
         self.assertEqual(count['spec_sampling_fallback_rows'],0)
         self.assertEqual(count['spec_sampling_m3_compact_rejected_valid_packet_rows'],3)
         self.assertEqual(count['spec_sampling_attempted_rows'],9)
+
+    def test_device_route_never_requests_host_readback(self):
+        reference,packets=self.packets('cpu')
+        x=torch.zeros((3,8),dtype=torch.float16)
+        path=NS(x=x,m=3,rank=1,spec_wire_cap=4,run=Mock(return_value=packets[0]))
+        gather=Mock(side_effect=lambda p,**kw:torch.cat((p,packets[1]),1))
+        v=NS(replay=Mock(return_value=None))
+        recovery=NS(replay=Mock())
+        proj=DistributedStochasticProjection({3:path},None,Counter(),gather,10,6,2,NS(draft_logits=None),2,
+            verifiers={3:v},compact_dispatch={3},device_fallbacks={3:recovery},device_stats=torch.zeros(6))
+        import os
+        from unittest.mock import patch
+        with patch.dict(os.environ,{'LIGHTHEAD_SPEC_TARGET_SHADOW':'0'}):
+            out=proj.project(x,runner=NS(),batch=NS(),device=True)
+        self.assertIs(out.verifier,v)
+        self.assertIs(out.device_fallback,recovery)
+        self.assertIsNone(out.status)
+        self.assertEqual(v.replay.call_args.kwargs,{'wait':False})
+        recovery.replay.assert_called_once()
+        gather.assert_called_once()
+        self.assertEqual(proj.counts['spec_device_steps'],1)
 
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(),'requires CUDA')
     def test_cuda_large_m_local_dense_bucket_and_full_rescue(self):

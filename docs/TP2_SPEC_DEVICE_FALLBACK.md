@@ -1,0 +1,66 @@
+# TP2 stochastic target, device-only recovery (experimental)
+
+`--tp2-spec-device-fallback` is an opt-in FP16 EAGLE3 path. The draft remains
+native greedy; the target remains stochastic and uses the existing standard
+one-hot rejection algorithm. Ordinary TP2 uses its separate
+`--tp2-device-fallback` flag. Unsupported configurations retain the original path.
+
+After the unconditional local candidate gather, the compact verifier publishes
+its status on GPU:
+- 1: compact verification and existing small native sampler rescue succeeded.
+- 2: the head packet is complete, but too many sampler rows remain uncertain;
+  materialize only the original-ID candidate packet and use the native filter
+  and rejection results.
+- 0: head packet incomplete; execute native GEMMs for both vocabulary shards
+  with the actual M (not padded Q), filter, and reject on that rank.
+
+No conditional collective is inserted. Every rank retains one peer head shard,
+and the CUDA conditional branches only run rank-local work. The scheduler
+admission gate tracks replicated request metadata. No GPU-to-host decision
+readback occurs on a qualified device replay. Other requests use the existing
+host route. Same-state shadow deliberately reads back and forces both rescue
+branches; do not time it. Per-rank exact-shape qualification tests full native
+projection bits and both recovery branches. CUDA graph private scratch is
+shared across recovery shapes; graphs are serialized, and outputs are copied
+into external verifier/assembly tensors. CUDA event ordering protects buffer
+reuse if the stream changes.
+
+A peer shard costs approximately 1 GiB/GPU for a vocabulary of 250k and
+hidden size 4096 in FP16. Actual extra allocations/reservations are logged;
+native filter/rejection and graph workspace add memory. The shared graph pool
+avoids separate full-vocabulary temporaries for every M. The CUDA regression
+test replays different actual shapes out of capture order.
+
+Spec diagnostics now use bounded pinned host snapshots and event polling,
+not blocking .tolist()/.item() on CUDA tensors. Logs are sampled lower bounds,
+not final totals. The normal TP1 diagnostic transfer requires an actual output
+sink and remains disabled in ordinary timed runs.
+
+## Verification and measurement
+
+```bash
+cd /workspace
+git pull --ff-only
+python -m pip install -e . --no-deps
+python -m unittest -v lighthead.integration.tensor_parallel.test_cuda_spec_device \
+  lighthead.integration.tensor_parallel.test_speculative_diagnostics
+
+COMMON=(--model InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
+  --draft-model BLR2/Eagle3-Qwen3.5-9B --devices 0,1 --tp 2 --dtype half \
+  --platform L40S --spec-sparse-union --tp2-spec-device-fallback)
+python scripts/benchmark_serving.py "${COMMON[@]}" --spec-shadow \
+  --concurrency 32 --num-prompts 32 --output-len 128 --out runs/tp2_spec_device_shadow
+cat runs/tp2_spec_device_shadow/shadow_accuracy.json
+
+# After PASS. Reuse stock only with identical server/client scheduling config.
+python scripts/benchmark_serving.py "${COMMON[@]}" \
+  --reuse-stock runs/server_night/qwen35_9b_spec_tp2/attempt-001 \
+  --out runs/tp2_spec_device_bench
+```
+
+The shadow outcome requires at least one forced full-head and one forced
+valid-packet recovery, zero same-state mismatched steps, and device replays.
+The timed manifest records common qualified shapes, replay evidence and
+sampled GPU route counters. It is still possible for unqualified shapes or
+unsupported parameters to use the old host decision route; inspect replay
+coverage, rather than inferring every row was accelerated.
