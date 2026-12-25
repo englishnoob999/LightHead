@@ -173,6 +173,11 @@ class DynamicServingPath(DynamicCapacityPath):
                 head_events=self.spec_timing.head_events if self.spec_timing else None,
                 candidate_overlap=bool(self.spec_timing and self.spec_timing.candidate_overlap),
                 seed_mode='native' if self.spec_direct and self.spec_direct_mode=='qualified' else None)
+            # execute_rowwise_sampling marks successfully completed rows bad
+            # to exclude them from later rescue. Preserve the actual screening
+            # validity before that mutation, only for the opt-in diagnostic.
+            if self.spec_timing and self.spec_timing.candidate_overlap:
+                self.state['overlap_screen_bad']=self.state['bad'].clone()
             if self.spec_timing:self.spec_timing.mark('screen')
             logits=execute_rowwise_sampling(self,if_body,self.state)
             count_greedy_route[(1,)](self.route,self.route_counts,num_warps=1)

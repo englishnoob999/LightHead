@@ -1,5 +1,5 @@
 import unittest
-from .candidate_overlap import summarize,format_line
+from .candidate_overlap import summarize,format_line,collect
 from lighthead.research.spec_overlap_report import report
 
 
@@ -24,6 +24,30 @@ class CandidateOverlapTests(unittest.TestCase):
         self.assertEqual(t['excluded_groups'],4)
         self.assertEqual(t['groups'],1)
         self.assertEqual(t['rows'],2)
+        for reason in ('excluded_bad','excluded_ids','excluded_count','excluded_position'):
+            self.assertEqual(t[reason],1)
+
+    def test_collect_uses_screen_validity_not_rescue_flags(self):
+        from types import SimpleNamespace
+        class Tensor(list):
+            def __getitem__(self,key):
+                if isinstance(key,tuple):
+                    rows,cols=key
+                    return Tensor([row[cols] for row in super().__getitem__(rows)])
+                val=super().__getitem__(key)
+                return Tensor(val) if isinstance(key,slice) else val
+            def tolist(self):return list(self)
+        batch=SimpleNamespace(expanded_idx_mapping=Tensor([5,5]),
+                              expanded_local_pos=Tensor([0,1]))
+        state=dict(bad=Tensor([1,1]),overlap_screen_bad=Tensor([0,0]),
+                   initial=Tensor([2,2]),initial_ids=Tensor([[1,2],[2,3]]),
+                   terminal=Tensor([1,1]),terminal_ids=Tensor([[2],[2]]))
+        result=collect(state,batch,2,10)
+        self.assertEqual(result['initial']['groups'],1)
+        self.assertEqual(result['initial']['unique'],3)
+        self.assertEqual(result['terminal']['unique'],1)
+        del state['overlap_screen_bad']
+        self.assertEqual(collect(state,batch,2,10),{})
 
     def test_report_latest_cumulative_and_missing_data(self):
         t=summarize([1,1],[0,1],[2,2],[[1,2],[2,3]],[0,0],10)

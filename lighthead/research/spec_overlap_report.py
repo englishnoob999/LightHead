@@ -42,8 +42,8 @@ def report(log):
         ('Q','LH total','LH project','LH post','Stock head','Stock rejection','Direct','Native union','Sampler rescue','Dense rescue'),
         ('q','lh_us','lh_project_us','lh_post_us','stock_head_us','stock_reject_us','direct_us','native_union_us','sampler_rescue_us','dense_rescue_us'))
     md+=['','## Same-request candidate overlap (non-seed IDs only)','']
-    md+=table(data['overlap'],('Q','Stage','Samples','Groups','Rows','Occurrences','Distinct within requests','Ideal reuse %','Adjacent Jaccard %','Excluded groups'),
-        ('q','stage','samples','groups','rows','occurrences','unique','ideal_reuse_pct','adjacent_jaccard_pct','excluded_groups'))
+    md+=table(data['overlap'],('Q','Stage','Samples','Groups','Rows','Occurrences','Distinct within requests','Ideal reuse %','Adjacent Jaccard %','Excluded groups','Position','Screen invalid','Count/cap','IDs'),
+        ('q','stage','samples','groups','rows','occurrences','unique','ideal_reuse_pct','adjacent_jaccard_pct','excluded_groups','excluded_position','excluded_bad','excluded_count','excluded_ids'))
     md+=['','Ideal reuse = 1 − sum of per-request union sizes / total candidate occurrences. This bounds weight-row reads under perfect reuse, not latency. Adjacent Jaccard is intersection/union summed over adjacent positions.',
         'Only same-state matched sampled replays, complete multi-row requests, valid distinct IDs, and rows with ≤16,384 candidates are included. Excluded groups are reported. Missing initial data is not zero overlap. Seed IDs are not counted.','']
     return data,'\n'.join(md)

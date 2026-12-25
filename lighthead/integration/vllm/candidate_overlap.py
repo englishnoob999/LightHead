@@ -10,7 +10,8 @@ from collections import defaultdict
 # Bound host transfers; skip an entire request if any row exceeds this cap.
 HOST_CAP=16384
 FIELDS=('groups','rows','occurrences','unique','adjacent_pairs','adjacent_intersection',
-        'adjacent_union','all_common','excluded_groups')
+        'adjacent_union','all_common','excluded_groups','excluded_position','excluded_bad',
+        'excluded_count','excluded_ids')
 
 
 def summarize(mapping, positions, counts, lists, bad, vocab, cap=HOST_CAP):
@@ -24,12 +25,18 @@ def summarize(mapping, positions, counts, lists, bad, vocab, cap=HOST_CAP):
         if len(rows)<2:continue
         rows=sorted(rows,key=lambda i:positions[i])
         # A request's accepted-position rows must be distinct and consecutive.
-        if (any(positions[b]!=positions[a]+1 for a,b in zip(rows,rows[1:])) or
-                any(bad[i] or not 0<=counts[i]<=min(cap,vocab) or len(lists[i])<counts[i] for i in rows)):
-            totals['excluded_groups']+=1;continue
-        sets=[set(lists[i][:counts[i]]) for i in rows]
-        if any(len(s)!=counts[i] or any(not 0<=k<vocab for k in s) for i,s in zip(rows,sets)):
-            totals['excluded_groups']+=1;continue
+        reason=None
+        if any(positions[b]!=positions[a]+1 for a,b in zip(rows,rows[1:])):
+            reason='excluded_position'
+        elif any(bad[i] for i in rows):
+            reason='excluded_bad'
+        elif any(not 0<=counts[i]<=min(cap,vocab) or len(lists[i])<counts[i] for i in rows):
+            reason='excluded_count'
+        sets=[set(lists[i][:counts[i]]) for i in rows] if reason is None else []
+        if reason is None and any(len(s)!=counts[i] or any(not 0<=k<vocab for k in s) for i,s in zip(rows,sets)):
+            reason='excluded_ids'
+        if reason is not None:
+            totals['excluded_groups']+=1;totals[reason]+=1;continue
         totals['groups']+=1;totals['rows']+=len(rows)
         totals['occurrences']+=sum(map(len,sets));totals['unique']+=len(set.union(*sets))
         totals['all_common']+=len(set.intersection(*sets))
@@ -47,7 +54,10 @@ def collect(state,batch,m,vocab):
     """
     mapping=batch.expanded_idx_mapping[:m].tolist()
     positions=batch.expanded_local_pos[:m].tolist()
-    bad=state['bad'][:m].tolist()
+    # Later rescue mutates bad to exclude successfully claimed rows. Never
+    # interpret that bookkeeping as a screening failure.
+    if 'overlap_screen_bad' not in state:return {}
+    bad=state['overlap_screen_bad'][:m].tolist()
     result={}
     for kind in ('initial','terminal'):
         ids=state.get(kind+'_ids')
