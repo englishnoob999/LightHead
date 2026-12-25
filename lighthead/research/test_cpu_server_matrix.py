@@ -44,6 +44,27 @@ class ServerMatrixTests(unittest.TestCase):
                 self.assertEqual(args.client_timeout,1800)
                 self.assertEqual(args.repeats,1)
 
+    def test_extended_final_matrix_and_filter(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.include_gemma_e4b=True;a.qwen36_draft=Path(d)/"converted"
+            cs=m.cases(a)
+            self.assertEqual(len(cs),12)
+            self.assertEqual(len({c.key for c in cs}),12)
+            self.assertEqual({(c.tp,bool(c.draft)) for c in cs if c.model==m.QWEN36},
+                             {(1,False),(2,False),(1,True),(2,True)})
+            e4b=[c for c in cs if c.model==m.GEMMA_E4B]
+            self.assertEqual({(c.tp,c.dtype,c.bits,c.kv_gib) for c in e4b},
+                             {(1,"bfloat16",7,4),(2,"bfloat16",7,4)})
+            for c in cs:
+                args=b.parser().parse_args(m.command(a,c,Path(d)/c.key)[2:])
+                b.validate(args)
+                if c.model==m.QWEN36 and c.draft:
+                    self.assertEqual(args.draft_model,str(a.qwen36_draft.resolve()))
+            a.matrix_case=[c.key for c in e4b]
+            self.assertEqual(m.cases(a),e4b)
+            a.include_gemma_e4b=False
+            with self.assertRaises(ValueError):m.validate(a)
+
     def test_continue_resume_and_summary(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)

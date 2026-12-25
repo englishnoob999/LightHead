@@ -1,4 +1,4 @@
-"""Run the requested eight L40S server benchmark pairs sequentially.
+"""Run resumable L40S server benchmark pairs sequentially.
 
 Each pair delegates the actual HTTP experiment to benchmark_serving.py.
 No offline timing or shadow verification is enabled; the qualified Native compact draft is the default.
@@ -26,6 +26,7 @@ QWEN35 = "InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128"
 DRAFT = "BLR2/Eagle3-Qwen3.5-9B"
 QWEN36 = "QuantTrio/Qwen3.6-35B-A3B-AWQ"
 GEMMA = "axteam/gemma-4-26B-A4B-it-AWQ-4bit"
+GEMMA_E4B = "google/gemma-4-E4B-it-qat-w4a16-ct"
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -41,9 +42,9 @@ class Case:
     draft: str | None = None
 
 
-def cases():
+def cases(a=None):
     # Preserve the previously used L40S per-model/per-TP memory settings.
-    return [
+    result = [
         Case("qwen35_9b_plain_tp1", QWEN35, 1, "half", 5, 8, .9),
         Case("qwen35_9b_spec_tp1", QWEN35, 1, "half", 5, 8, .9, DRAFT),
         Case("qwen35_9b_plain_tp2", QWEN35, 2, "half", 5, 8, .9),
@@ -53,11 +54,33 @@ def cases():
         Case("gemma4_26b_plain_tp1", GEMMA, 1, "bfloat16", 7, 8, .9),
         Case("gemma4_26b_plain_tp2", GEMMA, 2, "bfloat16", 7, 8, .9),
     ]
+    if a is not None:
+        if getattr(a,"qwen36_draft",None):
+            draft=str(a.qwen36_draft.resolve())
+            result.extend([
+                Case("qwen36_35b_spec_tp1", QWEN36, 1, "half", 5, 8, .9, draft),
+                Case("qwen36_35b_spec_tp2", QWEN36, 2, "half", 5, 4, .6, draft),
+            ])
+        if getattr(a,"include_gemma_e4b",False):
+            result.extend([
+                Case("gemma4_e4b_plain_tp1", GEMMA_E4B, 1, "bfloat16", 7, 4, .9),
+                Case("gemma4_e4b_plain_tp2", GEMMA_E4B, 2, "bfloat16", 7, 4, .9),
+            ])
+        selected=getattr(a,"matrix_case",None)
+        if selected:
+            keys={c.key for c in result}
+            if len(set(selected))!=len(selected) or not set(selected)<=keys:
+                raise ValueError("--matrix-case must contain distinct enabled case keys; enable optional models/drafts first")
+            result=[c for c in result if c.key in selected]
+    return result
 
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, default=Path("runs/server_night"))
+    p.add_argument("--include-gemma-e4b",action="store_true",help="Add Gemma 4 E4B QAT INT4 BF16 ordinary TP1/TP2")
+    p.add_argument("--qwen36-draft",type=Path,help="Add Qwen3.6-35B TP1/TP2 EAGLE3 using this converted local vLLM checkpoint")
+    p.add_argument("--matrix-case",nargs="+",help="Run only these enabled case keys")
     p.add_argument("--devices", default="0,1", help="Two visible GPUs; TP1 uses the first")
     p.add_argument("--concurrency", nargs="+", type=int, default=[1,8,16,32])
     p.add_argument("--repeats", type=int, default=1)
@@ -76,6 +99,7 @@ def parser():
 
 
 def validate(a):
+    cases(a)  # Validate selection before any server starts.
     dev = a.devices.split(",")
     if len(dev)!=2 or len(set(dev))!=2 or any(not x or x!=x.strip() for x in dev):
         raise ValueError("--devices must identify two different GPUs")
@@ -147,7 +171,7 @@ def report(root, manifest, a):
     rows=[]
     head="| Model | TP | Decoding | Status | Stock sampler | "+" | ".join(f"C{c}" for c in a.concurrency)+" |"
     lines=[head,"|---|---:|---|---|---|"+"---:|"*len(a.concurrency)]
-    for case in cases():
+    for case in cases(a):
         entry=manifest["results"][case.key]
         path=entry.get("completed_path")
         result=read_completed(root/path,case,a) if path else None
@@ -184,16 +208,19 @@ def settings(a):
                 num_prompts=a.num_prompts,output_len=a.output_len,warmups=a.warmups,
                 dataset_sha256=sha(a.input_dataset),skip_witness=a.skip_witness,
                 spec_sparse_union=a.spec_sparse_union,tp2_spec_draft_mode="native",fast_defaults_version=2,
-                cases=[asdict(c) for c in cases()])
+                cases=[asdict(c) for c in cases(a)])
 
 
 def execute(a, *, runner=subprocess.run):
     validate(a)
     root=a.out.resolve()
     if a.dry_run:
-        for case in cases():
+        for case in cases(a):
             print(shlex.join(command(a,case,root/case.key/"attempt-001")))
         return 0
+    for case in cases(a):
+        if case.model==QWEN36 and case.draft and not (Path(case.draft)/"config.json").is_file():
+            raise ValueError(f"converted Qwen3.6 EAGLE3 checkpoint missing config.json: {case.draft}")
     if not a.input_dataset.is_file():
         raise ValueError(f"dataset missing: {a.input_dataset}; run scripts/prepare_bench.py")
     if not shutil.which("vllm"):
@@ -216,11 +243,11 @@ def run_locked(a,root,runner):
             raise ValueError("matrix workload/settings changed; choose a different --out directory")
     else:
         manifest=dict(settings=spec,complete=False,started_at=utcnow(),
-                      results={c.key:dict(status="pending",attempts=[]) for c in cases()})
+                      results={c.key:dict(status="pending",attempts=[]) for c in cases(a)})
         write(mp,manifest)
     # Recover a completed child even if a previous controller was interrupted
     # before updating the matrix. A failed or incomplete attempt is never reused.
-    for case in cases():
+    for case in cases(a):
         entry=manifest["results"][case.key]
         entry.pop("completed_path",None)
         for attempt in reversed(entry["attempts"]):
@@ -237,10 +264,12 @@ def run_locked(a,root,runner):
             sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
             try:sock.bind(("127.0.0.1",a.port))
             except OSError as exc:raise RuntimeError(f"port {a.port} is occupied; stop the previous benchmark server first") from exc
-    for i,case in enumerate(cases(),1):
+    selected=cases(a)
+    total=len(selected)
+    for i,case in enumerate(selected,1):
         entry=manifest["results"][case.key]
         if entry["status"]=="complete":
-            print(f"[matrix {i}/8] SKIP completed {case.key}",flush=True)
+            print(f"[matrix {i}/{total}] SKIP completed {case.key}",flush=True)
             continue
         folder=root/case.key;folder.mkdir(exist_ok=True)
         for _ in range(a.retries+1):
@@ -253,7 +282,7 @@ def run_locked(a,root,runner):
             attempt=dict(path=str(path.relative_to(root)),log=str(log.relative_to(root)),command=cmd,started_at=utcnow())
             entry["attempts"].append(attempt)
             entry["status"]="running";write(mp,manifest)
-            print(f"[matrix {i}/8] START {case.key} → {log}",flush=True)
+            print(f"[matrix {i}/{total}] START {case.key} → {log}",flush=True)
             try:
                 with log.open("w",encoding="utf-8") as f:
                     f.write(shlex.join(cmd)+"\n");f.flush()
@@ -269,17 +298,17 @@ def run_locked(a,root,runner):
             attempt["finished_at"]=utcnow()
             if read_completed(path,case,a):
                 entry.update(status="complete",completed_path=attempt["path"])
-                print(f"[matrix {i}/8] DONE {case.key}",flush=True)
+                print(f"[matrix {i}/{total}] DONE {case.key}",flush=True)
             else:
                 entry["status"]="failed"
-                print(f"[matrix {i}/8] FAILED {case.key}; continuing (see {log})",flush=True)
+                print(f"[matrix {i}/{total}] FAILED {case.key}; continuing (see {log})",flush=True)
             write(mp,manifest);report(root,manifest,a)
             if entry["status"]=="complete":break
     manifest["complete"]=all(v["status"]=="complete" for v in manifest["results"].values())
     manifest["finished_at"]=utcnow();write(mp,manifest)
     lines=report(root,manifest,a)
     print("\n".join(lines),flush=True)
-    print(f"[matrix] complete {sum(v['status']=='complete' for v in manifest['results'].values())}/8; {root/'matrix_summary.md'}",flush=True)
+    print(f"[matrix] complete {sum(v['status']=='complete' for v in manifest['results'].values())}/{total}; {root/'matrix_summary.md'}",flush=True)
     return 0 if manifest["complete"] else 1
 
 

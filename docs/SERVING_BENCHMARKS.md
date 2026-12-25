@@ -198,6 +198,24 @@ configurations) sequentially from the benchmark container:
 python scripts/benchmark_matrix.py --out runs/server_night
 ```
 
+For the 12-pair final L40S comparison, add Gemma 4 E4B QAT INT4
+(ordinary BF16 TP1/TP2) and the locally converted Qwen3.6-35B EAGLE3
+checkpoint (TP1/TP2). These are opt-in to preserve the original eight-pair
+matrix and existing resume manifests:
+
+```bash
+python scripts/benchmark_matrix.py --out runs/server_final \
+  --include-gemma-e4b --qwen36-draft "$PWD/drafts/qwen36_eagle3_vllm" \
+  --concurrency 1 8 16 32 --repeats 3
+```
+
+Use --matrix-case gemma4_e4b_plain_tp1 gemma4_e4b_plain_tp2 together with
+--include-gemma-e4b for only the new E4B cases (use a distinct output directory).
+The Qwen3.6 draft must already have been converted to the installed vLLM layout.
+Do not change the checkout or vLLM version while collecting the final matrix.
+
+
+
 For a detached overnight run:
 
 ```bash
@@ -212,8 +230,8 @@ All cases use C=1,8,16,32, 128 Spec-Bench requests, max 256 output tokens,
 temperature .6, top-k 20, top-p .95, one timed repeat, and the L40S memory
 settings above. TP1 uses GPU 0, TP2 GPUs 0,1 (override `--devices` if
 needed). Use `--repeats 3` for additional samples. No accuracy audit or
-paired timing probe is enabled. Experimental fused restoration and Spec
-sparse Native union are off by default in this matrix.
+paired timing probe is enabled. Experimental fused restoration is off and Spec
+sparse Native union is on by default in this matrix.
 
 The runner preserves every attempt with its own logs, enforces startup
 and client deadlines, and proceeds to the next pair if one fails. An
