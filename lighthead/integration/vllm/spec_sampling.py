@@ -98,6 +98,45 @@ def stochastic_verification_issue(runner,sampler,batch,grammar_output,rows,paths
         dispatch=dispatch,sampling_k=max_k)
 
 
+def distribution_mismatch_details(actual, reference, *, raw_actual=None, raw_reference=None,
+                                  compact_path=None, batch=None, sampler=None):
+    """Shadow-only evidence. Raw snapshots precede any in-place sampler operations."""
+    import torch
+    different=actual!=reference
+    rows=different.any(dim=1).nonzero().flatten()
+    details=dict(shape=list(actual.shape),actual_dtype=str(actual.dtype),
+                 reference_dtype=str(reference.dtype),different_rows=int(rows.numel()),
+                 different_values=int(different.sum().item()),raw_snapshot=raw_reference is not None,
+                 examples=[])
+    for row in rows[:4].tolist():
+        af,rf=actual[row],reference[row]
+        ids=different[row].nonzero().flatten()
+        active_a,active_r=torch.isfinite(af),torch.isfinite(rf)
+        entry=dict(row=row,actual_support=int(active_a.sum().item()),
+                   stock_support=int(active_r.sum().item()),
+                   only_actual=int((active_a&~active_r).sum().item()),
+                   only_stock=int((active_r&~active_a).sum().item()),
+                   finite_value_differences=int((different[row]&active_a&active_r).sum().item()))
+        if compact_path is not None:
+            entry["compact_done"]=bool(compact_path.spec_done[row].item())
+        if batch is not None and sampler is not None:
+            j=int(batch.expanded_idx_mapping[row].item())
+            state=sampler.sampling_states
+            k=int(state.top_k.np[j]);entry.update(k=k,p=float(state.top_p.np[j]),
+                                                  temperature=float(state.temperature.np[j]),
+                                                  local_position=int(batch.expanded_local_pos[row].item()))
+            if raw_reference is not None and 0<k<=raw_reference.shape[1]:
+                kth=torch.topk(raw_reference[row],k).values[-1]
+                entry.update(stock_raw_kth=float(kth.item()),
+                             stock_raw_kth_ties=int((raw_reference[row]==kth).sum().item()))
+        ids=ids[:16]
+        entry.update(ids=ids.tolist(),actual_filtered=af[ids].tolist(),stock_filtered=rf[ids].tolist())
+        if raw_reference is not None:entry["stock_raw"]=raw_reference[row,ids].tolist()
+        if raw_actual is not None:entry["actual_raw"]=raw_actual[row,ids].tolist()
+        details["examples"].append(entry)
+    return details
+
+
 def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=None,result_override=None,filtered_override=None,profile_probe=None):
     # Compact one-hot verifier reuses native RNG; legacy paths call native directly.
     reject=runner.rejection_sampler
@@ -129,11 +168,23 @@ def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=Non
             batch.expanded_idx_mapping,batch.expanded_local_pos,s.req_states.prefill_len.gpu)
         args=(batch.expanded_idx_mapping,batch.idx_mapping,batch.idx_mapping_np,pos,
               draft,batch.expanded_local_pos,batch.seq_lens_cpu_upper_bound.numpy())
+        # Small-M shadow only: preserve exact raw values before the native
+        # sampler can mutate its input. Avoid extra full-vocab snapshots at
+        # large M and never allocate them in timed serving.
+        raw_actual=logits.clone() if stock.shape[0]<=8 and not profile_probe else None
+        raw_reference=stock.clone() if raw_actual is not None else None
         f1=s.apply_sampling_params(logits,*args)
         if filtered_override is not None:f1=filtered_override(f1)
         f2=s.apply_sampling_params(stock,*args)
         if compact:f1=materialize_filtered(compact_output.path,f1.float())
         same_distribution=torch.equal(f1,f2)
+        if not same_distribution:
+            try:
+                details=distribution_mismatch_details(f1,f2,raw_actual=raw_actual,raw_reference=raw_reference,
+                    compact_path=compact_output.path if compact else None,batch=batch,sampler=s)
+                print(f'[LightHead] speculative distribution mismatch: {details}',flush=True)
+            except (RuntimeError,ValueError,AttributeError,IndexError,TypeError) as exc:
+                print(f'[LightHead] speculative distribution mismatch diagnostic unavailable: {exc}',flush=True)
         if not profile_probe:
             reference=reject(stock,batch,runner.speculator.draft_logits if batch.num_draft_tokens else None)
         same_counts=all(torch.equal(getattr(result,k),getattr(reference,k)) for k in
