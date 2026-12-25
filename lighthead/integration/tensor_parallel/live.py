@@ -583,7 +583,7 @@ def install(runtime_config):
             state.update(verification=verification,paths=paths)
             # Draft owns separate scratch and only intercepts greedy EAGLE3.
             # Do not alter stochastic target admission or sampling parameters.
-            if tp==2 and os.getenv('LIGHTHEAD_SPEC_DRAFT')=='1':
+            if tp==2 and os.getenv('LIGHTHEAD_SPEC_DRAFT','1')=='1':
                 from .speculative_draft import prepare_tp2_draft
                 state['draft_projection']=prepare_tp2_draft(self,spec,cfg,rank,agree,old_apply,tensor_model_parallel_all_gather)
             torch.cuda.synchronize(w.device)

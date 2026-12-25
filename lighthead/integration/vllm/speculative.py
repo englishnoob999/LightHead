@@ -7,10 +7,10 @@ from threading import get_ident
 from lighthead.integration.shape_policy import dispatch_shapes
 
 
-def draft_enabled(spec):
+def draft_enabled(spec, *, tp=1):
     return (
         spec is not None
-        and os.getenv("LIGHTHEAD_SPEC_DRAFT") == "1"
+        and os.getenv("LIGHTHEAD_SPEC_DRAFT","1" if tp==2 else "0") == "1"
         and getattr(spec,'method',None) in ("draft_model", "eagle3")
         and getattr(spec,'draft_sample_method',None) == "greedy"
         and getattr(spec,'use_local_argmax_reduction',True) is False

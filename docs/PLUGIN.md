@@ -347,7 +347,13 @@ off during throughput measurements.
 
 The greedy-only target mode (`LIGHTHEAD_SPEC_TARGET_SAMPLING=greedy`) exchanges
 one best certified token per logits row. Physical vocabulary padding is
-excluded in both modes. The TP2 draft head remains native. Look for
+excluded in both modes. For compatible FP16 TP2 EAGLE3 greedy drafts,
+LightHead defaults to Native compact: it evaluates the original local
+FP16 projection and exchanges one 64-bit mapped winner per rank and row,
+rather than full draft logits. Unsupported shapes or APIs retain the
+original vLLM draft. Set `LIGHTHEAD_SPEC_DRAFT=0` to disable this path or
+`LIGHTHEAD_TP2_SPEC_DRAFT_MODE=certified` to try experimental INT5 screening.
+Target sampling is unchanged. Look for
 `[LightHead] TP2 speculative target_sampling accelerated` for stochastic target
 execution, or `[LightHead] TP<N> speculative target accelerated` for greedy.
 `LIGHTHEAD_BATCH_SIZES` still counts target logits rows.
@@ -399,7 +405,8 @@ acceptance length alone does not establish token-by-token agreement.
 | `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated exact capture shapes |
 | `LIGHTHEAD_EXPERIMENTAL_BF16` | 1 in ordinary performance mode | Set 0 to disable experimental BF16; strict requires opt-in |
 | `LIGHTHEAD_PRESERVE_MATMUL_PRECISION` | 0 | Preserve BF16 reduction settings and bypass incompatible heads |
-| `LIGHTHEAD_SPEC_DRAFT` | unset | Enable supported TP1 greedy draft heads |
+| `LIGHTHEAD_SPEC_DRAFT` | TP1: off; TP2: on | Enable qualified greedy draft heads; set 0 to disable |
+| `LIGHTHEAD_TP2_SPEC_DRAFT_MODE` | native | TP2 greedy draft: Native compact winner exchange; experimental certified screening |
 | `LIGHTHEAD_SPEC_TARGET_SAMPLING` | stochastic | TP1/TP2 target: finite stochastic sampling or legacy greedy-only |
 | `LIGHTHEAD_SPEC_TARGET_TOP_K` | min(20, seed count) | Maximum supported finite top-k for stochastic target |
 | `LIGHTHEAD_SPEC_TARGET_SHADOW` | 0 | Untimed native distribution and rejection-output comparison |

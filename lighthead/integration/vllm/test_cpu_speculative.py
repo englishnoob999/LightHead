@@ -308,8 +308,14 @@ class SpeculativeTests(unittest.TestCase):
         spec = NS(method="draft_model", draft_sample_method="greedy",
                   rejection_sample_method="standard", enable_adaptive_verification=False,
                   use_local_argmax_reduction=False)
+        with patch.dict(os.environ, {},clear=True):
+            self.assertFalse(draft_enabled(spec))
+            self.assertTrue(draft_enabled(spec,tp=2))
+            with patch.object(spec,"draft_sample_method","probabilistic"):
+                self.assertFalse(draft_enabled(spec,tp=2))
         with patch.dict(os.environ, {"LIGHTHEAD_SPEC_DRAFT": "0"}):
             self.assertFalse(draft_enabled(spec))
+            self.assertFalse(draft_enabled(spec,tp=2))
         with patch.dict(os.environ, {"LIGHTHEAD_SPEC_DRAFT": "1"}):
             self.assertTrue(draft_enabled(spec))
             with patch.object(spec, "method", "eagle3"):

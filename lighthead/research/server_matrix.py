@@ -1,7 +1,7 @@
 """Run the requested eight L40S server benchmark pairs sequentially.
 
 Each pair delegates the actual HTTP experiment to benchmark_serving.py.
-No offline timing, shadow verification, or experimental kernels are enabled.
+No offline timing or shadow verification is enabled; the qualified Native compact draft is the default.
 Each invocation is resumable and keeps failed attempts for inspection.
 """
 from __future__ import annotations
@@ -106,6 +106,8 @@ def command(a, case, out):
     if case.draft:
         cmd += ["--draft-model", case.draft, "--num-speculative-tokens", "3",
                 "--spec-sparse-union" if a.spec_sparse_union else "--no-spec-sparse-union"]
+        if case.tp==2:
+            cmd += ["--tp2-spec-draft", "--tp2-spec-draft-mode", "native"]
     if a.skip_witness:
         cmd += ["--skip-witness"]
     return cmd
@@ -171,7 +173,7 @@ def report(root, manifest, a):
         lines.append(f"| {case.model} | {case.tp} | {'EAGLE3 (3 tokens)' if case.draft else 'Plain'} | {status} | {sampler} | {cell} |")
     lines += ["","\\* Stock native Triton dispatch was not established for this concurrency.",
               "† LightHead qualification or expected replay evidence was not established. Inspect server logs.",
-              "TP2 EAGLE3 uses native draft and accelerated stochastic target when qualified."]
+              "TP2 EAGLE3 requests Native compact greedy draft and stochastic target acceleration. The status reports observed replay."]
     if rows:csvwrite(root/"matrix_summary.csv",rows)
     (root/"matrix_summary.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
     return lines
@@ -181,7 +183,7 @@ def settings(a):
     return dict(devices=a.devices,concurrency=a.concurrency,repeats=a.repeats,
                 num_prompts=a.num_prompts,output_len=a.output_len,warmups=a.warmups,
                 dataset_sha256=sha(a.input_dataset),skip_witness=a.skip_witness,
-                spec_sparse_union=a.spec_sparse_union,
+                spec_sparse_union=a.spec_sparse_union,tp2_spec_draft_mode="native",
                 cases=[asdict(c) for c in cases()])
 
 

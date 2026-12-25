@@ -163,7 +163,7 @@ def prepare_tp2_draft(runner,spec,cfg,rank,agree,old_apply,gather):
     original vLLM path, while a failed certificate takes GPU-local Native.
     """
     tp=2;dev=runner.device
-    if not draft_enabled(spec):
+    if not draft_enabled(spec,tp=2):
         print(f'[LightHead] TP2 speculative draft rank={rank} Stock only: greedy EAGLE3 draft contract not enabled',flush=True)
         return None
     api_issue=None
@@ -236,7 +236,7 @@ def prepare_tp2_draft(runner,spec,cfg,rank,agree,old_apply,gather):
     def reference(x):return greedy_argmax(drafter.compute_draft_logits(x,0))
     x=torch.zeros((limit,d),device=w.device,dtype=w.dtype)
     packet=torch.full((limit,),-1,device=w.device,dtype=torch.int64)
-    mode=os.getenv('LIGHTHEAD_TP2_SPEC_DRAFT_MODE','certified')
+    mode=os.getenv('LIGHTHEAD_TP2_SPEC_DRAFT_MODE','native')
     if mode not in ('native','certified'):raise ValueError('invalid TP2 draft mode')
     # The native compact path is independently useful, even if optional
     # quantization/metadata or a GPU kernel does not qualify.

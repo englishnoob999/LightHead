@@ -33,6 +33,9 @@ class ServerMatrixTests(unittest.TestCase):
                 b.validate(args)
                 self.assertEqual(args.devices,"0" if c.tp==1 else "0,1")
                 self.assertEqual(args.draft_model,c.draft)
+                self.assertEqual(b.tp2_draft_requested(args),c.tp==2 and bool(c.draft))
+                if c.tp==2 and c.draft:
+                    self.assertEqual(b.server_env(args,"lighthead",base={})["LIGHTHEAD_TP2_SPEC_DRAFT_MODE"],"native")
                 self.assertFalse(args.spec_sparse_union)
                 self.assertFalse(args.fused_restore)
                 self.assertFalse(args.spec_shadow)

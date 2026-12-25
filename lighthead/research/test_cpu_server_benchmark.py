@@ -226,9 +226,20 @@ class ServerBenchmarkTests(unittest.TestCase):
             b.validate(a)
             lh=b.server_env(a,'lighthead',base={})
             self.assertNotIn('LIGHTHEAD_TP2_QUERY_MODE',lh)
-            self.assertEqual(lh['LIGHTHEAD_SPEC_DRAFT'],'0')
+            self.assertEqual(lh['LIGHTHEAD_SPEC_DRAFT'],'1')
+            self.assertEqual(lh['LIGHTHEAD_TP2_SPEC_DRAFT_MODE'],'native')
             self.assertEqual(lh['LIGHTHEAD_SPEC_TARGET_SAMPLING'],'stochastic')
+            a.tp2_spec_draft=False
+            b.validate(a)
+            lh=b.server_env(a,'lighthead',base={})
+            self.assertEqual(lh['LIGHTHEAD_SPEC_DRAFT'],'0')
+            self.assertNotIn('LIGHTHEAD_TP2_SPEC_DRAFT_MODE',lh)
+            a.tp2_spec_draft=None
+            a.dtype='bfloat16'
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_SPEC_DRAFT'],'0')
+            a.dtype='half'
             a.tp2_spec_draft=True
+            a.tp2_spec_draft_mode='certified'
             b.validate(a)
             lh=b.server_env(a,'lighthead',base={})
             self.assertEqual(lh['LIGHTHEAD_SPEC_DRAFT'],'1')

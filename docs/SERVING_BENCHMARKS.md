@@ -96,7 +96,7 @@ python scripts/benchmark_serving.py \
 ```
 
 TP2 EAGLE3 uses the finite-top-k sharded stochastic target path with the
-native vLLM draft head. Each rank sends certified local top-k values and
+Native compact greedy draft by default. For the target, each rank sends certified local top-k values and
 cutoff ties. Qualified shapes reuse the TP1 compact verifier and native RNG,
 with row-local Native head/sampler rescue and original-vocabulary fallback.
 An incomplete head packet after rescue triggers the original full native
@@ -207,7 +207,7 @@ nohup python scripts/benchmark_matrix.py --out runs/server_night > server_night.
 The matrix contains Qwen3.5-9B GPTQ INT4 with plain / EAGLE3 (3 greedy draft
 tokens, stochastic target), TP1 / TP2; Qwen3.6-35B-A3B AWQ and
 Gemma4-26B-A4B AWQ with plain decoding, TP1 / TP2. TP2 EAGLE3 currently
-uses a native draft head and the LightHead target path when qualified.
+requests Native compact greedy draft and the LightHead target path when qualified.
 All cases use C=1,8,16,32, 128 Spec-Bench requests, max 256 output tokens,
 temperature .6, top-k 20, top-p .95, one timed repeat, and the L40S memory
 settings above. TP1 uses GPU 0, TP2 GPUs 0,1 (override `--devices` if
@@ -263,7 +263,7 @@ A pass requires at least one checked accelerated row and zero observed
 mismatches; it is not a substitute for the coverage counters.
 
 TP2 speculative target still uses its separate vocabulary-shard packet
-projection and native draft head. Use `--spec-shadow --spec-timing` for
+projection and the Native compact greedy draft when qualified. Use `--spec-shadow --spec-timing` for
 its same-state and stage diagnosis. Startup qualification is not evidence
 of actual runtime fast-path coverage. TP2 speculative high-M qualification
 tries direct row-local rescore, row-local Native union, and legacy Native
@@ -274,20 +274,23 @@ projection for remaining missing packets; already valid packets are retained.
 Inspect `TP2 speculative qualification`, `TP2 spec packet` and
 `TP2 spec local rescue` logs for actual coverage.
 
-### Experimental TP2 greedy draft
+### TP2 greedy draft (Native compact default)
 
-Use `--tp2-spec-draft` with the existing TP2 EAGLE3 benchmark options.
-The target remains stochastic. The draft emits a single mapped-token /
-FP16 score word per rank and row instead of gathering full draft logits.
-The optional directed interval certificate shares the global lower cutoff
-at Q >= 16 and uses GPU-local actual-M Native fallback for unresolved rows.
-Use `--tp2-spec-draft-mode native` to isolate the communication/argmax
-improvement without INT5 screening. Neither option changes Stock.
+Compatible FP16 TP2 EAGLE3 benchmarks enable Native compact by default.
+The target remains stochastic. The draft evaluates the original local
+FP16 head, then emits a single mapped-token / FP16 score word per rank
+and row instead of gathering full draft logits. Use `--no-tp2-spec-draft`
+to restore the original vLLM draft, or `--tp2-spec-draft-mode certified`
+to explicitly enable experimental directed interval screening.
+Certified mode shares the global lower cutoff at Q >= 16 and uses
+GPU-local actual-M Native fallback for unresolved rows. Neither option
+changes Stock.
 
 Run `--spec-shadow --concurrency 32 --num-prompts 32 --output-len 128`
 without Stock reuse before timing. Inspect `shadow_accuracy.json` for
 draft checked/mismatched rows, certified local rows and
 `draft_certificate_observed`; `TP2 draft paired timing` lines compare
 the same-state compact draft and original native consumer. A timed run
-must omit shadow. The feature is opt-in until CUDA correctness and
-throughput are measured.
+must omit shadow. Native compact is the default after the L40S TP2 EAGLE3
+throughput experiment; certified screening remains an opt-in ablation.
+Check actual Native compact replay and same-state agreement for each new workload.

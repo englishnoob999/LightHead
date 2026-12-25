@@ -45,10 +45,10 @@ def parser():
                    help="Experimental TP2 FP16 EAGLE3: GPU-only compact target recovery with replicated peer head")
     p.add_argument("--tp2-spec-global-cutoff", action=argparse.BooleanOptionalAction, default=True,
                    help="Share certified rank-local lower bounds for high-M TP2 spec target (default on); --no-* ablates")
-    p.add_argument("--tp2-spec-draft", action=argparse.BooleanOptionalAction, default=False,
-                   help="Experimental TP2 EAGLE3 greedy draft head with GPU-local recovery and compact winner merge")
-    p.add_argument("--tp2-spec-draft-mode", choices=("certified","native"), default="certified",
-                   help="Compare certified draft screening with Native local argmax + compact winner communication")
+    p.add_argument("--tp2-spec-draft", action=argparse.BooleanOptionalAction, default=None,
+                   help="TP2 FP16 EAGLE3 greedy draft compact winner merge (default on for compatible settings; --no-* ablates)")
+    p.add_argument("--tp2-spec-draft-mode", choices=("certified","native"), default="native",
+                   help="Native local argmax + compact winner communication (default); certified is experimental")
     p.add_argument("--tp2-spec-device-profile", action="store_true",
                    help="Untimed same-state GPU-only TP2 target stage timings; requires --spec-shadow and device fallback")
     p.add_argument("--draft-model", help="Enable EAGLE3 using this compatible draft checkpoint")
@@ -94,6 +94,11 @@ def parser():
     p.add_argument("--reuse-stock", type=Path, help="Reuse completed benchmark Stock rows and witness; measure only LightHead")
     p.add_argument("--stock-last", action="store_true", help="Reverse the order of the timed arms")
     return p
+
+
+def tp2_draft_requested(a):
+    compatible=a.tp==2 and bool(a.draft_model) and a.dtype=="half"
+    return compatible if a.tp2_spec_draft is None else a.tp2_spec_draft
 
 
 def validate(a):
@@ -199,14 +204,14 @@ def server_env(a, mode, witness_dir=None, base=None):
         if a.fused_restore:env["LIGHTHEAD_FUSED_RESTORE"]="1"
         if a.draft_model:
             env["LIGHTHEAD_SPEC_SPARSE_UNION"]="1" if a.spec_sparse_union else "0"
-            env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 or a.tp2_spec_draft else "0",
+            env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 or tp2_draft_requested(a) else "0",
                        LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
             if a.spec_shadow:env["LIGHTHEAD_SPEC_TARGET_SHADOW"]="1"
             if a.tp2_spec_device_fallback:env["LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK"]="1"
             if a.tp2_spec_device_profile:env["LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE"]="1"
             if a.spec_timing:env["LIGHTHEAD_TP2_SPEC_TIMING" if a.tp==2 else "LIGHTHEAD_SPEC_TIMING"]="1"
             if a.tp==2:
-                if a.tp2_spec_draft:env["LIGHTHEAD_TP2_SPEC_DRAFT_MODE"]=a.tp2_spec_draft_mode
+                if tp2_draft_requested(a):env["LIGHTHEAD_TP2_SPEC_DRAFT_MODE"]=a.tp2_spec_draft_mode
                 env["LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF"]="1" if a.tp2_spec_global_cutoff and not a.tp2_spec_legacy else "0"
             if a.tp2_spec_legacy:env["LIGHTHEAD_TP2_SPEC_FAST"]="0"
         elif a.tp==2:
@@ -521,6 +526,7 @@ def run(a):
     checkpoint=checkpoint_metadata(a)
     settings=vars(a).copy();settings["out"]=str(root);settings["input_dataset"]=str(a.input_dataset.resolve())
     settings["reuse_stock"]=str(a.reuse_stock.resolve()) if a.reuse_stock else None
+    settings["tp2_spec_draft"]=tp2_draft_requested(a)
     common=server_command(a)
     keys=("CUDA_VISIBLE_DEVICES","VLLM_ENABLE_V1_MULTIPROCESSING","VLLM_USE_V2_MODEL_RUNNER",
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
@@ -539,7 +545,7 @@ def run(a):
                   stock_sampler="stock_unverified",timed_witness=False)
     rows=[];shapes=[];spec_evidence=None
     if a.draft_model and a.tp==2:
-        print("[serving] TP2 EAGLE3: stochastic target acceleration, "+(a.tp2_spec_draft_mode+" compact draft" if a.tp2_spec_draft else "native draft head")+"; verify replay evidence.",flush=True)
+        print("[serving] TP2 EAGLE3: stochastic target acceleration, "+(a.tp2_spec_draft_mode+" compact draft" if tp2_draft_requested(a) else "original vLLM draft head")+"; verify replay evidence.",flush=True)
     evidence=dict(sampler="stock_unverified",per_c_witness={},full_vocab_dispatch_confirmed=False,
                   witness_not_in_timed_arms=True)
     if a.reuse_stock:
@@ -621,7 +627,7 @@ def run(a):
                 counts=re.findall(r"speculative target_sampling shadow checked=[^\n]*? "+key+r"=(\d+)",log)
                 outcome[key]=max(map(int,counts),default=0)
         outcome["passed"]=outcome["checked_steps"]>0 and outcome["mismatched_steps"]==0
-        if a.tp2_spec_draft:
+        if tp2_draft_requested(a):
             events=re.findall(r"TP2 speculative draft shadow checked=(\d+) mismatch=(\d+) certified_local_rows=(\d+) rank=(\d+) forced_steps=(\d+)",log)
             by_rank={r:[tuple(map(int,x)) for x in events if int(x[3])==r] for r in range(a.tp)}
             outcome["draft_checked_rows"]=min(max((x[0] for x in v),default=0) for v in by_rank.values())

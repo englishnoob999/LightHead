@@ -294,12 +294,16 @@ its mode and rank; if the RPC API is unavailable the benchmark fails rather
 than substituting stale diagnostics. Old runs can include warmup and lagging
 snapshots; remeasure all control strategies with the new harness.
 
-## EAGLE3 TP2 greedy draft winner packet (experimental)
+## EAGLE3 TP2 greedy draft winner packet
 
 The draft has its own LM head and (possibly nonmonotone) injective mapping
 from draft vocabulary to target token IDs. The only consumer replaced is the
 greedy `sample_draft` call in real `propose`; target rejection sampling
 and its temperatures, top-k/top-p and RNG are unchanged.
+
+Native compact is the default: use the original actual-M local FP16
+projection followed by the exact mapped winner reduction and packet merge.
+The optional certified mode below is an explicit experimental ablation.
 
 For each shard, each surviving candidate carries a conservative interval
 containing the FP16 native score under the inherited RN/accumulation

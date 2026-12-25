@@ -63,7 +63,7 @@ weights are read-only. Tied-head FP16 TP1/TP2 paths require GPU validation.
 | BF16 TP1 / TP2 | Experimental ordinary progressive support, enabled in performance mode |
 | Strict ordinary | TP1 exact-shape path |
 | TP greater than 2 | Experimental greedy speculative target path only |
-| Speculative decoding | Greedy target and supported TP1 draft heads; see [serving guide](PLUGIN.md#speculative-decoding-experimental) |
+| Speculative decoding | Greedy/stochastic target and supported greedy draft heads (TP1/TP2); see [serving guide](PLUGIN.md#speculative-decoding-experimental) |
 
 The experimental BF16 domain allows zeros and finite nonzero original weights
 and hidden values with magnitude in [2^-45, 2^8], hidden dimension ≤65,536
