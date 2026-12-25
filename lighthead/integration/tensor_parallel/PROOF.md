@@ -293,3 +293,36 @@ persists the mismatch and raises immediately. The worker must acknowledge
 its mode and rank; if the RPC API is unavailable the benchmark fails rather
 than substituting stale diagnostics. Old runs can include warmup and lagging
 snapshots; remeasure all control strategies with the new harness.
+
+## EAGLE3 TP2 greedy draft winner packet (experimental)
+
+The draft has its own LM head and (possibly nonmonotone) injective mapping
+from draft vocabulary to target token IDs. The only consumer replaced is the
+greedy `sample_draft` call in real `propose`; target rejection sampling
+and its temperatures, top-k/top-p and RNG are unchanged.
+
+For each shard, each surviving candidate carries a conservative interval
+containing the FP16 native score under the inherited RN/accumulation
+contract. The seed and terminal list is checked for completeness, finite
+ordered bounds and unique mapped IDs. A point-valued candidate is emitted
+only when every rival upper endpoint is smaller, or equal with a larger
+mapped ID. Directed dot rescore intersects the previous bounds before
+the same certificate. Shared MAX of the shard-local seed lower bounds is
+a safe global top-1 lower bound: every pruned nonseed is strictly below
+that bound, and thus strictly below a surviving global maximum. A rank
+need not emit its original *local* maximum after global pruning; the
+global maximum and all possible global ties remain in the union.
+
+An unresolved row causes only a local conditional native projection with
+the original physical shard width and actual M, not a cross-rank or padded
+GEMM. No score is estimated in this fallback. The native winner reduction
+maps IDs before resolving ties and matches the installed greedy argmax's
+NaN/-inf convention (witnessed at startup). Each rank then sends one
+64-bit word per real row (mapped ID and raw FP16 score). The merge takes
+the larger score and the lower target ID on equality. There is no
+host readback or conditional NCCL in the timed draft path. Startup
+same-state checks include forced native fallback at every actual M.
+The experimental shadow compares the installed native draft consumer on
+real states and records actual certified/native-compact replay separately.
+As elsewhere, empirical startup probes and shadow matches validate the
+installed implementation, not the unrestricted accumulation contract.

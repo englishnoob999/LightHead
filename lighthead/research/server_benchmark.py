@@ -45,6 +45,10 @@ def parser():
                    help="Experimental TP2 FP16 EAGLE3: GPU-only compact target recovery with replicated peer head")
     p.add_argument("--tp2-spec-global-cutoff", action=argparse.BooleanOptionalAction, default=True,
                    help="Share certified rank-local lower bounds for high-M TP2 spec target (default on); --no-* ablates")
+    p.add_argument("--tp2-spec-draft", action=argparse.BooleanOptionalAction, default=False,
+                   help="Experimental TP2 EAGLE3 greedy draft head with GPU-local recovery and compact winner merge")
+    p.add_argument("--tp2-spec-draft-mode", choices=("certified","native"), default="certified",
+                   help="Compare certified draft screening with Native local argmax + compact winner communication")
     p.add_argument("--tp2-spec-device-profile", action="store_true",
                    help="Untimed same-state GPU-only TP2 target stage timings; requires --spec-shadow and device fallback")
     p.add_argument("--draft-model", help="Enable EAGLE3 using this compatible draft checkpoint")
@@ -117,6 +121,8 @@ def validate(a):
         raise ValueError("TP2 serving profiling/shadow requires ordinary TP2, no Stock reuse; run separately")
     if a.tp2_device_fallback and (a.tp!=2 or a.draft_model or a.dtype!="half" or a.tp2_serving_profile or a.tp2_decision_readback!="blocking"):
         raise ValueError("--tp2-device-fallback requires ordinary FP16 TP2 without host-only profile/readback ablation")
+    if a.tp2_spec_draft and (a.tp!=2 or not a.draft_model or a.dtype!="half"):
+        raise ValueError("--tp2-spec-draft requires FP16 TP2 EAGLE3")
     if a.tp2_spec_device_profile and (not a.tp2_spec_device_fallback or not a.spec_shadow or a.spec_timing):
         raise ValueError("--tp2-spec-device-profile needs --tp2-spec-device-fallback and --spec-shadow")
     if a.tp2_spec_device_fallback and (a.tp!=2 or not a.draft_model or a.dtype!="half" or a.spec_timing or a.tp2_spec_legacy):
@@ -193,13 +199,14 @@ def server_env(a, mode, witness_dir=None, base=None):
         if a.fused_restore:env["LIGHTHEAD_FUSED_RESTORE"]="1"
         if a.draft_model:
             env["LIGHTHEAD_SPEC_SPARSE_UNION"]="1" if a.spec_sparse_union else "0"
-            env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 else "0",
+            env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 or a.tp2_spec_draft else "0",
                        LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
             if a.spec_shadow:env["LIGHTHEAD_SPEC_TARGET_SHADOW"]="1"
             if a.tp2_spec_device_fallback:env["LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK"]="1"
             if a.tp2_spec_device_profile:env["LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE"]="1"
             if a.spec_timing:env["LIGHTHEAD_TP2_SPEC_TIMING" if a.tp==2 else "LIGHTHEAD_SPEC_TIMING"]="1"
             if a.tp==2:
+                if a.tp2_spec_draft:env["LIGHTHEAD_TP2_SPEC_DRAFT_MODE"]=a.tp2_spec_draft_mode
                 env["LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF"]="1" if a.tp2_spec_global_cutoff and not a.tp2_spec_legacy else "0"
             if a.tp2_spec_legacy:env["LIGHTHEAD_TP2_SPEC_FAST"]="0"
         elif a.tp==2:
@@ -358,13 +365,24 @@ def speculative_evidence(log,tp):
     target_shapes=role_shapes(target_role)
     draft_shapes=role_shapes("draft")
     target_replay=bool(re.search(r"\[LightHead\] TP"+str(tp)+r" speculative "+target_role+r" (?:replay|accelerated) M=",log))
-    draft_replay=bool(re.search(r"\[LightHead\] TP1 speculative draft replay M=",log))
+    draft_replay=bool(re.search(r"\[LightHead\] TP"+str(tp)+r" speculative draft replay M=",log))
     status=("target_and_draft_replay" if target_replay and draft_replay else
             "target_replay_only" if target_replay else
             "draft_replay_only" if draft_replay else "no_spec_replay_observed")
     result=dict(target_shapes=target_shapes,draft_shapes=draft_shapes,target_replay=target_replay,
                 draft_replay=draft_replay,status=status)
     if tp==2:
+        draft_replays=re.findall(r"TP2 speculative draft replay M=(\d+) Q=(\d+) mode=(certified|native_compact) rank=(\d+)",log)
+        if draft_replays:
+            def replay_shapes(mode):
+                by_rank={r:{int(m) for m,q,kind,rank in draft_replays if kind==mode and int(rank)==r} for r in range(tp)}
+                return sorted(set.intersection(*by_rank.values()))
+            cert=replay_shapes("certified");native=replay_shapes("native_compact")
+            result.update(draft_certified_replay_shapes=cert,draft_native_compact_replay_shapes=native,
+                          draft_replay=bool(cert or native))
+            result["status"]=("target_and_draft_replay" if target_replay and result["draft_replay"] else
+                              "target_replay_only" if target_replay else
+                              "draft_replay_only" if result["draft_replay"] else "no_spec_replay_observed")
         shared=re.findall(r"TP2 speculative global cutoff rank=(\d+) ready Q=\[([^\]]*)\] actual M=\[([^\]]*)\]",log)
         if shared:
             def common(i):
@@ -508,7 +526,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
@@ -521,7 +539,7 @@ def run(a):
                   stock_sampler="stock_unverified",timed_witness=False)
     rows=[];shapes=[];spec_evidence=None
     if a.draft_model and a.tp==2:
-        print("[serving] TP2 EAGLE3: stochastic target acceleration, native draft head; verify replay evidence.",flush=True)
+        print("[serving] TP2 EAGLE3: stochastic target acceleration, "+(a.tp2_spec_draft_mode+" compact draft" if a.tp2_spec_draft else "native draft head")+"; verify replay evidence.",flush=True)
     evidence=dict(sampler="stock_unverified",per_c_witness={},full_vocab_dispatch_confirmed=False,
                   witness_not_in_timed_arms=True)
     if a.reuse_stock:
@@ -603,6 +621,16 @@ def run(a):
                 counts=re.findall(r"speculative target_sampling shadow checked=[^\n]*? "+key+r"=(\d+)",log)
                 outcome[key]=max(map(int,counts),default=0)
         outcome["passed"]=outcome["checked_steps"]>0 and outcome["mismatched_steps"]==0
+        if a.tp2_spec_draft:
+            events=re.findall(r"TP2 speculative draft shadow checked=(\d+) mismatch=(\d+) certified_local_rows=(\d+) rank=(\d+) forced_steps=(\d+)",log)
+            by_rank={r:[tuple(map(int,x)) for x in events if int(x[3])==r] for r in range(a.tp)}
+            outcome["draft_checked_rows"]=min(max((x[0] for x in v),default=0) for v in by_rank.values())
+            outcome["draft_mismatched_rows"]=sum(max((x[1] for x in v),default=0) for v in by_rank.values())
+            outcome["draft_certified_local_rows"]={str(r):max((x[2] for x in v),default=0) for r,v in by_rank.items()}
+            outcome["draft_forced_steps"]=min(max((x[4] for x in v),default=0) for v in by_rank.values())
+            ev=outcome["speculative_evidence"]
+            outcome["passed"]=outcome["passed"] and outcome["draft_checked_rows"]>0 and outcome["draft_mismatched_rows"]==0 and bool(ev["draft_shapes"]) and ev["draft_replay"]
+            outcome["draft_certificate_observed"]=bool(ev.get("draft_certified_replay_shapes")) and any(outcome["draft_certified_local_rows"].values())
         if a.tp2_spec_device_fallback:
             ev=spec_device_evidence(log)
             outcome["spec_device_evidence"]=ev

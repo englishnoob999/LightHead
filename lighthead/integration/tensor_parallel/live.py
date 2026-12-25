@@ -581,6 +581,11 @@ def install(runtime_config):
                 verification=DistributedGreedyProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,n,stride,tp,self.speculator,dispatch=spec_dispatch)
                 role='target' 
             state.update(verification=verification,paths=paths)
+            # Draft owns separate scratch and only intercepts greedy EAGLE3.
+            # Do not alter stochastic target admission or sampling parameters.
+            if tp==2 and os.getenv('LIGHTHEAD_SPEC_DRAFT')=='1':
+                from .speculative_draft import prepare_tp2_draft
+                state['draft_projection']=prepare_tp2_draft(self,spec,cfg,rank,agree,old_apply,tensor_model_parallel_all_gather)
             torch.cuda.synchronize(w.device)
             extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
             if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra

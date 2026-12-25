@@ -228,6 +228,15 @@ class ServerBenchmarkTests(unittest.TestCase):
             self.assertNotIn('LIGHTHEAD_TP2_QUERY_MODE',lh)
             self.assertEqual(lh['LIGHTHEAD_SPEC_DRAFT'],'0')
             self.assertEqual(lh['LIGHTHEAD_SPEC_TARGET_SAMPLING'],'stochastic')
+            a.tp2_spec_draft=True
+            b.validate(a)
+            lh=b.server_env(a,'lighthead',base={})
+            self.assertEqual(lh['LIGHTHEAD_SPEC_DRAFT'],'1')
+            self.assertEqual(lh['LIGHTHEAD_TP2_SPEC_DRAFT_MODE'],'certified')
+            self.assertEqual(lh['LIGHTHEAD_SPEC_TARGET_SAMPLING'],'stochastic')
+            self.assertNotIn('LIGHTHEAD_TP2_SPEC_DRAFT_MODE',b.server_env(a,'stock',base={}))
+            a.tp2_spec_draft_mode='native'
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_SPEC_DRAFT_MODE'],'native')
             a.base_bits=7
             with self.assertRaisesRegex(ValueError,'INT5'):b.validate(a)
 
@@ -247,6 +256,12 @@ class ServerBenchmarkTests(unittest.TestCase):
               '[LightHead] TP2 speculative target_sampling accelerated M=128; rows=128/128')
         self.assertEqual(b.speculative_evidence(log2,2)['status'],'target_replay_only')
         self.assertEqual(b.speculative_evidence(log2,2)['target_shapes'],[16,32,64,128])
+        log2+='\n[LightHead] TP2 speculative draft rank=0 ready M=[1, 8, 32]\n[LightHead] TP2 speculative draft rank=1 ready M=[1, 8, 32]'
+        log2+='\n[LightHead] TP2 speculative draft replay M=32 Q=32 mode=certified rank=0\n[LightHead] TP2 speculative draft replay M=32 Q=32 mode=certified rank=1'
+        e=b.speculative_evidence(log2,2)
+        self.assertEqual(e['status'],'target_and_draft_replay')
+        self.assertEqual(e['draft_shapes'],[1,8,32])
+        self.assertEqual(e['draft_certified_replay_shapes'],[32])
 
     def test_parse_and_missing_failures(self):
         self.assertEqual(b.parse_log(LOG,128)['output_tok_s'],1576.76)

@@ -273,3 +273,21 @@ Q (4/8/16/32 where available) and then uses the original M-row local
 projection for remaining missing packets; already valid packets are retained.
 Inspect `TP2 speculative qualification`, `TP2 spec packet` and
 `TP2 spec local rescue` logs for actual coverage.
+
+### Experimental TP2 greedy draft
+
+Use `--tp2-spec-draft` with the existing TP2 EAGLE3 benchmark options.
+The target remains stochastic. The draft emits a single mapped-token /
+FP16 score word per rank and row instead of gathering full draft logits.
+The optional directed interval certificate shares the global lower cutoff
+at Q >= 16 and uses GPU-local actual-M Native fallback for unresolved rows.
+Use `--tp2-spec-draft-mode native` to isolate the communication/argmax
+improvement without INT5 screening. Neither option changes Stock.
+
+Run `--spec-shadow --concurrency 32 --num-prompts 32 --output-len 128`
+without Stock reuse before timing. Inspect `shadow_accuracy.json` for
+draft checked/mismatched rows, certified local rows and
+`draft_certificate_observed`; `TP2 draft paired timing` lines compare
+the same-state compact draft and original native consumer. A timed run
+must omit shadow. The feature is opt-in until CUDA correctness and
+throughput are measured.
