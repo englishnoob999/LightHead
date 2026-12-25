@@ -616,6 +616,9 @@ def install(runtime_config):
                 if (compatible and m>=64 and w.dtype==torch.float16
                         and os.getenv('LIGHTHEAD_SPEC_TILED_SEED')=='1'):
                     path_options['spec_tiled_seed']=True
+                if (compatible and m>=64 and w.dtype==torch.float16
+                        and os.getenv('LIGHTHEAD_SPEC_TILE_MAX_SEED')=='1'):
+                    path_options['spec_tile_max_seed']=True
                 from .spec_sampling import compact_enabled
                 use_compact=bool(compatible and compact_enabled(runner))
                 stoch_direct=os.getenv('LIGHTHEAD_SPEC_STOCH_DIRECT','1')
@@ -762,8 +765,8 @@ def install(runtime_config):
                     if path_options.get('draft_rescue_q'):
                         attempts.append(dict(path_options,draft_rescue_q=0))
                     if path_options.get('spec_rowwise'):
-                        if path_options.get('spec_tiled_seed'):
-                            attempts.append(dict(attempts[-1],spec_tiled_seed=False))
+                        if path_options.get('spec_tiled_seed') or path_options.get('spec_tile_max_seed'):
+                            attempts.append(dict(attempts[-1],spec_tiled_seed=False,spec_tile_max_seed=False))
                         if path_options.get('spec_rescue_qs'):
                             # Retry the identical legacy path first, before
                             # disabling unrelated compact/direct optimizations.
@@ -775,7 +778,7 @@ def install(runtime_config):
                         if path_options.get('spec_compact'):
                             if path_options.get('spec_rescue_q'):
                                 attempts.append(dict(attempts[-1],spec_rescue_q=0,spec_rescue_qs=()))
-                            attempts.append(dict(path_options,spec_compact=False,spec_direct=False,spec_rescue_qs=(),spec_tiled_seed=False))
+                            attempts.append(dict(path_options,spec_compact=False,spec_direct=False,spec_rescue_qs=(),spec_tiled_seed=False,spec_tile_max_seed=False))
                         if path_options.get('spec_rescue_q'):
                             attempts.append(dict(attempts[-1],spec_rescue_q=0,spec_rescue_qs=()))
                         attempts.append(dict(attempts[-1],spec_rowwise=False,spec_rescue_q=0,spec_rescue_qs=()))
@@ -947,6 +950,9 @@ def install(runtime_config):
                 tiled_seed_ms=[m for m,p in paths.items() if p.spec_tiled_seed]
                 plugin.LOADED['lighthead_runtime']['speculative_target_sampling_tiled_seed_shapes']=tiled_seed_ms
                 print(f'[LightHead] TP1 speculative target_sampling tiled seed qualified M={tiled_seed_ms}',flush=True)
+                tile_max_ms=[m for m,p in paths.items() if p.spec_tile_max_seed]
+                plugin.LOADED['lighthead_runtime']['speculative_target_sampling_tile_max_seed_shapes']=tile_max_ms
+                print(f'[LightHead] TP1 speculative target_sampling tile-max seed qualified M={tile_max_ms}',flush=True)
                 compact_ms=[m for m,p in paths.items() if p.spec_compact]
                 stoch_direct_ms=[m for m,p in paths.items() if p.spec_direct]
                 meta_runtime=plugin.LOADED['lighthead_runtime']

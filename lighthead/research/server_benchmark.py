@@ -65,6 +65,8 @@ def parser():
                    help="Fuse exact FP32 upper-bound restoration with residual refinement (experimental)")
     p.add_argument("--spec-tiled-seed", action="store_true",
                    help="Experimental exact two-level FP16 coarse seed selection at TP1 speculative M>=64")
+    p.add_argument("--spec-tile-max-seed", action="store_true",
+                   help="Experimental one FP16 maximum per vocabulary tile (TP1 speculative M>=64)")
     p.add_argument("--spec-multi-dense-rescue", action="store_true",
                    help="Experimental qualified multiple TP1 speculative dense rescue buckets at M>=64")
     p.add_argument("--spec-sparse-union", action=argparse.BooleanOptionalAction, default=True,
@@ -144,6 +146,8 @@ def validate(a):
         raise ValueError("--spec-timing: TP1 standalone, TP2 with --spec-shadow; no Stock reuse")
     if a.spec_tiled_seed and (a.tp!=1 or not a.draft_model or a.dtype!="half"):
         raise ValueError("--spec-tiled-seed requires FP16 TP1 EAGLE3")
+    if a.spec_tile_max_seed and (a.tp!=1 or not a.draft_model or a.dtype!="half" or a.spec_tiled_seed):
+        raise ValueError("--spec-tile-max-seed requires FP16 TP1 EAGLE3 and excludes --spec-tiled-seed")
     if a.spec_multi_dense_rescue and (a.tp!=1 or not a.draft_model or a.dtype!="half"):
         raise ValueError("--spec-multi-dense-rescue requires FP16 TP1 EAGLE3")
     if a.spec_candidate_overlap and (not a.spec_timing or a.tp!=1 or a.fused_restore):
@@ -240,6 +244,7 @@ def server_env(a, mode, witness_dir=None, base=None):
             else:env.update(LIGHTHEAD_TP2_SERVING_DIAGNOSTICS="1",LIGHTHEAD_TP2_DEVICE_COVERAGE="1")
         if a.draft_model:
             if a.spec_tiled_seed:env["LIGHTHEAD_SPEC_TILED_SEED"]="1"
+            if a.spec_tile_max_seed:env["LIGHTHEAD_SPEC_TILE_MAX_SEED"]="1"
             if a.spec_multi_dense_rescue:env["LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE"]="1"
             env["LIGHTHEAD_SPEC_SPARSE_UNION"]="1" if a.spec_sparse_union else "0"
             env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 or tp2_draft_requested(a) else "0",

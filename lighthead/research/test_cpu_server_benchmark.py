@@ -137,6 +137,22 @@ class ServerBenchmarkTests(unittest.TestCase):
             a.spec_tiled_seed=False
             self.assertNotIn('LIGHTHEAD_SPEC_TILED_SEED',b.server_env(a,'lighthead',base=lh))
 
+    def test_tp1_tile_max_seed_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d)
+            a.spec_tile_max_seed=True
+            with self.assertRaises(ValueError):b.validate(a)
+            a.draft_model='example/draft'
+            b.validate(a)
+            lh=b.server_env(a,'lighthead',base={})
+            self.assertEqual(lh['LIGHTHEAD_SPEC_TILE_MAX_SEED'],'1')
+            self.assertNotIn('LIGHTHEAD_SPEC_TILE_MAX_SEED',b.server_env(a,'stock',base=lh))
+            a.spec_tiled_seed=True
+            with self.assertRaises(ValueError):b.validate(a)
+            a.spec_tiled_seed=False
+            a.spec_tile_max_seed=False
+            self.assertNotIn('LIGHTHEAD_SPEC_TILE_MAX_SEED',b.server_env(a,'lighthead',base=lh))
+
     def test_tp1_multi_dense_rescue_env(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)

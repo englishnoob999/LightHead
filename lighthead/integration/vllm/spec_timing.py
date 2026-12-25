@@ -67,6 +67,7 @@ class SpecTimingProbe:
             timer=getattr(self.path,'spec_timing',None)
             if timer is not None:values.update(timer.spans())
             values['tiled_seed_active']=float(getattr(self.path,'spec_tiled_seed',False))
+            values['tile_max_seed_active']=float(getattr(self.path,'spec_tile_max_seed',False))
             count=getattr(self.path,'spec_dense_count',None)
             if count is not None:
                 from lighthead.native.lt_backend.dense_rescue_policy import selected_bucket
