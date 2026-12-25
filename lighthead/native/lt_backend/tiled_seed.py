@@ -30,7 +30,11 @@ def _tile_topk(Y,Keys,Bad,N:tl.constexpr,B:tl.constexpr,LOG_B:tl.constexpr,
     bits=tl.where(magnitude==0,0,tl.where(magnitude>31744,64512,bits))
     rank=tl.where((bits&32768)!=0,65535^bits,bits^32768)
     key=tl.where(active,(rank<<LOG_B)|(B-1-j),0)
-    if HAS_TOPK:
+    if K2==1:
+        # Some Triton versions lower topk(k=1) to a scalar and then fail
+        # in the final reshape. A max reduction has the identical key order.
+        chosen=tl.full((1,),0,tl.int32)+tl.max(key,axis=0)
+    elif HAS_TOPK:
         chosen=tl.topk(key,K2)
     else:
         chosen=tl.gather(tl.sort(key,descending=True),tl.arange(0,K2),axis=0)
