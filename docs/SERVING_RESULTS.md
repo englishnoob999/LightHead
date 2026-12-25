@@ -96,3 +96,18 @@ See [runtime options](PLUGIN.md) for production defaults and explicit
 benchmark/ablation flags. The new default-enablement change does not
 constitute a new measured throughput result; repeat GPU verification before
 merging development to the stable main branch.
+
+## MoE decode bottleneck diagnostic
+
+Run `python scripts/profile_decode_stages.py --out runs/moe_decode_stages`
+to profile both Qwen3.6-35B and Gemma4-26B at TP2, Stock and LightHead,
+using the same HTTP server settings as above. No shadow or host-decision
+profiling is enabled. The diagnostic records CUDA events every eight pure
+decode steps and polls them without synchronization. It reports the matched
+slower TP rank's per-step GPU stream spans: total, model/other, Stock
+LM-head projection, full sample path, and inter-call gap. A phase's summary
+uses actual M=C, while the CSV retains all observed actual M. It also
+reports the stock and remaining LightHead Amdahl bounds from eliminating
+the *entire* sample path; these are conditional step-level bounds, not E2E
+throughput predictions. Check the GPU device replay evidence and number of
+samples. The diagnostic's altered execution cannot be used as a timed result.

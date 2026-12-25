@@ -329,13 +329,17 @@ def stop_server(proc):
 
 
 @contextlib.contextmanager
-def server(a,mode,log,*,witness_dir=None):
+def server(a,mode,log,*,witness_dir=None,stage_profile_dir=None,stage_profile_every=8):
     with socket.socket() as s:
         s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         try:s.bind(("127.0.0.1",a.port))
         except OSError as exc:raise RuntimeError(f"port {a.port} is occupied; stop your previous server or choose --port") from exc
     with Path(log).open("w") as f:
-        proc=subprocess.Popen(server_command(a),env=server_env(a,mode,witness_dir),
+        env=server_env(a,mode,witness_dir)
+        if stage_profile_dir is not None:
+            env.update(VLLM_PLUGINS="lighthead",LIGHTHEAD_DECODE_PROFILE_DIR=str(stage_profile_dir),
+                       LIGHTHEAD_DECODE_PROFILE_EVERY=str(stage_profile_every))
+        proc=subprocess.Popen(server_command(a),env=env,
                               stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
         try:
             wait_ready(proc,a,log)

@@ -1,0 +1,115 @@
+import contextlib
+from pathlib import Path
+from types import SimpleNamespace as NS
+import json
+import tempfile
+import unittest
+from unittest.mock import patch
+from . import decode_profile_hook as hook,decode_stage_benchmark as bench,server_benchmark as b
+
+
+def schedule(new=False,computed=3,count=1,draft=False):
+    return NS(finished_req_ids=[],scheduled_new_reqs=[NS(req_id='x',prompt_token_ids=[1,2,3])] if new else [],
+              scheduled_cached_reqs=NS(req_ids=[] if new else ['x'],num_computed_tokens=[] if new else [computed]),
+              num_scheduled_tokens={'x':count},scheduled_spec_decode_tokens={'x':[5]} if draft else {})
+
+
+class FakeCuda:
+    def __init__(self):self.clock=0;self.st=object();self.ready=True
+    def current_stream(self,_):return self.st
+    def is_current_stream_capturing(self):return False
+    def Event(self,**kw):
+        cuda=self
+        class Event:
+            def record(self,stream):self.time=cuda.clock
+            def query(self):return cuda.ready
+            def elapsed_time(self,other):return other.time-self.time
+        return Event()
+
+
+class DecodeStageTests(unittest.TestCase):
+    def test_pure_decode_rejects_prefill_and_spec(self):
+        p=hook.PureDecode()
+        self.assertEqual(p.update(schedule(new=True,count=3)),0)
+        self.assertEqual(p.update(schedule(computed=2)),0)
+        self.assertEqual(p.update(schedule(count=2)),0)
+        self.assertEqual(p.update(schedule(draft=True)),0)
+        self.assertEqual(p.update(schedule()),1)
+
+    def test_nested_and_split_spans(self):
+        for nested in (True,False):
+            with self.subTest(nested=nested),tempfile.TemporaryDirectory() as d:
+                p=Path(d);(p/'phase.txt').write_text('C1')
+                cuda=FakeCuda();trace=hook.Trace(NS(cuda=cuda),'gpu',p,0,every=1)
+                trace.begin(schedule(new=True,count=3));trace.finish_execute()
+                trace.begin(schedule());cuda.clock=5
+                if not nested:trace.finish_execute();cuda.clock=6
+                trace.begin_sample(NS(num_reqs=1,logits_indices=NS(numel=lambda:1),num_draft_tokens=0))
+                trace.begin_head();cuda.clock+=1;trace.finish_head();cuda.clock+=1
+                trace.finish_sample()
+                if nested:cuda.clock+=1;trace.finish_execute()
+                records=[json.loads(line) for line in (p/'rank0.jsonl').read_text().splitlines()]
+                self.assertEqual(len(records),1)
+                r=records[0]
+                self.assertEqual(r['nested'],nested);self.assertEqual(r['head_sample_us'],2000)
+                self.assertEqual(r['stock_head_us'],1000)
+                self.assertEqual(r['inter_call_gap_us'],0 if nested else 1000)
+                self.assertEqual(r['model_other_us'],6000 if nested else 5000)
+
+    def test_unready_events_wait_without_synchronize(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);(p/'phase.txt').write_text('C1')
+            cuda=FakeCuda();trace=hook.Trace(NS(cuda=cuda),'gpu',p,0,every=1)
+            trace.begin(schedule(new=True,count=3));trace.finish_execute()
+            trace.begin(schedule());cuda.clock=5
+            trace.begin_sample(NS(num_reqs=1,logits_indices=NS(numel=lambda:1),num_draft_tokens=0))
+            cuda.clock=6;trace.finish_sample()
+            cuda.ready=False;cuda.clock=7;trace.finish_execute()
+            self.assertEqual(len(trace.pending),1)
+            self.assertFalse((p/'rank0.jsonl').read_text())
+            cuda.ready=True;trace.poll()
+            self.assertEqual(len(trace.pending),0)
+
+    def test_rank_join_uses_one_critical_rank(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            def row(rank,step,total,sample):
+                return dict(rank=rank,step=step,phase='C32',m=32,total_us=total,
+                    head_sample_us=sample,model_other_us=total-sample,inter_call_gap_us=0,
+                    stock_head_us=sample/2,nested=True)
+            (p/'rank0.jsonl').write_text('\n'.join(map(json.dumps,[row(0,1,10,8),row(0,2,99,20)])))
+            (p/'rank1.jsonl').write_text(json.dumps(row(1,1,20,4))+'\n')
+            paired=bench.paired_rows(p)
+            self.assertEqual(len(paired),1)
+            self.assertEqual(paired[0]['critical_rank'],1)
+            a=bench.aggregate(paired)[0]
+            self.assertEqual(a['head_sample_pct'],20)
+            self.assertAlmostEqual(a['theoretical_speedup_pct'],25)
+
+    def test_controller_uses_real_device_route_and_paired_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);dataset=root/'data.jsonl';dataset.write_text('{}\n')
+            calls=[]
+            @contextlib.contextmanager
+            def server(a,mode,log,*,stage_profile_dir,stage_profile_every):
+                calls.append((a.model,mode,b.server_command(a)))
+                self.assertTrue(a.tp2_device_fallback)
+                self.assertFalse(a.tp2_serving_profile)
+                self.assertFalse(a.tp2_serving_shadow)
+                for rank in (0,1):
+                    r=dict(rank=rank,step=10,phase='C1',m=1,total_us=10,head_sample_us=2,
+                           model_other_us=8,inter_call_gap_us=0,stock_head_us=1 if mode=='stock' else None,nested=True)
+                    (stage_profile_dir/f'rank{rank}.jsonl').write_text(json.dumps(r)+'\n')
+                Path(log).write_text(('TP2 device fallback rank=0 ready M=[1] extra_allocated_bytes=100\n'
+                                      'TP2 device fallback rank=1 ready M=[1] extra_allocated_bytes=100\n'
+                                      'TP2 device fallback replay M=1 Q=1; no CPU decision readback steps=1/1 rows=1/1\n') if mode=='lighthead' else '')
+                yield
+            with patch.object(b,'server',server),patch.object(b,'run_client'),patch.object(b,'checkpoint_metadata',return_value={}),patch.object(b,'capture_command',return_value='fake'):
+                result=bench.main(['--out',str(root/'out'),'--input-dataset',str(dataset),
+                                  '--concurrency','1','--min-samples','1'])
+            self.assertEqual(result,0);self.assertEqual(len(calls),4)
+            self.assertEqual(calls[0][2],calls[1][2]);self.assertEqual(calls[2][2],calls[3][2])
+            self.assertIn('20.0',(root/'out/decode_stages.md').read_text())
+
+
+if __name__=='__main__':unittest.main()
