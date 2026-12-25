@@ -43,6 +43,8 @@ def parser():
                    help="Experimental ordinary FP16 TP2: replicated LM-head shard and GPU-only conditional Native fallback (extra VRAM)")
     p.add_argument("--tp2-spec-device-fallback", action="store_true",
                    help="Experimental TP2 FP16 EAGLE3: GPU-only compact target recovery with replicated peer head")
+    p.add_argument("--tp2-spec-device-profile", action="store_true",
+                   help="Untimed same-state GPU-only TP2 target stage timings; requires --spec-shadow and device fallback")
     p.add_argument("--draft-model", help="Enable EAGLE3 using this compatible draft checkpoint")
     p.add_argument("--num-speculative-tokens", type=int, default=3)
     p.add_argument("--spec-shadow", action="store_true",
@@ -113,6 +115,8 @@ def validate(a):
         raise ValueError("TP2 serving profiling/shadow requires ordinary TP2, no Stock reuse; run separately")
     if a.tp2_device_fallback and (a.tp!=2 or a.draft_model or a.dtype!="half" or a.tp2_serving_profile or a.tp2_decision_readback!="blocking"):
         raise ValueError("--tp2-device-fallback requires ordinary FP16 TP2 without host-only profile/readback ablation")
+    if a.tp2_spec_device_profile and (not a.tp2_spec_device_fallback or not a.spec_shadow or a.spec_timing):
+        raise ValueError("--tp2-spec-device-profile needs --tp2-spec-device-fallback and --spec-shadow")
     if a.tp2_spec_device_fallback and (a.tp!=2 or not a.draft_model or a.dtype!="half" or a.spec_timing or a.tp2_spec_legacy):
         raise ValueError("--tp2-spec-device-fallback requires standard compact stochastic FP16 TP2 EAGLE3 without timing ablation")
     if a.tp2_decision_readback!="blocking" and (a.tp!=2 or a.draft_model):
@@ -191,6 +195,7 @@ def server_env(a, mode, witness_dir=None, base=None):
                        LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
             if a.spec_shadow:env["LIGHTHEAD_SPEC_TARGET_SHADOW"]="1"
             if a.tp2_spec_device_fallback:env["LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK"]="1"
+            if a.tp2_spec_device_profile:env["LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE"]="1"
             if a.spec_timing:env["LIGHTHEAD_TP2_SPEC_TIMING" if a.tp==2 else "LIGHTHEAD_SPEC_TIMING"]="1"
             if a.tp2_spec_legacy:env["LIGHTHEAD_TP2_SPEC_FAST"]="0"
         elif a.tp==2:
@@ -586,6 +591,12 @@ def run(a):
             ev=spec_device_evidence(log)
             outcome["spec_device_evidence"]=ev
             outcome["passed"]=outcome["passed"] and bool(ev["ready_shapes"]) and ev["replay"] and ev["shadow_forced_full"]>0 and ev["shadow_forced_packet"]>0
+        if a.tp2_spec_device_profile:
+            lines=[line for line in log.splitlines() if "TP2 spec paired timing rank=" in line]
+            (root/"profile.log").write_text("\n".join(lines)+("\n" if lines else ""))
+            outcome["paired_profile_samples_observed"]=bool(lines)
+            outcome["passed"]=outcome["passed"] and bool(lines)
+            print("\n".join(lines[-12:]),flush=True)
         write(root/"shadow_accuracy.json",outcome)
         manifest.update(complete=True,shadow_accuracy=outcome)
         write(root/"manifest.json",manifest)

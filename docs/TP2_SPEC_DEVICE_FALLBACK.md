@@ -70,3 +70,14 @@ The timed manifest records common qualified shapes, replay evidence and
 sampled GPU route counters. It is still possible for unqualified shapes or
 unsupported parameters to use the old host decision route; inspect replay
 coverage, rather than inferring every row was accelerated.
+
+## Paired GPU-only stage profiling
+
+With the same spec device options, add `--spec-shadow --tp2-spec-device-profile`.
+This untimed audit uses the device-only graph plus native shadow comparison on
+the same hidden states. `profile.log` contains per-rank aggregate event spans
+by capture Q, verifier status and forced/non-forced route. For normal runtime
+compare `status=1 forced=0`. Local candidate graph events split coarse, seed,
+initial bounds, refinement, validation, direct, union and local dense repair.
+The paired stock head and rejection are timed separately; host shadow
+readback and the input clone for native rejection are excluded.

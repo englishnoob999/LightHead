@@ -73,6 +73,11 @@ class ServerBenchmarkTests(unittest.TestCase):
             b.validate(a)
             self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK'],'1')
             self.assertNotIn('LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK',b.server_env(a,'stock',base={}))
+            a.tp2_spec_device_profile=True
+            with self.assertRaises(ValueError):b.validate(a)
+            a.spec_shadow=True;b.validate(a)
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE'],'1')
+            self.assertNotIn('LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE',b.server_env(a,'stock',base={}))
             a.spec_timing=True;a.spec_shadow=True
             with self.assertRaises(ValueError):b.validate(a)
         log="""[LightHead] TP2 spec device fallback rank=0 ready M=[1, 2, 32] extra_allocated_bytes=42

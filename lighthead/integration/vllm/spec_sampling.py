@@ -98,7 +98,7 @@ def stochastic_verification_issue(runner,sampler,batch,grammar_output,rows,paths
         dispatch=dispatch,sampling_k=max_k)
 
 
-def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=None,result_override=None,filtered_override=None):
+def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=None,result_override=None,filtered_override=None,profile_probe=None):
     # Compact one-hot verifier reuses native RNG; legacy paths call native directly.
     reject=runner.rejection_sampler
     compact=isinstance(logits,CompactTargetOutput)
@@ -111,7 +111,16 @@ def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=Non
             logits=materialize(logits.path)[:logits.rows]
         import torch
         from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
+        if profile_probe:profile_probe.mark('stock_head_start')
         stock=runner.model_state.compute_sample_logits(hidden)
+        if profile_probe:
+            profile_probe.mark('stock_head_end')
+            # Preserve independent distribution comparison; time rejection on
+            # a pristine copy, excluding the clone itself from the span.
+            stock_for_reject=stock.clone()
+            profile_probe.mark('stock_reject_start')
+            reference=reject(stock_for_reject,batch,runner.speculator.draft_logits if batch.num_draft_tokens else None)
+            profile_probe.mark('stock_reject_end')
         # Same verified hidden states, request parameters, positions and seeds.
         # Compare the *distributions* after the actual vLLM filter, as well as
         # the accept/reject, sampled token and correction bookkeeping.
@@ -125,7 +134,8 @@ def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=Non
         f2=s.apply_sampling_params(stock,*args)
         if compact:f1=materialize_filtered(compact_output.path,f1.float())
         same_distribution=torch.equal(f1,f2)
-        reference=reject(stock,batch,runner.speculator.draft_logits if batch.num_draft_tokens else None)
+        if not profile_probe:
+            reference=reject(stock,batch,runner.speculator.draft_logits if batch.num_draft_tokens else None)
         same_counts=all(torch.equal(getattr(result,k),getattr(reference,k)) for k in
             ('num_sampled','num_rejected'))
         width=min(result.sampled_token_ids.shape[1],reference.sampled_token_ids.shape[1])
@@ -144,6 +154,7 @@ def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=Non
             if shadow_agree is not None or counts[key]==1 or counts[key]%128==0 or not matched:
                 extra=(f' compact_rows={counts.get("spec_sampling_compact_rows",0)} sampler_rescue_rows={counts.get("spec_sampling_sampler_rescue_rows",0)} native_packet_rows={counts.get("spec_sampling_native_rows",0)}' if shadow_agree is not None else '')
                 print(f'[LightHead] speculative target_sampling shadow checked={counts[key]} mismatch={counts[bad_key]} rows={counts[row_key]} distribution={same_distribution} tokens={same_tokens} consensus={matched}'+extra,flush=True)
+        if profile_probe:profile_probe.finish()
         if not matched:
             result=reference
     return result,result.num_sampled,result.num_rejected

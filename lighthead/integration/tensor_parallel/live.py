@@ -697,7 +697,10 @@ def install(runtime_config):
                     if isinstance(logits,DistributedCompactOutput):
                         from lighthead.integration.vllm.spec_compact_assembly import assemble
                         verifier=logits.verifier
+                        probe=logits.profile_probe
+                        if probe:probe.mark('assembly_start')
                         result=assemble(verifier,ib,self.sampler,self.rejection_sampler.num_speculative_steps)
+                        if probe:probe.mark('assembly_end')
                         if os.getenv('LIGHTHEAD_SPEC_TARGET_SHADOW')=='1':
                             # For the GPU-native branch, compare the actual
                             # recovered full/packet logits and native result.
@@ -713,7 +716,7 @@ def install(runtime_config):
                                     actual=verifier.materialize_rows(filtered=True)[:m]
                                     return torch.where(verifier.certain[:m,None],actual,native)
                             checked=native_verify(self,raw,ib,sample_hidden,state['counts'],shadow_agree=agree,
-                                result_override=result,filtered_override=actual_filter)
+                                result_override=result,filtered_override=actual_filter,profile_probe=probe)
                             verification.mark_stream(hidden_states.device)
                             return checked
                         verification.mark_stream(hidden_states.device)

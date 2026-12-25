@@ -148,6 +148,7 @@ class DistributedCompactOutput(NamedTuple):
     packet: object
     device_fallback: object=None
     status: int|None=None
+    profile_probe: object=None
 
 
 class DistributedStochasticProjection:
@@ -167,6 +168,10 @@ class DistributedStochasticProjection:
         self.device_stats=device_stats
         self.device_event=None
         self.device_stream=None
+        self.device_profile=None
+        if os.getenv('LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE')=='1' and os.getenv('LIGHTHEAD_SPEC_TARGET_SHADOW')=='1':
+            from .speculative_profile import SpecDeviceProfile
+            self.device_profile=SpecDeviceProfile(os.getenv('LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE_EVERY','8'))
 
     def mark_stream(self,device):
         if not self.device_fallbacks:return
@@ -187,6 +192,7 @@ class DistributedStochasticProjection:
         if sample_timing:
             events=[torch.cuda.Event(enable_timing=True) for _ in range(4)]
             events[0].record()
+        probe=self.device_profile.maybe(path,rows) if device and self.device_profile is not None else None
         replayed=False
         if (hidden_states is not None and getattr(self.speculator,'draft_logits',None) is None and
                 hidden_states.shape[1:]==path.x.shape[1:] and 0<rows<=path.m and
@@ -209,14 +215,17 @@ class DistributedStochasticProjection:
         self.counts[base+'attempted_rows']+=rows
         if not replayed:self.counts[base+'local_replay_skipped_rows']+=rows
         if sample_timing:events[1].record()
+        if probe:probe.mark('local')
         gathered=self.gather(packet,dim=-1)
         if sample_timing:events[2].record()
+        if probe:probe.mark('gather')
         verifier=self.verifiers.get(path.m) if rows in self.compact_dispatch else None
         if device:
             if verifier is None or runner is None:
                 raise RuntimeError("TP2 spec device fallback: missing qualified verifier")
             recovery=self.device_fallbacks[rows]
             verifier.replay(gathered,runner,batch,wait=False)
+            if probe:probe.mark('verify')
             import os
             shadow=os.getenv('LIGHTHEAD_SPEC_TARGET_SHADOW')=='1'
             c=self.counts;step=c['spec_device_steps']
@@ -227,6 +236,7 @@ class DistributedStochasticProjection:
                 flag=verifier.read[0]
                 flag.copy_(torch.where(flag==1,2,flag))
             recovery.replay()
+            if probe:probe.mark('recovery')
             c['spec_device_steps']+=1;c['spec_device_rows']+=rows
             if path.rank==0 and c['spec_device_steps']==1:
                 print(f'[LightHead] TP2 speculative target_sampling replay M={path.m}; device-only',flush=True)
@@ -250,7 +260,8 @@ class DistributedStochasticProjection:
                 if path.rank==0 and (step==0 or forced_full or forced_packet or step%32==31):
                     print(f'[LightHead] TP2 spec device shadow steps={c["spec_device_shadow_steps"]} rows={c["spec_device_shadow_rows"]} forced_full={c["spec_device_shadow_forced_full"]} forced_packet={c["spec_device_shadow_forced_packet"]}',flush=True)
             self.spec_diag.local(path,rows,c['spec_device_steps'])
-            return DistributedCompactOutput(verifier,rows,gathered,recovery,status)
+            if probe:probe.status=status;probe.forced=forced_full or forced_packet
+            return DistributedCompactOutput(verifier,rows,gathered,recovery,status,probe)
         status=2
         if verifier is not None and hidden_states is not None and runner is not None:
             status,direct,rescue=verifier.replay(gathered,runner,batch)

@@ -132,6 +132,9 @@ class StochasticLocalPath(LocalPath):
         self.rescue_state=torch.zeros(3,device=x.device,dtype=torch.int32)
         self.packet_trace=(torch.zeros(6+len(self.rescue_sizes),device=x.device,dtype=torch.int64)
                            if (os.getenv('LIGHTHEAD_TP2_SPEC_DIAGNOSTICS')=='1' or os.getenv('LIGHTHEAD_TP2_SPEC_TIMING')=='1') else None)
+        paired=os.getenv('LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE')=='1'
+        self.paired_head_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if paired else None
+        self.paired_route_events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(4)] if paired else None
         self.spec_actual_m=torch.full((),x.shape[0],device=x.device,dtype=torch.int32)
         super().__init__(head,x,native,cap,seed_count,stock,policy,rank=rank,
             dynamic=True,seed_rows=seed_rows,spec_vocab_start=spec_vocab_start,spec_vocab=spec_vocab)
@@ -142,9 +145,10 @@ class StochasticLocalPath(LocalPath):
         s=h.candidates_dynamic(x,self.seed_cap,self.seed_count,max_k=self.seed_count,
             if_body=if_body,rowwise=True,seed_rows=self.seed_rows,
             # Native seed values are used by the qualified direct projection.
-            seed_mode='native',prune_bounds=self.policy!='interval',actual_m=self.spec_actual_m)
+            seed_mode='native',prune_bounds=self.policy!='interval',actual_m=self.spec_actual_m,head_events=self.paired_head_events)
         self.state=s
         inactive=torch.arange(m,device=dev)>=self.spec_actual_m
+        if self.paired_route_events is not None:self.paired_route_events[0].record()
         s['bad'].bitwise_or_(inactive.to(s['bad'].dtype))
         row_bad=s['bad'].clone();self.bad=row_bad
         packet=torch.zeros((m,w+1),device=dev,dtype=torch.int64)
@@ -167,6 +171,7 @@ class StochasticLocalPath(LocalPath):
                 fn(self,s,if_body,keys,raw,bad,dc,emitted_count=emitted,top_k=topk)
             else:fn(self,s,if_body,keys,raw,bad,dc,emitted_count=emitted)
             emit(keys,raw,bad==0,emitted,dc)
+        if self.paired_route_events is not None:self.paired_route_events[1].record()
         # Exclude already certified rows from all cross-query union work.
         if self.packet_trace is not None:
             self.packet_trace[0].add_((packet[:,0]==1).sum())
@@ -210,6 +215,7 @@ class StochasticLocalPath(LocalPath):
                 compact(groups,group)
                 rescore(groups,group)
             if_body(recover[group],retry)
+        if self.paired_route_events is not None:self.paired_route_events[2].record()
         # Native rescue by the smallest independently qualified bucket. A
         # failed row in one shard must not invalidate all the other rows.
         # Full-M local stock is exact for the qualified local shape and is
@@ -244,6 +250,7 @@ class StochasticLocalPath(LocalPath):
                 _finish_dense_packet[(m,)](idx,vals,good,original_rows,actual,full,packet,n,
                     self.spec_vocab_start,self.spec_vocab,k,w,w+1,tr.next_power_of_2(w+1),num_warps=4)
             if_body(full,full_dense)
+        if self.paired_route_events is not None:self.paired_route_events[3].record()
         if self.packet_trace is not None:
             self.packet_trace[-1].add_(((packet[:,0]!=1)&~inactive).sum())
         good=((packet[:,0]==1)|inactive).all()&~self.force
