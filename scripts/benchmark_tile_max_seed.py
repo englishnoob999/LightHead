@@ -34,15 +34,16 @@ def main():
     if min(a.vocab,a.seeds,a.iters,a.rounds,*a.rows)<1 or a.seeds>(a.vocab+127)//128:p.error('invalid geometry')
     torch.manual_seed(127)
     print('Synthetic FP16 CUDA Graph selector only; tile-max includes full coarse-score reread.')
-    print('M     native_us    tile-max_us    saved_us    seed_overlap')
+    print('M  PerTile     native_us    tile-max_us    saved_us    seed_overlap')
     for m in a.rows:
         y=torch.randn((m,a.vocab),dtype=torch.float16,device='cuda')
         bad=torch.zeros(m,device='cuda',dtype=torch.int32)
         baseline,reference=measure(lambda:y.topk(a.seeds,dim=1).indices,a.rounds,a.iters)
-        pilot,ids=measure(lambda:tile_max_seed_ids(y,a.seeds,bad),a.rounds,a.iters)
-        assert not bool(bad.any())
-        overlap=(ids[:,:,None]==reference[:,None,:]).any(-1).float().mean().item()
-        print(f'{m:3d} {baseline:13.2f} {pilot:14.2f} {baseline-pilot:11.2f} {overlap:14.2%}',flush=True)
+        for r in (1,2,4):
+            pilot,ids=measure(lambda:tile_max_seed_ids(y,a.seeds,bad,per_tile=r),a.rounds,a.iters)
+            assert not bool(bad.any())
+            overlap=(ids[:,:,None]==reference[:,None,:]).any(-1).float().mean().item()
+            print(f'{m:3d} {r:7d} {baseline:13.2f} {pilot:14.2f} {baseline-pilot:11.2f} {overlap:14.2%}',flush=True)
 
 
 if __name__=='__main__':main()

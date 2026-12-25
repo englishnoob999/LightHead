@@ -146,6 +146,18 @@ class ServerBenchmarkTests(unittest.TestCase):
             b.validate(a)
             lh=b.server_env(a,'lighthead',base={})
             self.assertEqual(lh['LIGHTHEAD_SPEC_TILE_MAX_SEED'],'1')
+            self.assertEqual(lh['LIGHTHEAD_SPEC_TILE_MAX_PER_TILE'],'1')
+            a.spec_tile_max_per_tile=4
+            b.validate(a)
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_SPEC_TILE_MAX_PER_TILE'],'4')
+            a.spec_tile_max_per_tile=1
+            a.spec_seed_quality=True
+            with self.assertRaises(ValueError):b.validate(a)
+            a.spec_timing=True
+            b.validate(a)
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_SPEC_SEED_QUALITY'],'1')
+            a.spec_seed_quality=False
+            a.spec_timing=False
             self.assertNotIn('LIGHTHEAD_SPEC_TILE_MAX_SEED',b.server_env(a,'stock',base=lh))
             a.spec_tiled_seed=True
             with self.assertRaises(ValueError):b.validate(a)

@@ -55,7 +55,8 @@ class SpecTimingProbe:
     def projected(self):
         self.events['project'].record()
 
-    def _finish(self,matched,target):
+    def _finish(self,matched,target,extra=None):
+        import torch
         e=self.events
         values=dict(lh_us=e['start'].elapsed_time(e['lh_end'])*1000,
                     lh_project_us=e['start'].elapsed_time(e['project'])*1000,
@@ -68,6 +69,7 @@ class SpecTimingProbe:
             if timer is not None:values.update(timer.spans())
             values['tiled_seed_active']=float(getattr(self.path,'spec_tiled_seed',False))
             values['tile_max_seed_active']=float(getattr(self.path,'spec_tile_max_seed',False))
+            values['tile_max_per_tile']=float(getattr(self.path,'spec_tile_max_per_tile',0))
             count=getattr(self.path,'spec_dense_count',None)
             if count is not None:
                 from lighthead.native.lt_backend.dense_rescue_policy import selected_bucket
@@ -90,9 +92,16 @@ class SpecTimingProbe:
                 for key in ('initial','terminal'):
                     if key in state:
                         values[key+'_candidates_per_row']=float(state[key][:self.m].float().mean().item())
+                cutoff=state.get('threshold')
+                if cutoff is not None:
+                    cutoff=cutoff[:self.m].float()
+                    finite=torch.isfinite(cutoff)
+                    values['seed_bound_valid_rows']=float(finite.sum().item())
+                    values['seed_bound_sum']=float(cutoff[finite].sum().item())
                 for key in ('fused_restore','spec_sparse_union'):
                     flag=state.get(key,False)
                     values[key+'_active']=float(flag.item() if hasattr(flag,'item') else flag)
+        if extra:values.update(extra())
         self.profiler.add(self.role,self.m,self.path.m,values,matched)
 
     def target(self,runner,batch,hidden,result):
@@ -111,7 +120,16 @@ class SpecTimingProbe:
         same=bool(same_counts and (reference.num_sampled<=width).all().item()
                   and torch.equal(out.sampled_token_ids[:,:width][active],
                                   reference.sampled_token_ids[:,:width][active]))
-        self._finish(same,True)
+        def seed_quality():
+            if not self.profiler.seed_quality or self.path.m<64:return {}
+            from .spec_seed_quality import compare
+            try:
+                return compare(self.path,hidden,runner)
+            except (RuntimeError,ValueError) as exc:
+                torch.cuda.synchronize(hidden.device)
+                print(f'[LightHead] spec seed quality Q={self.path.m} unavailable: {exc}',flush=True)
+                return {}
+        self._finish(same,True,seed_quality if same else None)
         if self.profiler.candidate_overlap and same:
             from .candidate_overlap import collect
             state=getattr(self.path,'state',None)
@@ -138,6 +156,7 @@ class SpecTiming:
         self.groups={}
         self.candidate_overlap=os.getenv('LIGHTHEAD_SPEC_CANDIDATE_OVERLAP')=='1'
         self.overlap_groups={}
+        self.seed_quality=os.getenv('LIGHTHEAD_SPEC_SEED_QUALITY')=='1'
 
     def maybe(self,role,m,path):
         if path is None or m<16:return None
@@ -166,8 +185,8 @@ class SpecTiming:
         for name,value in values.items():g['totals'][name]+=value
         # Report cumulative paired means; first sample and every eight.
         n=g['n']
-        if self.candidate_overlap or n==1 or n%8==0 or not matched:
-            means=' '.join(f'{key}={value/n:.1f}' for key,value in g['totals'].items())
+        if self.candidate_overlap or self.seed_quality or n==1 or n%8==0 or not matched:
+            means=' '.join(f'{key}={value/n:.4f}' if key.startswith(('seed_r','seed_bound_')) else f'{key}={value/n:.1f}' for key,value in g['totals'].items())
             print(f'[LightHead] spec timing {role} Q={q} samples={n} mean_M={g["rows"]/n:.1f} mismatches={g["bad"]} {means}',flush=True)
 
 

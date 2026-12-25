@@ -21,6 +21,28 @@ class TileMaxSeedProof(unittest.TestCase):
             survivors=set(seed)|{i for i in range(n) if upper[i]>=cutoff}
             self.assertTrue(set(sorted(range(n),key=lambda i:true[i],reverse=True)[:k])<=survivors)
 
+    def test_repeated_max_matches_tile_topfew_with_ties_and_tail(self):
+        rng=random.Random(128)
+        n,b,s=513,128,5
+        scores=[rng.randrange(-4,5) for _ in range(n)]
+        previous=None
+        for r in (1,2,4):
+            local=[]
+            for start in range(0,n,b):
+                keys=[((scores[i]+5)*b+(b-1-i% b),i)
+                      for i in range(start,min(start+b,n))]
+                expected=sorted(keys,reverse=True)[:r]
+                selected=[]
+                for _ in range(min(r,len(keys))):
+                    winner=max(keys);selected.append(winner);keys.remove(winner)
+                self.assertEqual(selected,expected)
+                local.extend(i for _,i in selected)
+            seed=sorted(local,key=lambda i:(scores[i],-i),reverse=True)[:s]
+            self.assertEqual(len(set(seed)),s)
+            kth=scores[seed[-1]]
+            if previous is not None:self.assertGreaterEqual(kth,previous)
+            previous=kth
+
     def test_bad_hint_can_only_loosen_cutoff(self):
         # All actual best scores in a single tile. The one-max policy
         # deliberately misses the second-best seed, but not the final top-k.

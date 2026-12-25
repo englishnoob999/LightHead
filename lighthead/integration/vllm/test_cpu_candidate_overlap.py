@@ -49,6 +49,17 @@ class CandidateOverlapTests(unittest.TestCase):
         del state['overlap_screen_bad']
         self.assertEqual(collect(state,batch,2,10),{})
 
+    def test_seed_quality_uses_valid_row_denominator(self):
+        log='[LightHead] spec timing target Q=128 samples=8 mean_M=100.0 mismatches=0 seed_r2_valid_rows=90.0 seed_r2_overlap_sum=81.0 seed_r2_gap_sum=9.0 seed_r2_worse_rows=18.0 seed_bound_sum=810.0 seed_bound_valid_rows=90.0'
+        d,md=report(log)
+        row=d['seed_quality'][0]
+        self.assertEqual(row['valid_rows'],720)
+        self.assertEqual(row['overlap'],90.)
+        self.assertEqual(row['raw_kth_gap'],.1)
+        self.assertEqual(row['worse'],20.)
+        self.assertIn('Actual certified seed cutoff',md)
+        self.assertIn('Native full-head raw logit proxy',md)
+
     def test_report_latest_cumulative_and_missing_data(self):
         t=summarize([1,1],[0,1],[2,2],[[1,2],[2,3]],[0,0],10)
         log='\n'.join(['[LightHead] spec timing target Q=128 samples=1 mean_M=120.0 mismatches=0 refine_us=350.0 dense_failed_rows=6.0 dense_computed_rows=8.0 dense_q8_pct=100.0 seed_select_us=83.0 tiled_seed_active=1.0',

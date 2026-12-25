@@ -44,8 +44,33 @@ def report(log):
     targets=[r for r in data['timing'] if r['role']=='target']
     if any('seed_select_us' in r for r in targets):
         md+=['','## Seed stage breakdown (µs)','']
-        md+=table(targets,('Q','Norm','Select','Setup','Gather/projection','Bounds','Finalize','Tiled active','Tile-max active'),
-            ('q','seed_norm_us','seed_select_us','seed_setup_us','seed_project_us','seed_bounds_us','seed_finalize_us','tiled_seed_active','tile_max_seed_active'))
+        md+=table(targets,('Q','Norm','Select','Setup','Gather/projection','Bounds','Finalize','Tiled active','Tile-max active','Per tile'),
+            ('q','seed_norm_us','seed_select_us','seed_setup_us','seed_project_us','seed_bounds_us','seed_finalize_us','tiled_seed_active','tile_max_seed_active','tile_max_per_tile'))
+    bounds=[dict(q=r['q'],per_tile=r.get('tile_max_per_tile',0),
+                 cutoff=r['seed_bound_sum']/r['seed_bound_valid_rows'],
+                 finite_pct=100*r['seed_bound_valid_rows']/r['mean_M'])
+            for r in targets if r.get('seed_bound_valid_rows',0)>0]
+    if bounds:
+        md+=['','## Actual certified seed cutoff (sampled replay)','']
+        md+=table(bounds,('Q','Per tile (0=native)','Mean cutoff','Finite rows %'),
+                  ('q','per_tile','cutoff','finite_pct'))
+        md+=['','Different runs may see different hidden states; use same-state raw proxy below to isolate seed selection quality.']
+    quality=[]
+    for row in targets:
+        for r in (1,2,4):
+            prefix=f'seed_r{r}_'
+            count=row.get(prefix+'valid_rows',0)
+            if count>0:
+                quality.append(dict(q=row['q'],per_tile=r,valid_rows=round(count*row['samples']),
+                    overlap=100*row[prefix+'overlap_sum']/count,
+                    raw_kth_gap=row[prefix+'gap_sum']/count,
+                    worse=100*row[prefix+'worse_rows']/count))
+    data['seed_quality']=quality
+    if quality:
+        md+=['','## Same-state seed quality (Native full-head raw logit proxy)','']
+        md+=table(quality,('Q','Per tile','Valid rows','Seed overlap %','Native kth gap','Worse rows %'),
+            ('q','per_tile','valid_rows','overlap','raw_kth_gap','worse'))
+        md+=['','Positive gap = weaker kth raw logit among hints than full coarse top-S seed IDs. This is not the certified lower endpoint or a timing measurement.']
     if any('dense_failed_rows' in r for r in targets):
         buckets=sorted({int(k[7:-4]) for r in targets for k in r if re.fullmatch(r'dense_q\d+_pct',k)})
         md+=['','## Dense rescue work per sampled replay','']

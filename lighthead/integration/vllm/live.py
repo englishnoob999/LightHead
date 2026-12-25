@@ -619,6 +619,7 @@ def install(runtime_config):
                 if (compatible and m>=64 and w.dtype==torch.float16
                         and os.getenv('LIGHTHEAD_SPEC_TILE_MAX_SEED')=='1'):
                     path_options['spec_tile_max_seed']=True
+                    path_options['spec_tile_max_per_tile']=int(os.getenv('LIGHTHEAD_SPEC_TILE_MAX_PER_TILE','1'))
                 from .spec_sampling import compact_enabled
                 use_compact=bool(compatible and compact_enabled(runner))
                 stoch_direct=os.getenv('LIGHTHEAD_SPEC_STOCH_DIRECT','1')
@@ -789,7 +790,7 @@ def install(runtime_config):
                             break
                         except Exception as exc:
                             if attempt_index+1==len(attempts):raise
-                            print(f'[LightHead] TP1 speculative {role} M={m} optimized route unavailable (compact={attempt.get("spec_compact",False)}, direct={attempt.get("spec_direct",False)}, Q={attempt.get("spec_rescue_q",0)}, buckets={attempt.get("spec_rescue_qs",())}): {exc}; trying fallback',flush=True)
+                            print(f'[LightHead] TP1 speculative {role} M={m} optimized route unavailable (compact={attempt.get("spec_compact",False)}, direct={attempt.get("spec_direct",False)}, Q={attempt.get("spec_rescue_q",0)}, buckets={attempt.get("spec_rescue_qs",())}, tile_max={attempt.get("spec_tile_max_per_tile",1) if attempt.get("spec_tile_max_seed") else 0}): {exc}; trying fallback',flush=True)
                             p=None
                             torch.cuda.synchronize(w.device)
                 except SpecSamplingQualificationError as exc:
@@ -952,7 +953,8 @@ def install(runtime_config):
                 print(f'[LightHead] TP1 speculative target_sampling tiled seed qualified M={tiled_seed_ms}',flush=True)
                 tile_max_ms=[m for m,p in paths.items() if p.spec_tile_max_seed]
                 plugin.LOADED['lighthead_runtime']['speculative_target_sampling_tile_max_seed_shapes']=tile_max_ms
-                print(f'[LightHead] TP1 speculative target_sampling tile-max seed qualified M={tile_max_ms}',flush=True)
+                tile_max_counts={m:paths[m].spec_tile_max_per_tile for m in tile_max_ms}
+                print(f'[LightHead] TP1 speculative target_sampling tile-max seed qualified M={tile_max_ms}; per_tile={tile_max_counts}',flush=True)
                 compact_ms=[m for m,p in paths.items() if p.spec_compact]
                 stoch_direct_ms=[m for m,p in paths.items() if p.spec_direct]
                 meta_runtime=plugin.LOADED['lighthead_runtime']

@@ -10,13 +10,17 @@ except ImportError:
 @unittest.skipUnless(CUDA,'CUDA required')
 class TileMaxSeedGPU(unittest.TestCase):
     def test_graph_replay_tail_ties_invalid_and_clustered(self):
+        for r in (1,2,4):
+            with self.subTest(per_tile=r):self._graph_case(r)
+
+    def _graph_case(self,r):
         from .tile_max_seed import tile_max_seed_ids
-        m,n,k,b=16,4199,32,128
+        m,n,k,b=16,4097,32,128
         y=torch.empty(m,n,device='cuda',dtype=torch.float16).normal_()
         bad=torch.zeros(m,device='cuda',dtype=torch.int32)
         def run():
             bad.zero_()
-            return tile_max_seed_ids(y,k,bad,tile=b)
+            return tile_max_seed_ids(y,k,bad,tile=b,per_tile=r)
         side=torch.cuda.Stream();side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):out=run()
         torch.cuda.current_stream().wait_stream(side);torch.cuda.synchronize()
@@ -28,9 +32,10 @@ class TileMaxSeedGPU(unittest.TestCase):
             # stable descending order of its score across tiles.
             z=torch.nan_to_num(y,nan=-float('inf'),posinf=float('inf'),neginf=-float('inf'))
             z=torch.nn.functional.pad(z,(0,(-n)%b),value=-float('inf')).reshape(m,-1,b)
-            scores,local=z.max(dim=-1)
-            tile=scores.argsort(dim=1,descending=True,stable=True)[:,:k]
-            expected=tile*b+local.gather(1,tile)
+            order=z.argsort(dim=-1,descending=True,stable=True)[:,:,:r]
+            scores=z.gather(-1,order).reshape(m,-1)
+            tokens=(torch.arange(z.shape[1],device=y.device)[None,:,None]*b+order).reshape(m,-1)
+            expected=tokens.gather(1,scores.argsort(dim=1,descending=True,stable=True)[:,:k])
             self.assertTrue(torch.equal(out,expected))
             self.assertTrue(bool(((out>=0)&(out<n)).all()))
             self.assertTrue(torch.equal(bad!=0,(~torch.isfinite(y)).any(1)))
@@ -45,14 +50,23 @@ class TileMaxSeedGPU(unittest.TestCase):
         from .tile_max_seed import tile_max_seed_ids
         y=torch.randn((128,248320),device='cuda',dtype=torch.float16)
         bad=torch.zeros(128,device='cuda',dtype=torch.int32)
-        for k in (1,20,32,48):
-            ids=tile_max_seed_ids(y,k,bad)
-            self.assertFalse(bool(bad.any()))
-            self.assertTrue(bool(((ids>=0)&(ids<y.shape[1])).all()))
-            tiles=(ids//128).sort(dim=1).values
-            self.assertTrue(bool((tiles[:,1:]!=tiles[:,:-1]).all()))
-            tile_max=y.reshape(128,-1,128).amax(-1)
-            self.assertTrue(torch.equal(y.gather(1,ids),tile_max.topk(k,dim=1).values))
+        for r in (1,2,4):
+            tile_top=y.reshape(128,-1,128).topk(r,dim=-1).values.reshape(128,-1)
+            for k in (1,20,32,48):
+                ids=tile_max_seed_ids(y,k,bad,per_tile=r)
+                self.assertFalse(bool(bad.any()))
+                self.assertTrue(bool(((ids>=0)&(ids<y.shape[1])).all()))
+                ordered=ids.sort(dim=1).values
+                self.assertTrue(bool((ordered[:,1:]!=ordered[:,:-1]).all()))
+                self.assertTrue(torch.equal(y.gather(1,ids),tile_top.topk(k,dim=1).values))
+
+    def test_partial_tile_has_fewer_than_four_ids(self):
+        from .tile_max_seed import tile_max_seed_ids
+        y=torch.full((2,129),-float('inf'),device='cuda',dtype=torch.float16)
+        bad=torch.zeros(2,device='cuda',dtype=torch.int32)
+        ids=tile_max_seed_ids(y,5,bad,per_tile=4)
+        self.assertEqual(ids.tolist(),[[0,1,2,3,128]]*2)
+        self.assertEqual(bad.tolist(),[1,1])
 
 
 if __name__=='__main__':unittest.main()

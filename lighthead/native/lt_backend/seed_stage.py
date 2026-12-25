@@ -15,9 +15,9 @@ def select_seed_ids(head,y,m,seed_count,*,selector='native',bad=None):
     if selector=='tiled':
         from .tiled_seed import tiled_seed_ids
         return tiled_seed_ids(y,seed_count,bad)
-    if selector=='tile_max':
+    if selector in ('tile_max','tile_max2','tile_max4'):
         from .tile_max_seed import tile_max_seed_ids
-        return tile_max_seed_ids(y,seed_count,bad)
+        return tile_max_seed_ids(y,seed_count,bad,per_tile={'tile_max':1,'tile_max2':2,'tile_max4':4}[selector])
     if selector!='native':raise ValueError('unknown seed selector')
     # Preserve hierarchical M1 and native 16-bit topk for all other shapes.
     return (select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:]

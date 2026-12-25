@@ -39,7 +39,7 @@ def count_greedy_route(Route,Counts):
 
 
 class DynamicServingPath(DynamicCapacityPath):
-    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_rescue_qs=(),spec_tiled_seed=False,spec_tile_max_seed=False,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False):
+    def __init__(self,head,x,caps,seed_count,policy,layout,p,temp,fp64=False,graph=True,enabled=None,dynamic=True,greedy_logits=False, draft_targets=None, stock_draft_tokens=None, greedy_target=False, row_fallback=False, padding=False, compact_memory=False, skip_padding_rows=False,query_rescue=False,direct_fused=False,greedy_direct=False,greedy_seed_mode="native",spec_sampling=False,spec_rowwise=False,spec_rescue_q=0,spec_rescue_qs=(),spec_tiled_seed=False,spec_tile_max_seed=False,spec_tile_max_per_tile=1,spec_compact=False,spec_direct=False,spec_direct_mode="qualified",spec_timing=False,spec_candidate_rescue=True,draft_rescue_q=0,direct_exact=False,direct_token=False,direct_rescue_caps=(),ordinary_timing=False):
         if not dynamic:raise ValueError("dynamic serving only")
         if getattr(head,'softcap',None) is not None and greedy_logits:
             raise ValueError('softcap speculative path is not qualified')
@@ -78,6 +78,8 @@ class DynamicServingPath(DynamicCapacityPath):
             spec_rescue_qs if self.spec_rowwise else (),m)
         self.spec_tiled_seed=bool(spec_tiled_seed and self.spec_rowwise and x.dtype==torch.float16)
         self.spec_tile_max_seed=bool(spec_tile_max_seed and self.spec_rowwise and x.dtype==torch.float16)
+        self.spec_tile_max_per_tile=int(spec_tile_max_per_tile) if self.spec_tile_max_seed else 0
+        if self.spec_tile_max_seed and self.spec_tile_max_per_tile not in (1,2,4):raise ValueError('invalid tile-max winner count')
         if self.spec_tiled_seed and self.spec_tile_max_seed:raise ValueError('conflicting seed selectors')
         self.spec_compact=bool(spec_compact and self.spec_rowwise)
         self.spec_candidate_rescue=bool(spec_candidate_rescue and self.spec_compact)
@@ -179,7 +181,7 @@ class DynamicServingPath(DynamicCapacityPath):
                 head_events=self.spec_timing.head_events if self.spec_timing else None,
                 candidate_overlap=bool(self.spec_timing and self.spec_timing.candidate_overlap),
                 seed_detail_events=self.spec_timing.seed_events if self.spec_timing else None,
-                seed_selector='tile_max' if self.spec_tile_max_seed else 'tiled' if self.spec_tiled_seed else 'native',
+                seed_selector={1:'tile_max',2:'tile_max2',4:'tile_max4'}[self.spec_tile_max_per_tile] if self.spec_tile_max_seed else 'tiled' if self.spec_tiled_seed else 'native',
                 seed_mode='native' if self.spec_direct and self.spec_direct_mode=='qualified' else None)
             # execute_rowwise_sampling marks successfully completed rows bad
             # to exclude them from later rescue. Preserve the actual screening
