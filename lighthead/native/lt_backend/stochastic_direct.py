@@ -29,7 +29,7 @@ def _plan(Count, Counts, RowBad, Force, Enabled, Flag,
 @tr.jit
 def _finalize(TempKeys,Lower,Upper,Count,Counts,ScreenBad,Force,Enabled,
               Keys,Raw,RowBad,K,Emitted,N:tl.constexpr,S:tl.constexpr,C:tl.constexpr,
-              B:tl.constexpr,TOPK:tl.constexpr,Diag=None):
+              B:tl.constexpr,TOPK:tl.constexpr,Diag=None,PrunedKeys=None,PrunedCount=None,Mask=None):
     row=tl.program_id(0)
     slot=tl.arange(0,B)
     terminal=tl.load(Count+row)
@@ -42,6 +42,7 @@ def _finalize(TempKeys,Lower,Upper,Count,Counts,ScreenBad,Force,Enabled,
         # Reset every replay; never expose uncaptured/stale intervals.
         tl.store(Diag+row*2,0)
         tl.store(Diag+row*2+1,0)
+    if PrunedCount is not None:tl.store(PrunedCount+row,-1)
     if candidate:
         active=slot<count
         key=tl.load(TempKeys+row*C+slot,active,N)
@@ -74,6 +75,25 @@ def _finalize(TempKeys,Lower,Upper,Count,Counts,ScreenBad,Force,Enabled,
             possible=member&(hi>=cutoff)
             valid=complete&enough&(tl.sum((possible&~exact).to(tl.int32),0)==0)
             keep=possible&exact
+            if PrunedCount is not None:
+                # Only rows that cannot use the exact packet need this
+                # refinement. L is the kth largest *certified lower*
+                # endpoint; >= retains all possible top-k and ties.
+                if complete&~valid&(k>0)&(k<=count):
+                    ranked_lower=tl.sort(tl.where(member,lo,-float('inf')),descending=True)
+                    kth_lower=tl.max(tl.where(slot==k-1,ranked_lower,-float('inf')),0)
+                    retained=member&(hi>=kth_lower)
+                    kept=tl.sum(retained.to(tl.int32),0)
+                    if finite(kth_lower)&(kept>=k)&(kept<count):
+                        # Complete/unique list was verified above. Do not
+                        # mutate seed and terminal buffers; downstream sparse
+                        # union consumes this explicit list instead.
+                        remove=member&~retained
+                        tl.store(Mask+row*N+key,False,remove)
+                        dst=tl.cumsum(retained.to(tl.int32),0)-1
+                        tl.store(PrunedKeys+row*C+dst,key,retained)
+                        tl.store(PrunedCount+row,kept)
+                        tl.store(Counts+row,kept)
         else:
             valid=complete&(tl.sum(exact.to(tl.int32),0)==count)
             keep=active&exact
@@ -155,8 +175,15 @@ def direct_pack(path,state,if_body,keys,raw,row_bad,cap,*,emitted_count=None,top
         # The captured graph owns these compact arrays. Keep references
         # until the untimed host-side report reads them after replay.
         path.spec_interval_diagnostic=(temp,lower,upper,diag)
+    prune=bool(topk and getattr(path,'spec_prune_native_union',False))
+    pruned_keys=torch.empty_like(keys) if prune else None
+    pruned_count=torch.empty_like(row_bad) if prune else None
+    if prune:
+        state['pruned_union_keys']=pruned_keys
+        state['pruned_union_count']=pruned_count
     _finalize[(m,)](temp,lower,upper,state['terminal'],state['counts'],
         state['bad'],path.force,enabled,keys,raw,row_bad,
         k if topk else row_bad,emitted_count if topk else row_bad,
-        n,s,cap,tr.next_power_of_2(cap),topk,Diag=diag,num_warps=4)
+        n,s,cap,tr.next_power_of_2(cap),topk,Diag=diag,PrunedKeys=pruned_keys,
+        PrunedCount=pruned_count,Mask=state['mask'] if prune else None,num_warps=4)
     return row_bad

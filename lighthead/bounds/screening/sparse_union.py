@@ -37,7 +37,7 @@ def select_spec(path,state):
 def _union(Seed,Terminal,Count,Mask,Seen,Ids,Total,Bad,
            M:tl.constexpr,N:tl.constexpr,S:tl.constexpr,CAP:tl.constexpr,
            B:tl.constexpr,CTAS:tl.constexpr,ActualM=None,Rows=None,
-           GROUP:tl.constexpr=None):
+           GROUP:tl.constexpr=None,Pruned=None,PrunedCount=None,PC:tl.constexpr=0):
     row=tl.program_id(1);pid=tl.program_id(0)
     active=True if ActualM is None else row<tl.load(ActualM)
     if Rows is not None:
@@ -51,13 +51,24 @@ def _union(Seed,Terminal,Count,Mask,Seen,Ids,Total,Bad,
         count_ok=(raw>=0)&(raw<=N-S)
         if ~count_ok:tl.atomic_or(Bad,1,sem='relaxed')
         count=tl.where(count_ok,raw,0)
-        for start in range(pid*B,S+count,CTAS*B):
+        total=S+count
+        use_pruned=tl.full((),False,tl.int1)
+        if PrunedCount is not None:
+            pc=tl.load(PrunedCount+row)
+            use_pruned=pc>=0
+            pc_ok=(pc>0)&(pc<=PC)&(pc<=total)
+            if use_pruned&~pc_ok:tl.atomic_or(Bad,1,sem='relaxed')
+            total=tl.where(use_pruned,tl.where(pc_ok,pc,0),total)
+        for start in range(pid*B,total,CTAS*B):
             j=start+tl.arange(0,B)
-            live=j<S+count
+            live=j<total
             seed=j<S
-            a=tl.load(Seed+row*S+j,live&seed,-1).to(tl.int64)
-            b=tl.load(Terminal+row*N+j-S,live&~seed,-1).to(tl.int64)
+            a=tl.load(Seed+row*S+j,live&seed&~use_pruned,-1).to(tl.int64)
+            b=tl.load(Terminal+row*N+j-S,live&~seed&~use_pruned,-1).to(tl.int64)
             key=tl.where(seed,a,b)
+            if PrunedCount is not None:
+                p=tl.load(Pruned+row*PC+j,live&use_pruned,-1).to(tl.int64)
+                key=tl.where(use_pruned,p,key)
             valid=live&(key>=0)&(key<N)
             keep=valid&tl.load(Mask+row*N+key,valid,False)
             if tl.sum((live&~keep).to(tl.int32),0)>0:
@@ -82,5 +93,8 @@ def compact(state,ids,count,bad,n,m,cap,actual_m=None,rows=None,*,group=None):
     seen=torch.zeros(tr.cdiv(n,32),device=ids.device,dtype=torch.int32)
     s=state['seed'].shape[1]
     ctas=4
+    pruned=state.get('pruned_union_keys')
+    pruned_count=state.get('pruned_union_count')
     _union[(ctas,m)](state['seed'],state['terminal_ids'],state['terminal'],
-        state['mask'],seen,ids,count,bad,m,n,s,cap,64,ctas,actual_m,rows,group,num_warps=2)
+        state['mask'],seen,ids,count,bad,m,n,s,cap,64,ctas,actual_m,rows,group,
+        Pruned=pruned,PrunedCount=pruned_count,PC=pruned.shape[1] if pruned is not None else 0,num_warps=2)

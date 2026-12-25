@@ -69,6 +69,8 @@ def parser():
                    help="Experimental one FP16 maximum per vocabulary tile (TP1 speculative M>=64)")
     p.add_argument("--spec-tile-max-per-tile",type=int,choices=(1,2,4),default=1,
                    help="Retain 1, 2 or 4 tile maxima via repeated reductions")
+    p.add_argument("--spec-prune-native-union",action="store_true",
+                   help="Experimental exact-direct kth lower bound prunes Native union candidates")
     p.add_argument("--spec-uncertain-candidates",action="store_true",
                    help="Untimed TP1 exact-direct interval rescue opportunity diagnostic")
     p.add_argument("--spec-seed-quality",action="store_true",
@@ -156,6 +158,8 @@ def validate(a):
         raise ValueError("--spec-tile-max-seed requires FP16 TP1 EAGLE3 and excludes --spec-tiled-seed")
     if a.spec_tile_max_per_tile!=1 and not a.spec_tile_max_seed:
         raise ValueError("--spec-tile-max-per-tile requires --spec-tile-max-seed")
+    if a.spec_prune_native_union and (a.tp!=1 or not a.draft_model or a.dtype!="half"):
+        raise ValueError("--spec-prune-native-union requires FP16 TP1 EAGLE3")
     if a.spec_uncertain_candidates and (not a.spec_timing or a.tp!=1 or a.dtype!="half"):
         raise ValueError("--spec-uncertain-candidates requires FP16 TP1 standalone --spec-timing")
     if a.spec_seed_quality and (not a.spec_timing or a.tp!=1 or a.dtype!="half"):
@@ -256,6 +260,7 @@ def server_env(a, mode, witness_dir=None, base=None):
             else:env.update(LIGHTHEAD_TP2_SERVING_DIAGNOSTICS="1",LIGHTHEAD_TP2_DEVICE_COVERAGE="1")
         if a.draft_model:
             if a.spec_tiled_seed:env["LIGHTHEAD_SPEC_TILED_SEED"]="1"
+            if a.spec_prune_native_union:env["LIGHTHEAD_SPEC_PRUNE_NATIVE_UNION"]="1"
             if a.spec_tile_max_seed:env.update(LIGHTHEAD_SPEC_TILE_MAX_SEED="1",LIGHTHEAD_SPEC_TILE_MAX_PER_TILE=str(a.spec_tile_max_per_tile))
             if a.spec_multi_dense_rescue:env["LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE"]="1"
             env["LIGHTHEAD_SPEC_SPARSE_UNION"]="1" if a.spec_sparse_union else "0"

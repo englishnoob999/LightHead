@@ -620,6 +620,8 @@ def install(runtime_config):
                         and os.getenv('LIGHTHEAD_SPEC_TILE_MAX_SEED')=='1'):
                     path_options['spec_tile_max_seed']=True
                     path_options['spec_tile_max_per_tile']=int(os.getenv('LIGHTHEAD_SPEC_TILE_MAX_PER_TILE','1'))
+                if compatible and m>=64 and w.dtype==torch.float16 and os.getenv('LIGHTHEAD_SPEC_PRUNE_NATIVE_UNION')=='1':
+                    path_options['spec_prune_native_union']=True
                 from .spec_sampling import compact_enabled
                 use_compact=bool(compatible and compact_enabled(runner))
                 stoch_direct=os.getenv('LIGHTHEAD_SPEC_STOCH_DIRECT','1')
@@ -778,7 +780,13 @@ def install(runtime_config):
                             # AND its original direct mode before other ablations.
                             if path_options.get('spec_direct') and path_options.get('spec_direct_mode')=='qualified':
                                 attempts.append(dict(attempts[-1],spec_direct_mode='exact'))
-                            attempts.append(dict(path_options,spec_tiled_seed=False,spec_tile_max_seed=False))
+                                if path_options.get('spec_prune_native_union'):
+                                    attempts.append(dict(attempts[-1],spec_prune_native_union=False))
+                            elif path_options.get('spec_prune_native_union'):
+                                attempts.append(dict(attempts[-1],spec_prune_native_union=False))
+                            attempts.append(dict(path_options,spec_tiled_seed=False,spec_tile_max_seed=False,spec_prune_native_union=False))
+                        elif path_options.get('spec_prune_native_union'):
+                            attempts.append(dict(attempts[-1],spec_prune_native_union=False))
                         if path_options.get('spec_rescue_qs'):
                             # Retry the identical legacy path first, before
                             # disabling unrelated compact/direct optimizations.
@@ -801,7 +809,7 @@ def install(runtime_config):
                             break
                         except Exception as exc:
                             if attempt_index+1==len(attempts):raise
-                            print(f'[LightHead] TP1 speculative {role} M={m} optimized route unavailable (compact={attempt.get("spec_compact",False)}, direct={attempt.get("spec_direct",False)}, direct_mode={attempt.get("spec_direct_mode","qualified")}, Q={attempt.get("spec_rescue_q",0)}, buckets={attempt.get("spec_rescue_qs",())}, tile_max={attempt.get("spec_tile_max_per_tile",1) if attempt.get("spec_tile_max_seed") else 0}): {exc}; trying fallback',flush=True)
+                            print(f'[LightHead] TP1 speculative {role} M={m} optimized route unavailable (compact={attempt.get("spec_compact",False)}, direct={attempt.get("spec_direct",False)}, direct_mode={attempt.get("spec_direct_mode","qualified")}, Q={attempt.get("spec_rescue_q",0)}, buckets={attempt.get("spec_rescue_qs",())}, tile_max={attempt.get("spec_tile_max_per_tile",1) if attempt.get("spec_tile_max_seed") else 0}, prune_union={attempt.get("spec_prune_native_union",False)}): {exc}; trying fallback',flush=True)
                             p=None
                             torch.cuda.synchronize(w.device)
                 except SpecSamplingQualificationError as exc:
@@ -964,6 +972,9 @@ def install(runtime_config):
                 print(f'[LightHead] TP1 speculative target_sampling tiled seed qualified M={tiled_seed_ms}',flush=True)
                 tile_max_ms=[m for m,p in paths.items() if p.spec_tile_max_seed]
                 plugin.LOADED['lighthead_runtime']['speculative_target_sampling_tile_max_seed_shapes']=tile_max_ms
+                prune_union_ms=[m for m,p in paths.items() if p.spec_prune_native_union]
+                plugin.LOADED['lighthead_runtime']['speculative_target_sampling_pruned_union_shapes']=prune_union_ms
+                print(f'[LightHead] TP1 speculative target_sampling pruned Native union qualified M={prune_union_ms}',flush=True)
                 tile_max_counts={m:paths[m].spec_tile_max_per_tile for m in tile_max_ms}
                 tile_max_direct={m:paths[m].spec_direct_mode if paths[m].spec_direct else 'off' for m in tile_max_ms}
                 print(f'[LightHead] TP1 speculative target_sampling tile-max seed qualified M={tile_max_ms}; per_tile={tile_max_counts}; direct={tile_max_direct}',flush=True)

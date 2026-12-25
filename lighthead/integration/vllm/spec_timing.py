@@ -71,6 +71,9 @@ class SpecTimingProbe:
             values['tiled_seed_active']=float(getattr(self.path,'spec_tiled_seed',False))
             values['tile_max_seed_active']=float(getattr(self.path,'spec_tile_max_seed',False))
             values['tile_max_per_tile']=float(getattr(self.path,'spec_tile_max_per_tile',0))
+            values['pruned_union_active']=float(getattr(self.path,'spec_prune_native_union',False))
+            union=getattr(self.path,'spec_initial_union_count',None)
+            if union is not None:values['native_initial_union_ids']=float(union.item())
             count=getattr(self.path,'spec_dense_count',None)
             if count is not None:
                 from lighthead.native.lt_backend.dense_rescue_policy import selected_bucket
@@ -93,6 +96,12 @@ class SpecTimingProbe:
                 for key in ('initial','terminal'):
                     if key in state:
                         values[key+'_candidates_per_row']=float(state[key][:self.m].float().mean().item())
+                pruned=state.get('pruned_union_count')
+                if pruned is not None:
+                    pruned=pruned[:self.m];active=pruned>=0
+                    original=state['terminal'][:self.m]+self.path.seed_count
+                    values['native_pruned_rows']=float(active.sum().item())
+                    values['native_removed_candidates']=float((original[active]-pruned[active]).sum().item())
                 cutoff=state.get('threshold')
                 if cutoff is not None:
                     cutoff=cutoff[:self.m].float()

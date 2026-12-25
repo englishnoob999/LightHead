@@ -163,6 +163,12 @@ class ServerBenchmarkTests(unittest.TestCase):
             a.spec_timing=False
             with self.assertRaises(ValueError):b.validate(a)
             a.spec_uncertain_candidates=False
+            a.spec_prune_native_union=True
+            b.validate(a)
+            lh=b.server_env(a,'lighthead',base={})
+            self.assertEqual(lh['LIGHTHEAD_SPEC_PRUNE_NATIVE_UNION'],'1')
+            self.assertNotIn('LIGHTHEAD_SPEC_PRUNE_NATIVE_UNION',b.server_env(a,'stock',base=lh))
+            a.spec_prune_native_union=False
             self.assertNotIn('LIGHTHEAD_SPEC_TILE_MAX_SEED',b.server_env(a,'stock',base=lh))
             a.spec_tiled_seed=True
             with self.assertRaises(ValueError):b.validate(a)

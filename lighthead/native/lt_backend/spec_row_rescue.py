@@ -254,6 +254,7 @@ def execute_rowwise_sampling(path,if_body,state):
             done.logical_or_(path.spec_good)
 
     compact(row_bad,0)
+    if timing:path.spec_initial_union_count=count.clone()
     path.packed_ids,path.packed_count=ids,count
     run_grouped_native_rescue(path,state,row_bad,count,union_bad,if_body,
                               compact,rescore,path.active_caps,account_capacity=True)

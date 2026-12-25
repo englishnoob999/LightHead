@@ -71,6 +71,10 @@ def report(log):
         md+=table(quality,('Q','Per tile','Valid rows','Seed overlap %','Native kth gap','Worse rows %'),
             ('q','per_tile','valid_rows','overlap','raw_kth_gap','worse'))
         md+=['','Positive gap = weaker kth raw logit among hints than full coarse top-S seed IDs. This is not the certified lower endpoint or a timing measurement.']
+    if any('native_initial_union_ids' in r for r in targets):
+        md+=['','## Native union pruning (mean per sampled replay)','']
+        md+=table(targets,('Q','Pruning active','Pruned rows','Removed row candidates','Initial union distinct IDs'),
+            ('q','pruned_union_active','native_pruned_rows','native_removed_candidates','native_initial_union_ids'))
     uncertainty=[]
     for row in targets:
         if 'unc_rows' not in row:continue
