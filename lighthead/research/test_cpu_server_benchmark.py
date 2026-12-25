@@ -125,6 +125,32 @@ class ServerBenchmarkTests(unittest.TestCase):
             cc=b.client_command(a,32)
             self.assertEqual(cc[cc.index('--num-prompts')+1],'128')
 
+    def test_device_fallback_opt_in_and_replay_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d)
+            self.assertFalse(a.tp2_device_fallback)
+            a.tp2_device_fallback=True
+            with self.assertRaisesRegex(ValueError,"ordinary FP16 TP2"):b.validate(a)
+            a.tp=2;a.devices='0,1'
+            b.validate(a)
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_DEVICE_FALLBACK'],'1')
+            self.assertNotIn('LIGHTHEAD_TP2_DEVICE_FALLBACK',b.server_env(a,'stock',base={'LIGHTHEAD_TP2_DEVICE_FALLBACK':'1'}))
+            a.tp2_serving_profile=True
+            with self.assertRaisesRegex(ValueError,"ordinary FP16 TP2"):b.validate(a)
+            log="""[LightHead] TP2 device fallback rank=0 ready M=[1, 8, 32] extra_allocated_bytes=100
+[LightHead] TP2 device fallback rank=1 ready M=[1, 8, 32] extra_allocated_bytes=200
+[LightHead] TP2 device fallback replay M=32 Q=32; no CPU decision readback steps=1/2 rows=32/64
+[LightHead] TP2 device fallback replay M=8 Q=8; no CPU decision readback steps=128/130 rows=2048/2080
+[LightHead] TP2 device shadow steps=128 rows=2048 fallback_steps=3 fallback_rows=32 forced_steps=2
+"""
+            e=b.device_fallback_evidence(log)
+            self.assertEqual(e['ready_shapes'],[1,8,32])
+            self.assertEqual(e['replayed_steps'],128)
+            self.assertEqual(e['total_steps'],130)
+            self.assertEqual(e['shadow_fallback_rows'],32)
+            self.assertEqual(e['shadow_forced_steps'],2)
+            self.assertFalse(b.device_fallback_evidence(log.splitlines()[0])['replay'])
+
     def test_scheduler_and_readback_ablations(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d);a.tp=2;a.devices='0,1'

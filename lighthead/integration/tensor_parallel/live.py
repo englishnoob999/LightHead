@@ -44,7 +44,7 @@ def install(runtime_config):
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
-    from lighthead.sampling.policy import Policy,allowed,fixed_mixed_prefill_enabled,resolve_sampling_rows
+    from lighthead.sampling.policy import Policy,allowed,fixed_mixed_prefill_enabled,resolve_sampling_rows,MIXED_SCHEDULE
     from lighthead.sampling.sampler import check_native
     from lighthead.core.compact.graph import qualify_temperature
     from lighthead.data.checkpoint_tools.capture import digest
@@ -86,6 +86,7 @@ def install(runtime_config):
         (serving_timing or serving_shadow or os.getenv('LIGHTHEAD_TP2_SERVING_DIAGNOSTICS')=='1'))
     profile=bool(cfg.get('profile',False)) or serving_timing
     query_fallback=bool(cfg.get('tp2_query_fallback',False))
+    device_fallback_requested=bool(dynamic and query_fallback and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_DEVICE_FALLBACK')=='1')
     skip_padding_rows=bool(pad_m and query_fallback and cfg.get('skip_padding_rows',True))
     seed_mode=cfg.get('tp2_seed_mode','native')
     from lighthead.integration.defaults import tp2_query_defaults
@@ -235,7 +236,11 @@ def install(runtime_config):
             # the timed decode path; no rank-specific native sampler is used.
             import hashlib,triton
             props=torch.cuda.get_device_properties(w.device)
-            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,speculative_k=spec_k,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],mixed_prefill=mixed_prefill,padding=pad_m,skip_padding_rows=skip_padding_rows,query_fallback=query_fallback,query_mode=query_mode,seed_mode=seed_mode,query_shadow=query_shadow,dtype=str(w.dtype),softcap=softcap.cap if softcap is not None else None,variant=cfg['variant'])
+            contract=dict(name=props.name,cc=[props.major,props.minor],sms=props.multi_processor_count,torch=str(torch.__version__),cuda=torch.version.cuda,triton=triton.__version__,sampler=opt,speculative_k=spec_k,ms=ms,fp64=bool(self.sampler.use_fp64_gumbel),strategy=cfg['strategy'],mixed_prefill=mixed_prefill,padding=pad_m,skip_padding_rows=skip_padding_rows,query_fallback=query_fallback,query_mode=query_mode,seed_mode=seed_mode,query_shadow=query_shadow,device_fallback_requested=device_fallback_requested,device_admission_contract=(
+                dict(sampler_type=class_name(self.sampler),processors=[type(t).__name__ for t in self.sampler.logits_processors],
+                     flashinfer=bool(self.sampler.use_flashinfer),xpu=bool(self.sampler.use_xpu_sampler),
+                     compute_nans=bool(self.sampler.compute_nans),return_sampling_mask=bool(self.sampler.return_sampling_mask))
+                if device_fallback_requested else None),dtype=str(w.dtype),softcap=softcap.cap if softcap is not None else None,variant=cfg['variant'])
             signature=hashlib.sha256(json.dumps(contract,sort_keys=True).encode()).digest()
             local=torch.tensor(list(signature),device=w.device,dtype=torch.uint8)
             peers=[torch.empty_like(local) for _ in range(2)]
@@ -544,11 +549,30 @@ def install(runtime_config):
             return result
         # Exhaustive binary16 order check on the full global sampler width.
         temp_cases=qualify_temperature(opt['temperature'],n,w.device,dtype=w.dtype)
+        dispatch=dispatch_shapes(paths,padding=pad_m)
+        device_fallbacks={}
+        if device_fallback_requested:
+            # Initial opt-in only: ordinary unmodified FP16 logits and the
+            # installed non-FlashInfer native sampler. Unsupported models
+            # retain the existing synchronizing path.
+            compatible_device=(w.dtype==torch.float16 and softcap is None and n==tp*stride
+                               and tp==2 and not self.sampler.use_flashinfer and not self.sampler.use_xpu_sampler)
+            if agree(compatible_device,w.device)==tp:
+                from .device_fallback import build_device_fallbacks
+                device_fallbacks=build_device_fallbacks(w,rank,get_tp_group().device_group,
+                    dispatch,state['collective_graphs'],self.model_state.compute_sample_logits,agree)
+            else:print(f'[LightHead] TP2 device fallback rank={rank} unavailable: requires ordinary FP16 no-softcap native sampler',flush=True)
         torch.cuda.synchronize(w.device);extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
         if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra
-        state.update(paths=paths,samplers=samplers,shapes=shapes,stock=stock,head=h,lib=lib,n=n,s=s,softcap=softcap,dispatch=dispatch_shapes(paths,padding=pad_m))
+        state.update(paths=paths,samplers=samplers,shapes=shapes,stock=stock,head=h,lib=lib,n=n,s=s,softcap=softcap,dispatch=dispatch,device_fallbacks=device_fallbacks)
+        state['meta']['device_fallback_m']=sorted(device_fallbacks)
+        state['device_event']=torch.cuda.Event() if device_fallbacks else None
+        state['device_last_stream']=None
+        if device_fallbacks:
+            state['device_policy']=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=True,allow_mixed=True,max_k=cfg['seed_count'],positive_temp_only=True)
+            state['device_schedule']=0
         state['meta']['dispatch_m']={str(m):b for m,b in state['dispatch'].items()}
-        state['meta'].update(ready=True,local_n=s,padded_n=padded,hidden_size=h.d,coarse_hidden_size=getattr(h,'coarse_d',h.d),additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,temperature_cases=temp_cases,profiler_qualification=False,isolated_qualification=True,caps={str(m):p.cap for m,p in paths.items()},tuned_configs=configs,strategy=cfg.get('strategy'),packet_caps={str(m):p.packet_cap for m,p in paths.items()},packet_bytes={str(m):16*m*(p.packet_cap+4) for m,p in paths.items()},sync_contract=state.get('sync_contract'),normal_collectives=2 if global_threshold else 1,normal_host_decisions=1);
+        state['meta'].update(ready=True,local_n=s,padded_n=padded,hidden_size=h.d,coarse_hidden_size=getattr(h,'coarse_d',h.d),additional_bytes=extra,additional_allocated_bytes=torch.cuda.memory_allocated(w.device)-before,additional_reserved_bytes=torch.cuda.memory_reserved(w.device)-reserved,shared_workspace=scratch is not None,shared_workspace_bytes=scratch.bytes if scratch is not None else 0,temperature_cases=temp_cases,profiler_qualification=False,isolated_qualification=True,caps={str(m):p.cap for m,p in paths.items()},tuned_configs=configs,strategy=cfg.get('strategy'),packet_caps={str(m):p.packet_cap for m,p in paths.items()},packet_bytes={str(m):16*m*(p.packet_cap+4) for m,p in paths.items()},sync_contract=state.get('sync_contract'),normal_collectives=2 if global_threshold else 1,normal_host_decisions=1,device_fallback_host_decisions=0 if device_fallbacks else None);
         state['meta'].update(dtype=str(w.dtype),softcap=softcap.cap if softcap is not None else None)
         state['meta']['tp2_query_fallback']=query_fallback
         if query_fallback:
@@ -565,15 +589,49 @@ def install(runtime_config):
         if startup_diag is not None and self is state['runner']:
             startup_diag.model_execute_calls+=1
         state['m']=state['policy'].update(a[0] if a else kw['scheduler_output']) if (not dynamic or profile) and self is state['runner'] and (mode!='stock' or profile) else 0
+        if self is state['runner'] and state.get('device_policy') is not None:
+            # SchedulerOutput is replicated across TP workers. Request
+            # admission never depends on a rank-local GPU predicate.
+            state['device_schedule']=state['device_policy'].update(a[0] if a else kw['scheduler_output'])
         try:return old_execute(self,*a,**kw)
-        except BaseException:state['m']=0;raise
+        except BaseException:state['m']=0;state['device_schedule']=0;raise
     def serving_report(m):
         from .serving_diagnostics import report
         report(state,m,timing=serving_timing)
+    def make_sampler_result(s,ib,token):
+        num_sampled,num_rejected=get_num_sampled_and_rejected(ib.seq_lens.new_ones(ib.num_reqs),ib.seq_lens,ib.cu_num_logits,ib.idx_mapping,s.req_states.prefill_len.gpu)
+        result=SamplerOutput(sampled_token_ids=token.view(-1,1),logprobs_tensors=None,num_nans=None,num_sampled=num_sampled,num_rejected=num_rejected,sampling_mask_tensors=None)
+        return result,num_sampled,num_rejected
+    def shadow_sample(self,s,x,args,token,m):
+        # Compare the same selected hidden rows and actual request
+        # metadata against the installed native sampler on both ranks.
+        # No fixed-reference sampler or offline diagnostics override.
+        ref=self.model_state.compute_sample_logits(x)
+        ref_token,_=old_sample(s,ref.clone(),*args,return_logprobs=False)
+        actual=token.reshape(-1).long();native_token=ref_token.reshape(-1).long()
+        vote=torch.stack((actual,native_token))
+        peers=[torch.empty_like(vote) for _ in range(2)]
+        dist.all_gather(peers,vote,group=get_tp_group().device_group)
+        a,b=peers
+        ref_bad=a[1]!=b[1];actual_bad=a[0]!=b[0]
+        diff=(a[0]!=a[1])|(b[0]!=b[1])|ref_bad|actual_bad
+        mismatch,ref_rank_bad,actual_rank_bad=torch.stack((diff.sum(),ref_bad.sum(),actual_bad.sum())).tolist()
+        for key,value in (('serving_shadow_checked_rows',m),('serving_shadow_mismatch_rows',mismatch),
+                          ('serving_shadow_ref_rank_bad',ref_rank_bad),('serving_shadow_actual_rank_bad',actual_rank_bad)):
+            state['counts'][key]+=value
+        state['counts']['serving_shadow_steps']+=1
+        c=state['counts']
+        if state['rank']==0 and (c['serving_shadow_steps']==1 or c['serving_shadow_steps']%32==0 or mismatch):
+            print(f'[LightHead] TP2 serving shadow checked={c["serving_shadow_checked_rows"]} '
+                  f'mismatch={c["serving_shadow_mismatch_rows"]} '
+                  f'ref_rank_bad={c["serving_shadow_ref_rank_bad"]} actual_rank_bad={c["serving_shadow_actual_rank_bad"]}',flush=True)
+        if mismatch:token=ref_token
+        return token
     @functools.wraps(old_runner)
     @torch.inference_mode()
     def runner(self,hidden_states,input_batch,grammar_output):
         m=state['m'];state['m']=0;ib=input_batch
+        device_schedule=state.pop('device_schedule',0)
         if self is not state['runner'] or state.get('disabled') or torch.cuda.is_current_stream_capturing():return old_runner(self,hidden_states,ib,grammar_output)
         if mode=='stock':
             if profile and m in ms:
@@ -627,6 +685,16 @@ def install(runtime_config):
             return old_runner(self,hidden_states,ib,grammar_output)
         if cfg.get('speculative_runtime'):
             return old_runner(self,hidden_states,ib,grammar_output)
+        # Unwaited graph outputs live in static buffers. CPU may queue
+        # the next step immediately, so keep all graph/scratch reuse
+        # stream-ordered even if vLLM changes its active stream.
+        if state.get('device_last_stream') is not None:
+            stream=torch.cuda.current_stream(hidden_states.device)
+            if stream!=state['device_last_stream']:
+                stream.wait_event(state['device_event'])
+        if device_fallback_requested:
+            state['counts']['device_total_steps']+=1
+            state['counts']['device_total_rows']+=m
         if serving_diag:
             state['counts'][f'serving_seen_m{m}']+=1
         bucket=state['dispatch'].get(m);p=state['paths'].get(bucket);h=hidden_states;s=self.sampler
@@ -637,12 +705,63 @@ def install(runtime_config):
             if serving_diag:serving_report(m)
             return old_runner(self,h,ib,grammar_output)
         inds=ib.logits_indices;mapping=ib.expanded_idx_mapping;seeds=s.sampling_states.seeds.gpu;positions=ib.positions
-        eligible=(p is not None and bool(s.use_fp64_gumbel)==state['samplers'][bucket].fp64 and allowed(s,ib,grammar_output,self,opt,mod.Sampler,m,(p.seed_count if query_fallback else p.cap) if dynamic else None) and h.ndim==2 and h.shape[-1]==p.d and h.dtype==p.x.dtype and h.device==p.x.device and inds.numel()==m and mapping.numel()==m and h.is_contiguous() and all(z.ndim==1 and z.is_contiguous() and z.device==h.device and z.dtype in (torch.int32,torch.int64) for z in (inds,mapping,seeds,positions)))
+        # Admission depends on vLLM's replicated scheduler/request metadata,
+        # never GPU predicate values or rank-local tensor addresses.
+        common_admitted=(p is not None and bool(s.use_fp64_gumbel)==state['samplers'][bucket].fp64 and
+            allowed(s,ib,grammar_output,self,opt,mod.Sampler,m,(p.seed_count if query_fallback else p.cap) if dynamic else None))
+        local_layout=(p is not None and h.ndim==2 and h.shape[-1]==p.d and h.dtype==p.x.dtype and h.device==p.x.device and inds.numel()==m and mapping.numel()==m and h.is_contiguous() and all(z.ndim==1 and z.is_contiguous() and z.device==h.device and z.dtype in (torch.int32,torch.int64) for z in (inds,mapping,seeds,positions)))
+        eligible=common_admitted and local_layout
         from .sync_wire import payload
         # Replicated TP scheduling selects the same graph even when one rank
         # is locally ineligible. Its packet then asks both ranks to bypass.
         selected=select_graph(m,state['collective_graphs'],state['dispatch'])
         collective=state['collective_graphs'][selected]
+        # In the opt-in device route, both ranks choose the common actual-M
+        # graph using replicated CPU sampler metadata. No local GPU result
+        # controls collective ordering. The original path remains available
+        # for unsupported request processors, shapes, or greedy requests.
+        device_path=state.get('device_fallbacks',{}).get(m)
+        device_admitted=(device_path is not None and device_schedule in (m,MIXED_SCHEDULE)
+            and m>0 and ib.num_reqs==m and not ib.num_draft_tokens
+            and grammar_output is None and len(ib.idx_mapping_np)==m and not serving_timing)
+        if device_admitted:
+            # All rank-local checks are assertions, not independent mode
+            # selections: an invariant violation aborts instead of having
+            # one rank enqueue Native NCCL while the other returns a token.
+            if not eligible:
+                raise RuntimeError('TP2 device fallback: replicated request violated the qualified sampler/layout contract')
+            collective.replay(True,h,inds,seeds,mapping,positions,states=s.sampling_states,wait=False)
+            c=state['counts']
+            # Untimed real-hidden-state test of the late Native GPU branch,
+            # even when the normal run happens not to need a fallback.
+            forced_shadow=serving_shadow and c['device_replay_steps']%32==0
+            if forced_shadow:collective.readback[1:2].fill_(4)
+            device_path.replay()
+            token=collective.sampler.token[:m].clone()
+            c['device_replay_steps']+=1;c['device_replay_rows']+=m
+            if state['rank']==0 and (c['device_replay_steps']==1 or c['device_replay_steps']%128==0):
+                print(f'[LightHead] TP2 device fallback replay M={m} Q={selected}; no CPU decision readback steps={c["device_replay_steps"]}/{c["device_total_steps"]} rows={c["device_replay_rows"]}/{c["device_total_rows"]}',flush=True)
+            if serving_shadow:
+                # Diagnostic-only readback; validate the actual final output
+                # whether the GPU used the primary or replicated Native path.
+                ready,route=collective.readback[:2].tolist()
+                c['device_shadow_fallback_steps']+=int(not ready or route!=0)
+                c['device_shadow_fallback_rows']+=m*int(not ready or route!=0)
+                c['device_shadow_forced_steps']+=int(forced_shadow)
+                pos=positions[inds]
+                args=(ib.expanded_idx_mapping,ib.idx_mapping,ib.idx_mapping_np,pos,ib.input_ids[inds],ib.expanded_local_pos,ib.seq_lens_cpu_upper_bound.numpy())
+                token=shadow_sample(self,s,hidden_states[inds],args,token,m)
+                if state['rank']==0 and (c['device_replay_steps']==1 or c['device_replay_steps']%32==0):
+                    print(f'[LightHead] TP2 device shadow steps={c["device_replay_steps"]} rows={c["device_replay_rows"]} fallback_steps={c["device_shadow_fallback_steps"]} fallback_rows={c["device_shadow_fallback_rows"]} forced_steps={c["device_shadow_forced_steps"]}',flush=True)
+            result=make_sampler_result(s,ib,token)
+            stream=torch.cuda.current_stream(hidden_states.device)
+            state['device_event'].record(stream)
+            state['device_last_stream']=stream
+            return result
+        if device_fallback_requested:
+            key=f'device_host_steps_m{m}';state['counts'][key]+=1
+            if state['rank']==0 and state['counts'][key]==1:
+                print(f'[LightHead] TP2 device fallback host path M={m} qualified={device_path is not None} schedule={device_schedule} requests={ib.num_reqs} grammar={grammar_output is not None}',flush=True)
         ready,route,local_sparse,union=collective.replay(eligible,h,inds,seeds,mapping,positions,states=s.sampling_states if dynamic else None)
         if profile and mode=='speed' and ready:
             from .profiling import add_sample
@@ -661,6 +780,10 @@ def install(runtime_config):
             if not eligible:raise RuntimeError('disabled rank cannot receive ready graph header')
             p=collective.path;sampler=collective.sampler;x=p.x[:m]
             gathered_sync=collective.packet_for_audit() if query_shadow else None;token=sampler.token[:m].clone()
+            if state.get('device_event') is not None:
+                stream=torch.cuda.current_stream(hidden_states.device)
+                state['device_event'].record(stream)
+                state['device_last_stream']=stream
         state['counts']['host_decisions']+=1
         if not ready:
             state['counts']['bypass']+=1;state['counts'][f'bypass_m{m}']+=1
@@ -770,34 +893,10 @@ def install(runtime_config):
             audit=audit_packet(ref,raw_packet,sampler.keys[:m],opt['k'],p.packet_cap,state['rank'],audit_state,get_tp_group().device_group,raw_ref=raw_ref,softcap=softcap)
             merge_stats(stats,audit)
         if serving_shadow and not fallback:
-            # Compare the same selected hidden rows and actual request
-            # metadata against the installed native sampler on both ranks.
-            # No fixed-reference sampler or offline diagnostics override.
-            ref=self.model_state.compute_sample_logits(x)
-            ref_token,_=old_sample(s,ref.clone(),*args,return_logprobs=False)
-            actual=token.reshape(-1).long();native_token=ref_token.reshape(-1).long()
-            vote=torch.stack((actual,native_token))
-            peers=[torch.empty_like(vote) for _ in range(2)]
-            dist.all_gather(peers,vote,group=get_tp_group().device_group)
-            a,b=peers
-            ref_bad=a[1]!=b[1];actual_bad=a[0]!=b[0]
-            diff=(a[0]!=a[1])|(b[0]!=b[1])|ref_bad|actual_bad
-            mismatch,ref_rank_bad,actual_rank_bad=torch.stack((diff.sum(),ref_bad.sum(),actual_bad.sum())).tolist()
-            for key,value in (('serving_shadow_checked_rows',m),('serving_shadow_mismatch_rows',mismatch),
-                              ('serving_shadow_ref_rank_bad',ref_rank_bad),('serving_shadow_actual_rank_bad',actual_rank_bad)):
-                state['counts'][key]+=value
-            state['counts']['serving_shadow_steps']+=1
-            c=state['counts']
-            if state['rank']==0 and (c['serving_shadow_steps']==1 or c['serving_shadow_steps']%32==0 or mismatch):
-                print(f'[LightHead] TP2 serving shadow checked={c["serving_shadow_checked_rows"]} '
-                      f'mismatch={c["serving_shadow_mismatch_rows"]} '
-                      f'ref_rank_bad={c["serving_shadow_ref_rank_bad"]} actual_rank_bad={c["serving_shadow_actual_rank_bad"]}',flush=True)
-            if mismatch:token=ref_token
+            token=shadow_sample(self,s,x,args,token,m)
         if serving_diag:serving_report(m)
         # No diagnostics I/O or extra counter reads on the timed path.
-        num_sampled,num_rejected=get_num_sampled_and_rejected(ib.seq_lens.new_ones(ib.num_reqs),ib.seq_lens,ib.cu_num_logits,ib.idx_mapping,s.req_states.prefill_len.gpu)
-        result=SamplerOutput(sampled_token_ids=token.view(-1,1),logprobs_tensors=None,num_nans=None,num_sampled=num_sampled,num_rejected=num_rejected,sampling_mask_tensors=None)
-        return result,num_sampled,num_rejected
+        return make_sampler_result(s,ib,token)
     GPUModelRunner.load_model=load;GPUModelRunner.execute_model=execute;GPUModelRunner.sample=runner;_installed=True
     print('[LightHead TP2] TP2 hook',mode,flush=True)
 

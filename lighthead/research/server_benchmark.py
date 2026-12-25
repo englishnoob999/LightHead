@@ -39,6 +39,8 @@ def parser():
                    help="Enable/disable asynchronous scheduling for BOTH timed arms; default on for plain decoding")
     p.add_argument("--tp2-decision-readback", choices=("blocking","pinned_event"), default="blocking",
                    help="Ordinary TP2 decision transfer ablation; pinned_event still waits for the verified predicate")
+    p.add_argument("--tp2-device-fallback", action="store_true",
+                   help="Experimental ordinary FP16 TP2: replicated LM-head shard and GPU-only conditional Native fallback (extra VRAM)")
     p.add_argument("--draft-model", help="Enable EAGLE3 using this compatible draft checkpoint")
     p.add_argument("--num-speculative-tokens", type=int, default=3)
     p.add_argument("--spec-shadow", action="store_true",
@@ -107,6 +109,8 @@ def validate(a):
     if (a.tp2_serving_profile or a.tp2_serving_shadow) and (
             a.tp!=2 or a.draft_model or a.reuse_stock or (a.tp2_serving_profile and a.tp2_serving_shadow)):
         raise ValueError("TP2 serving profiling/shadow requires ordinary TP2, no Stock reuse; run separately")
+    if a.tp2_device_fallback and (a.tp!=2 or a.draft_model or a.dtype!="half" or a.tp2_serving_profile or a.tp2_decision_readback!="blocking"):
+        raise ValueError("--tp2-device-fallback requires ordinary FP16 TP2 without host-only profile/readback ablation")
     if a.tp2_decision_readback!="blocking" and (a.tp!=2 or a.draft_model):
         raise ValueError("--tp2-decision-readback pinned_event requires ordinary TP2")
     if a.tp2_spec_legacy and (not a.draft_model or a.tp!=2):
@@ -188,6 +192,7 @@ def server_env(a, mode, witness_dir=None, base=None):
             env.update(LIGHTHEAD_TP2_QUERY_FALLBACK="1",LIGHTHEAD_TP2_QUERY_MODE=a.tp2_query_mode,
                        LIGHTHEAD_TP2_SAMPLER_RESCUE="1" if a.tp2_sampler_rescue else "0",
                        LIGHTHEAD_TP2_TOKEN_REPAIR="1" if a.tp2_token_repair else "0")
+            if a.tp2_device_fallback:env["LIGHTHEAD_TP2_DEVICE_FALLBACK"]="1"
             if a.tp2_decision_readback!="blocking":
                 env["LIGHTHEAD_TP2_DECISION_READBACK"]=a.tp2_decision_readback
             if a.tp2_serving_profile:env["LIGHTHEAD_TP2_SERVING_PROFILE"]="1"
@@ -347,6 +352,21 @@ def speculative_evidence(log,tp):
                 draft_replay=draft_replay,status=status)
 
 
+def device_fallback_evidence(log):
+    match=re.findall(r"TP2 device fallback rank=(\d+) ready M=\[([^\]]*)\] extra_allocated_bytes=(\d+)",log)
+    by_rank={int(rank):set(int(x) for x in shapes.split(",") if x.strip()) for rank,shapes,_ in match}
+    ready=sorted(set.intersection(*by_rank.values())) if len(by_rank)==2 else []
+    replay=re.findall(r"TP2 device fallback replay M=(\d+) Q=(\d+); no CPU decision readback steps=(\d+)/(\d+) rows=(\d+)/(\d+)",log)
+    audits=re.findall(r"TP2 device shadow steps=(\d+) rows=(\d+) fallback_steps=(\d+) fallback_rows=(\d+)(?: forced_steps=(\d+))?",log)
+    return dict(ready_shapes=ready,replay=bool(replay),replayed_steps=max((int(x[2]) for x in replay),default=0),
+        total_steps=max((int(x[3]) for x in replay),default=0),
+        replayed_rows=max((int(x[4]) for x in replay),default=0),total_rows=max((int(x[5]) for x in replay),default=0),
+        shadow_fallback_steps=max((int(x[2]) for x in audits),default=0),
+        shadow_fallback_rows=max((int(x[3]) for x in audits),default=0),
+        shadow_forced_steps=max((int(x[4] or 0) for x in audits),default=0),
+        extra_allocated_bytes={str(rank):int(size) for rank,_,size in match})
+
+
 def ready_shapes(log,tp):
     if tp==1:
         matches=re.findall(r"\[LightHead\] TP1 ready M=\[([^\]]*)\]",log)
@@ -445,7 +465,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
@@ -474,17 +494,23 @@ def run(a):
         folder=root/"lighthead";folder.mkdir()
         print(f"[serving] untimed {manifest['diagnostic']}; actual dynamic server route; no throughput comparison",flush=True)
         with server(a,"lighthead",folder/"server.log"):
+            if a.tp2_device_fallback and not device_fallback_evidence((folder/"server.log").read_text(errors="replace"))["ready_shapes"]:
+                raise RuntimeError("no common device fallback shape qualified; see lighthead/server.log")
             for repeat in range(1,a.repeats+1):
                 for c in a.concurrency:
                     run_client(a,c,folder/f"c{c}_r{repeat}.log")
         log=(folder/"server.log").read_text(errors="replace")
-        lines=[line for line in log.splitlines() if "[LightHead] TP2 serving " in line]
+        lines=[line for line in log.splitlines() if "[LightHead] TP2 serving " in line or "TP2 device" in line]
         (root/"profile.log").write_text("\n".join(lines)+("\n" if lines else ""))
         if a.tp2_serving_shadow:
             matches=re.findall(r"TP2 serving shadow checked=(\d+) mismatch=(\d+) ref_rank_bad=(\d+) actual_rank_bad=(\d+)",log)
             keys=("checked_rows","mismatched_rows","reference_rank_disagreements","actual_rank_disagreements")
             outcome={key:max((int(x[i]) for x in matches),default=0) for i,key in enumerate(keys)}
             outcome["passed"]=outcome["checked_rows"]>0 and not any(outcome[k] for k in keys[1:])
+            if a.tp2_device_fallback:
+                outcome["device_fallback_evidence"]=device_fallback_evidence(log)
+                outcome["passed"]=outcome["passed"] and bool(outcome["device_fallback_evidence"]["ready_shapes"]) and outcome["device_fallback_evidence"]["replay"] and outcome["device_fallback_evidence"]["shadow_forced_steps"]>0
+
             write(root/"shadow_accuracy.json",outcome)
             manifest.update(complete=True,shadow_accuracy=outcome)
             write(root/"manifest.json",manifest)
@@ -570,6 +596,8 @@ def run(a):
         with server(a,mode,folder/"server.log"):
             if mode=="lighthead":
                 log=(folder/"server.log").read_text(errors="replace")
+                if a.tp2_device_fallback and not device_fallback_evidence(log)["ready_shapes"]:
+                    raise RuntimeError("no common device fallback shape qualified; see lighthead/server.log")
                 if a.draft_model:
                     spec_evidence=speculative_evidence(log,a.tp)
                     shapes=spec_evidence["target_shapes"]
@@ -586,6 +614,13 @@ def run(a):
             spec_evidence=speculative_evidence((folder/"server.log").read_text(errors="replace"),a.tp)
             shapes=spec_evidence["target_shapes"]
             print("[serving] speculative LightHead:",spec_evidence,flush=True)
+        if mode=="lighthead" and a.tp2_device_fallback:
+            device_evidence=device_fallback_evidence((folder/"server.log").read_text(errors="replace"))
+            manifest["device_fallback_evidence"]=device_evidence
+            write(root/"manifest.json",manifest)
+            print("[serving] TP2 device fallback:",device_evidence,flush=True)
+            if not device_evidence["ready_shapes"] or not device_evidence["replay"]:
+                raise RuntimeError("device fallback not observed; see server.log (timed numbers are not device-only)")
         csvwrite(root/"summary.csv",summary(rows,a,evidence,shapes,spec_evidence))
     result=summary(rows,a,evidence,shapes,spec_evidence)
     manifest.update(complete=True,lighthead_qualified_shapes=shapes,speculative_evidence=spec_evidence)

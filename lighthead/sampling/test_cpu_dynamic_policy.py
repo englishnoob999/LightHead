@@ -17,6 +17,24 @@ class DynamicSamplingTests(unittest.TestCase):
         self.assertFalse(safe(params(20,.95,.6),20,.95,.6))
         self.assertTrue(safe(params(20,.95,.6,42),20,.95,.6))
         self.assertFalse(safe(params(40,.95,.6,42),20,.95,.6))
+    def test_device_admission_uses_replicated_scheduler_metadata(self):
+        policies=[Policy(20,.95,.6,dynamic=True,allow_mixed=True,max_k=32,positive_temp_only=True) for _ in range(2)]
+        for policy in policies:
+            self.assertTrue(safe(params(20,.95,.6),20,.95,.6,True,max_k=32,positive_temp_only=True))
+            self.assertFalse(safe(params(33,.95,.6),20,.95,.6,True,max_k=32,positive_temp_only=True))
+            self.assertFalse(safe(params(20,.95,0.),20,.95,.6,True,max_k=32,positive_temp_only=True))
+        def new(name,k,t):
+            return NS(finished_req_ids=[],scheduled_new_reqs=[NS(req_id=name,prompt_token_ids=[1,2],sampling_params=params(k,.95,t))],
+                scheduled_cached_reqs=NS(req_ids=[],num_computed_tokens=[],num_output_tokens=[]),
+                num_scheduled_tokens={name:2},scheduled_spec_decode_tokens={})
+        def cached(name):
+            return NS(finished_req_ids=[],scheduled_new_reqs=[],
+                scheduled_cached_reqs=NS(req_ids=[name],num_computed_tokens=[2],num_output_tokens=[1]),
+                num_scheduled_tokens={name:1},scheduled_spec_decode_tokens={})
+        for name,k,t,want in (('ok',20,.6,1),('large',33,.6,0),('greedy',20,0.,0)):
+            for p in policies:p.update(new(name,k,t))
+            self.assertEqual([p.update(cached(name)) for p in policies],[want,want])
+
     def test_nonfinite_and_extreme(self):
         for t in (float('inf'),float('nan'),-1.,2.**-90,2.**90):self.assertIsNone(effective_parameters(20,.95,t))
         for p in (0.,-1.,1.5,float('nan')):self.assertIsNone(effective_parameters(20,p,1.))

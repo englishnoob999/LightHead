@@ -98,7 +98,7 @@ class CollectiveHeadGraph:
                 from .global_threshold import candidate_summary
                 self.candidate_counts=candidate_summary(self.path.state,self.actual_m)
 
-    def replay(self,eligible,hidden=None,indices=None,seeds=None,mapping=None,positions=None,*,force_local=False,states=None):
+    def replay(self,eligible,hidden=None,indices=None,seeds=None,mapping=None,positions=None,*,force_local=False,states=None,wait=True):
         t0=perf_counter() if self.events else 0
         if self.events:self.profile_start.record()
         self.enabled.fill_(eligible);self.path.force.fill_(force_local or not eligible)
@@ -123,6 +123,11 @@ class CollectiveHeadGraph:
                 self.pos.copy_(positions.index_select(0,indices))
         t1=perf_counter() if self.events else 0
         self.graph.replay()
+        if not wait:
+            # A separately captured local Native fallback consumes the GPU
+            # decision and writes the final token on this same stream.
+            # The caller must queue it before returning sampler outputs.
+            return None
         t2=perf_counter() if self.events else 0
         # The decision must be available before CPU code can choose the
         # original distributed Native fallback. A pinned transfer and event
