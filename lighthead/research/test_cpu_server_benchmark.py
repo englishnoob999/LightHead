@@ -32,6 +32,33 @@ class ServerBenchmarkTests(unittest.TestCase):
         return b.parser().parse_args(['--model','example/model','--out',d+'/out',
             '--input-dataset',str(p),'--concurrency','1','32','--repeats','3'])
 
+    def test_qwen4_compat_template_and_preflight_error(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d)
+            model=Path(d)/"qwen4";model.mkdir()
+            (model/"config.json").write_text(json.dumps(dict(model_type="qwen4_moe",vocab_size=100)))
+            compat=model/"tokenizer-compat";compat.mkdir()
+            template=compat/"chat_template.jinja";template.write_text("{{ messages }}")
+            a.model=str(model)
+            md=b.checkpoint_metadata(a)
+            self.assertEqual(a.chat_template,str(template))
+            self.assertEqual(md["chat_template_sha256"],b.sha(template))
+            cmd=b.server_command(a)
+            self.assertEqual(cmd[cmd.index("--chat-template")+1],str(template))
+            self.assertNotIn("--trust-remote-code",cmd)
+            error=HTTPError("http://localhost",400,"Bad Request",{},BytesIO(b'{"error":"template unavailable"}'))
+            log=Path(d)/"chat_preflight.log"
+            with patch.object(b,"urlopen",side_effect=error) as call:
+                with self.assertRaisesRegex(b.ChatPreflightError,"template unavailable"):
+                    b.chat_preflight(a,log)
+                payload=json.loads(call.call_args.args[0].data)
+                self.assertEqual(payload["top_k"],a.top_k)
+                self.assertFalse(payload["chat_template_kwargs"]["enable_thinking"])
+            self.assertIn("HTTP 400",log.read_text())
+            self.assertIn("template unavailable",log.read_text())
+
     def test_mtp_config_native_draft_and_target_only_shadow(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d);a.mtp=True;a.mtp_index_share=True;a.num_speculative_tokens=2

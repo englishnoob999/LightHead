@@ -14,7 +14,8 @@ import socket
 import statistics
 import subprocess
 import time
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
 from lighthead.utils.common import csvwrite, read, sha, write
 from .route_coverage import report as route_coverage_report
@@ -26,6 +27,7 @@ CANDIDATE_GRAPHS = (1,2,3,4,5,6,7,8,16,24,32,40,48,56,64)
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True)
+    p.add_argument("--chat-template", help="Local Jinja template override; Qwen4 defaults to its compatibility template")
     p.add_argument("--revision", help="Optional pinned checkpoint revision (metadata remains separate from model name)")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--devices", default="0", help="CUDA_VISIBLE_DEVICES for this pair")
@@ -254,6 +256,7 @@ def server_command(a):
                       draft_sample_method="greedy",rejection_sample_method="standard")
         args+=["--speculative-config",json.dumps(spec,separators=(",",":"))]
     if a.revision:args+=["--revision",a.revision]
+    if getattr(a,"chat_template",None):args+=["--chat-template",a.chat_template]
     return args
 
 
@@ -398,6 +401,27 @@ def stop_server(proc):
     with contextlib.suppress(ProcessLookupError):os.killpg(proc.pid,signal.SIGKILL)
 
 
+class ChatPreflightError(RuntimeError):
+    pass
+
+
+def chat_preflight(a,log):
+    """One untimed chat request, with the HTTP error body retained."""
+    body=dict(model=a.model,messages=[{"role":"user","content":"Say hello."}],
+              max_tokens=1,stream=False,temperature=a.temperature,top_k=a.top_k,
+              top_p=a.top_p,seed=a.seed,chat_template_kwargs={"enable_thinking":False})
+    req=Request(f"http://127.0.0.1:{a.port}/v1/chat/completions",
+                data=json.dumps(body).encode(),headers={"Content-Type":"application/json"},method="POST")
+    try:
+        with urlopen(req,timeout=60) as response:
+            result=response.read().decode("utf-8",errors="replace")
+            Path(log).write_text(f"HTTP {response.status}\n{result}\n")
+    except HTTPError as exc:
+        result=exc.read().decode("utf-8",errors="replace")
+        Path(log).write_text(f"HTTP {exc.code}\n{result}\n")
+        raise ChatPreflightError(f"chat preflight HTTP {exc.code}: {result[:4096]} (see {log})") from exc
+
+
 @contextlib.contextmanager
 def server(a,mode,log,*,witness_dir=None,stage_profile_dir=None,stage_profile_every=8):
     with socket.socket() as s:
@@ -413,22 +437,52 @@ def server(a,mode,log,*,witness_dir=None,stage_profile_dir=None,stage_profile_ev
                               stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
         try:
             wait_ready(proc,a,log)
+            if getattr(a,"chat_template",None):
+                if witness_dir:(witness_dir/"phase.txt").write_text("preflight")
+                chat_preflight(a,Path(log).with_name("chat_preflight.log"))
+                if witness_dir:(witness_dir/"phase.txt").write_text("startup")
             yield
         finally:stop_server(proc)
 
 
 def checkpoint_metadata(a):
-    """Read only the config, pin HF revision without replacing the model ID."""
-    from lighthead.integration.vllm.contract import text_config
+    """Pin the checkpoint revision and any Qwen4 compatibility template."""
+    from lighthead.integration.vllm.contract import text_config,QWEN4_TYPES
     path=Path(a.model)/"config.json"
-    if not path.is_file():
+    local=path.is_file()
+    if not local:
         from huggingface_hub import hf_hub_download
         path=Path(hf_hub_download(a.model,"config.json",revision=a.revision))
-        # Standard HF cache layout: snapshots/<immutable revision>/config.json.
         if path.parent.parent.name=="snapshots":
             a.revision=path.parent.name
-    return dict(vocab_size=a.vocab_size or int(text_config(read(path),performance=True)["vocab_size"]),
-                config_sha256=sha(path))
+    cfg=read(path)
+    text=text_config(cfg,performance=True)
+    metadata=dict(vocab_size=a.vocab_size or int(text["vocab_size"]),config_sha256=sha(path))
+    template=getattr(a,"chat_template",None)
+    if not template and (cfg.get("model_type") in QWEN4_TYPES or text.get("model_type") in QWEN4_TYPES):
+        # The official Qwen4 and Brian6145 AWQ release document this Jinja
+        # compatibility file for clients relying on chat templates.
+        name="tokenizer-compat/chat_template.jinja"
+        candidate=path.parent/name
+        if candidate.is_file():
+            template=str(candidate)
+        elif not local:
+            from huggingface_hub.errors import EntryNotFoundError
+            try:
+                template=hf_hub_download(a.model,name,revision=a.revision)
+            except EntryNotFoundError:
+                # Some quantized repos omit the upstream tokenizer-compat files.
+                template=hf_hub_download("Qwen/Qwen4-35B-A3B",name,revision="419177e")
+        else:
+            from huggingface_hub import hf_hub_download
+            template=hf_hub_download("Qwen/Qwen4-35B-A3B",name,revision="419177e")
+    if template:
+        template=Path(template).absolute()
+        if not template.is_file():raise ValueError(f"chat template missing: {template}")
+        # Preserve the snapshot path (do not resolve the cache symlink to a blob).
+        a.chat_template=str(template)
+        metadata["chat_template_sha256"]=sha(template)
+    return metadata
 
 
 def witness_evidence(root,vocab,cs):
@@ -815,7 +869,7 @@ def run(a):
                     run_client(a,c,proof/f"c{c}.log",witness=True)
             evidence=witness_evidence(proof,v,a.concurrency)
         except (OSError,RuntimeError,ValueError) as exc:
-            if not a.allow_witness_failure:raise
+            if not a.allow_witness_failure or isinstance(exc,ChatPreflightError):raise
             evidence["witness_error"]=str(exc)
             print(f"[serving] WARNING: witness failed; timing unverified Stock: {exc}",flush=True)
     write(root/"qrita_evidence.json",evidence)
