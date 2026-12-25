@@ -109,6 +109,7 @@ def parser():
     p.add_argument("--out", type=Path, default=Path("runs/server_night"))
     p.add_argument("--modern-qwen",action="store_true",help="Only Qwen3.8-27B and Qwen4-35B; plain and native MTP, TP1/TP2; require same-state MTP audit")
     p.add_argument("--qwen4-model",default=QWEN4,help="Override Qwen4 checkpoint in the modern matrix (must include native MTP)")
+    p.add_argument("--skip-mtp-shadow",action="store_true",help="Throughput-only MTP comparison: skip the separate same-state audit, retain startup qualification and target replay checks")
     p.add_argument("--mtp-tokens",type=int,choices=(1,2,3),default=2)
     p.add_argument("--include-gemma-e4b",action="store_true",help="Add Gemma 4 E4B QAT INT4 BF16 ordinary TP1/TP2")
     p.add_argument("--qwen36-draft",type=Path,help="Add Qwen3.6-35B TP1/TP2 EAGLE3 using this converted local vLLM checkpoint")
@@ -198,9 +199,11 @@ def read_completed(out, case, a):
             or settings.get("concurrency")!=a.concurrency or settings.get("repeats")!=a.repeats):
             return None
         if case.mtp:
-            shadow=read(out.with_name(out.name+"-shadow")/"shadow_accuracy.json")
-            if not shadow.get("passed") or not (manifest.get("speculative_evidence") or {}).get("target_replay"):
+            if not (manifest.get("speculative_evidence") or {}).get("target_replay"):
                 return None
+            if not a.skip_mtp_shadow:
+                shadow=read(out.with_name(out.name+"-shadow")/"shadow_accuracy.json")
+                if shadow.get("passed") is not True:return None
         with (out/"summary.csv").open(newline="",encoding="utf-8") as f:
             rows=list(csv.DictReader(f))
         if len(rows)!=len(a.concurrency) or {int(r["c"]) for r in rows}!=set(a.concurrency):
@@ -233,6 +236,24 @@ def read_stock_only(out,case,a):
     except (OSError,ValueError,TypeError,KeyError):return None
 
 
+def mtp_audit_status(root,entry,path):
+    """Distinguish a passing audit from skipped timing and prior failures."""
+    try:
+        out=root/path
+        audit=read(out.with_name(out.name+"-shadow")/"shadow_accuracy.json")
+        if audit.get("passed") is True:return "passed"
+        if audit.get("passed") is False:return "failed"
+    except (OSError,ValueError,TypeError):pass
+    for attempt in entry["attempts"]:
+        shadow_path=attempt.get("shadow_path")
+        if shadow_path:
+            try:
+                if read(root/shadow_path/"shadow_accuracy.json").get("passed") is False:
+                    return "skipped_prior_failure"
+            except (OSError,ValueError,TypeError):pass
+    return "skipped"
+
+
 def report(root, manifest, a):
     rows=[]
     head="| Model | TP | Decoding | Status | Stock sampler | "+" | ".join(f"C{c}" for c in a.concurrency)+" |"
@@ -247,6 +268,7 @@ def report(root, manifest, a):
             labels={r["stock_sampler"] for r in rr}
             sampler=next(iter(labels)) if len(labels)==1 else "mixed"
             status=rr[0].get("acceleration_status","unknown")
+            audit_status=mtp_audit_status(root,entry,path) if case.mtp else "not_run"
             cells=[]
             for c in a.concurrency:
                 r=by_c[c]
@@ -256,7 +278,8 @@ def report(root, manifest, a):
                                   ("target_and_draft_replay",) if case.draft else ("qualified",)):
                     mark+="†"
                 cells.append(f"{s:.2f} → **{l:.2f}** ({100*(l/s-1):+.2f}%){mark}")
-                rows.append(dict(case=case.key,run_path=path,git_revision=child.get("git_revision"),**r))
+                rows.append(dict(case=case.key,run_path=path,git_revision=child.get("git_revision"),same_state_audit=audit_status,**r))
+            if case.mtp and audit_status!="passed":status+=f" (audit {audit_status}; throughput only)"
             cell=" | ".join(cells)
         else:
             status=entry.get("status","pending");sampler="—";cell=" | ".join("—" for _ in a.concurrency)
@@ -269,13 +292,13 @@ def report(root, manifest, a):
                 sampler=next(iter(labels)) if len(labels)==1 else "mixed"
                 status="stock_only (BF16 MTP target unsupported)" if case.mtp_stock_only else "stock_only (MTP audit unresolved)"
                 cell=" | ".join(f"{float(by_c[c]['stock_tok_s']):.2f} → —" for c in a.concurrency)
-                rows.extend(dict(case=case.key,run_path=stock_path,git_revision=child.get("git_revision"),**r) for r in rr)
+                rows.extend(dict(case=case.key,run_path=stock_path,git_revision=child.get("git_revision"),same_state_audit="not_run",**r) for r in rr)
         decoding=f"MTP ({a.mtp_tokens} tokens, Native draft)" if case.mtp else "EAGLE3 (3 tokens)" if case.draft else "Plain"
         lines.append(f"| {case.model} | {case.tp} | {decoding} | {status} | {sampler} | {cell} |")
     lines += ["","\\* Stock native Triton dispatch was not established for this concurrency.",
               "† LightHead qualification or expected replay evidence was not established. Inspect server logs.",
               "TP2 EAGLE3 requests Native compact greedy draft and stochastic target acceleration. The status reports observed replay."]
-    if any(c.mtp for c in cases(a)):lines.append("MTP measures Stock first; target-only acceleration must pass its separate same-state audit. Stock-only rows are not qualified comparisons.")
+    if any(c.mtp for c in cases(a)):lines.append("MTP measures Stock first. A separate same-state audit is required by default; explicitly skipped audits provide throughput-only evidence, not exactness. Stock-only rows are not qualified comparisons.")
     if rows:csvwrite(root/"matrix_summary.csv",rows)
     (root/"matrix_summary.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
     return lines
@@ -301,7 +324,7 @@ def execute(a, *, runner=subprocess.run):
                 stock_path=path.with_name(path.name+"-stock")
                 print(shlex.join(command(a,case,stock_path)+["--stock-only"]))
                 if not case.mtp_stock_only:
-                    print(shlex.join(mtp_shadow_command(a,case,path)))
+                    if not a.skip_mtp_shadow:print(shlex.join(mtp_shadow_command(a,case,path)))
                     print(shlex.join(command(a,case,path)+["--reuse-stock",str(stock_path)]))
             else:print(shlex.join(command(a,case,path)))
         return 0
@@ -332,6 +355,9 @@ def run_locked(a,root,runner):
         manifest=dict(settings=spec,complete=False,started_at=utcnow(),
                       results={c.key:dict(status="pending",attempts=[]) for c in cases(a)})
         write(mp,manifest)
+    # Audit policy is a controller gate, not part of the timed workload.
+    # Retain existing settings/resume manifests, but record the selected gate.
+    manifest["mtp_audit_policy"]="throughput_only" if a.skip_mtp_shadow else "required"
     # Recover a completed child even if a previous controller was interrupted
     # before updating the matrix. A failed or incomplete attempt is never reused.
     for case in cases(a):
@@ -392,7 +418,10 @@ def run_locked(a,root,runner):
                                 entry["stock_path"]=attempt["stock_path"]
                                 write(mp,manifest);report(root,manifest,a)
                         can_measure=bool(entry.get("stock_path")) and not case.mtp_stock_only
-                        if can_measure:
+                        if can_measure and a.skip_mtp_shadow:
+                            attempt["shadow_skipped"]=True
+                            f.write("MTP shadow explicitly skipped; throughput only.\n")
+                        elif can_measure:
                             shadow_cmd=mtp_shadow_command(a,case,path)
                             attempt["shadow_command"]=shadow_cmd
                             attempt["shadow_path"]=str(path.with_name(path.name+"-shadow").relative_to(root))

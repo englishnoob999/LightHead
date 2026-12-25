@@ -98,6 +98,19 @@ class ServerMatrixTests(unittest.TestCase):
                 self.assertEqual(m.execute(a,runner=fake),1)
                 self.assertEqual(calls,[(False,True,False),(True,False,False)])
                 self.assertIn('100.00 → —',(a.out/'matrix_summary.md').read_text())
+                # Throughput-only resume keeps prior failed audit and Stock.
+                a.skip_mtp_shadow=True;calls.clear()
+                self.assertEqual(m.execute(a,runner=fake),0)
+                self.assertEqual(calls,[(False,False,True)])
+                report=(a.out/'matrix_summary.md').read_text()
+                self.assertIn("audit skipped_prior_failure; throughput only",report)
+                with (a.out/'matrix_summary.csv').open() as f:
+                    self.assertEqual({r['same_state_audit'] for r in csv.DictReader(f)},{"skipped_prior_failure"})
+                calls.clear()
+                self.assertEqual(m.execute(a,runner=fake),0)
+                self.assertEqual(calls,[])
+                # Strict resume must not accept the throughput-only pair.
+                a.skip_mtp_shadow=False
                 passing=True;calls.clear()
                 self.assertEqual(m.execute(a,runner=fake),0)
                 self.assertEqual(calls,[(True,False,False),(False,False,True)])

@@ -323,8 +323,11 @@ cases use BF16/INT7, and its MTP cases measure Stock only until BF16
 speculative target acceleration is supported.
 MTP uses two draft tokens by default. Qwen4 requests MTP index sharing.
 Every MTP pair measures Stock first, saves its results, then runs an untimed
-same-state target audit. Only a passing FP16 audit permits LightHead timing;
-failed audits retain a Stock-only row and no gain. Resume reuses the saved
+same-state target audit. By default only a passing FP16 audit permits LightHead timing;
+failed audits retain a Stock-only row and no gain. For exploratory throughput only,
+pass `--skip-mtp-shadow` to reuse Stock and omit the separate full-workload
+audit. The report labels skipped and previously failed audits; do not use these
+rows as exactness evidence. Startup qualification and replay checks remain. Resume reuses the saved
 Stock with the original configuration checks. This is experimental; do not
 call an unqualified/bypassed run a LightHead speed result.
 
