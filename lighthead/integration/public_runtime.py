@@ -10,15 +10,15 @@ import tempfile
 from pathlib import Path
 from lighthead.sampling.policy import f32
 from lighthead.integration.bootstrap import rn_assumptions_accepted
-from lighthead.integration.shape_policy import MAX_M,MAX_SPEC_M,MAX_TP_SPEC_M,MAX_SPEC_SEED_UNION,shapes,geometry_ok,execution_mode,padding_enabled
+from lighthead.integration.shape_policy import MAX_M,MAX_SEED_UNION,MAX_SPEC_M,MAX_TP_SPEC_M,MAX_SPEC_SEED_UNION,shapes,geometry_ok,execution_mode,padding_enabled
 
-from .defaults import BASE_BITS,REFINEMENTS,DEFAULT_MAX_M,serving_query_defaults
+from .defaults import BASE_BITS,REFINEMENTS,DEFAULT_MAX_M,SERVING_MAX_M,SERVING_FAST_DEFAULTS,serving_default_base_bits,serving_query_defaults
 from .tensor_parallel.strategies import STRATEGY
 
 _registered=False
 
 
-def options(tp, max_m=None, *, decode_widths=None):
+def options(tp, max_m=None, *, decode_widths=None, default_bits=BASE_BITS):
     speculative=decode_widths is not None
     configured_max=os.getenv('LIGHTHEAD_MAX_M')
     requested_max=configured_max if max_m is None else max_m
@@ -63,7 +63,7 @@ def options(tp, max_m=None, *, decode_widths=None):
     cfg=dict(public_startup=True,mode=mode,root=str(root),cache_dir=str(cache/'native_startup'),asset_cache=str(cache/'assets'),batch_sizes=selected,variant='progressive_int5',bound_group=256,ctas=512,warps=4,pipeline='optimized',seed_backend='hierarchical',policy='qualified',seed_count=s,sampler=dict(k=k,p=p,temperature=t),probes=8,assume_native_rn=True,assume_humming_rn=True,capacity_policy='all',dynamic_capacity=True,lt_native=True,lt_workspace_mib=4,lt_full_algos=32,humming_tune=False,humming_native_path=True,conditional_dispatch=True,multimodel_support=True,tuning_plan=None,tuning_plan_sha='humming_default_heuristics',dispatch_plan=None,dispatch_plan_sha=None,linear_backend='runtime',strategy=STRATEGY,adaptive_capacity=True,capacity=1024,wire_capacity=32,profile=False,workspace_mib=4,full_algos=32)
 
     split_bits=os.getenv('LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
-    progressive_bits=int(os.getenv('LIGHTHEAD_PROGRESSIVE_BASE_BITS',str(BASE_BITS)))
+    progressive_bits=int(os.getenv('LIGHTHEAD_PROGRESSIVE_BASE_BITS',str(default_bits)))
     refinements=int(os.getenv('LIGHTHEAD_PROGRESSIVE_REFINEMENTS',str(REFINEMENTS)))
     if split_bits is None and (os.getenv('LIGHTHEAD_SPLIT_INT8_MODE') is not None or os.getenv('LIGHTHEAD_SPLIT_INT8_TILE') is not None):
         raise ValueError('split INT8 mode/tile requires LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
@@ -339,7 +339,11 @@ def setup_environment(developer):
         for key,value in VERIFICATION_ENV.items():
             if os.getenv(key)!=value:
                 raise RuntimeError('LightHead verification requires '+key+'='+value+' before vLLM starts')
-    # Serving leaves scheduler and sampler configuration untouched.
+    elif execution_mode(os.getenv('LIGHTHEAD_MODE'))=='performance':
+        # The native Triton sampler is the tested reference and device
+        # recovery implementation. Explicit user settings are respected.
+        for key,value in SERVING_FAST_DEFAULTS.items():os.environ.setdefault(key,value)
+    # Never change scheduler, graph mode, prefix cache, or request parameters.
 
 
 def register():
@@ -361,9 +365,9 @@ def register():
     if os.getenv('VLLM_BATCH_INVARIANT') not in (None,'0') or os.getenv('VLLM_HUMMING_INPUT_QUANT_CONFIG'):
         from .runtime_compat import reject
         reject('unsupported batch-invariant or input-quant override');return
+    setup_environment(developer)
     import vllm
     from .runtime_compat import version_issue,reject,install_stock_reference,runner_api_issue,prepare_serving_precision
-    setup_environment(developer)
     if developer and os.getenv('LIGHTHEAD_DEV_REFERENCE_ONLY')=='1':
         os.environ['LIGHTHEAD_FORCE_PYTORCH_SAMPLER']='1'
         install_stock_reference();_registered=True;return
@@ -435,9 +439,14 @@ def register():
             # A speculative engine can still schedule ordinary sampling rows.
             cfg=options(tp,decode_widths={**widths,1:c})
         else:
-            maximum=int(os.getenv('LIGHTHEAD_MAX_M',str(DEFAULT_MAX_M)))
+            max_env=os.getenv('LIGHTHEAD_MAX_M')
+            default_max=SERVING_MAX_M if not developer and compatible else DEFAULT_MAX_M
+            # Explicit shapes/seed counts remain supported; an implicit cap
+            # must fit the existing total seed-union budget.
+            maximum=int(max_env) if max_env is not None else min(default_max,MAX_SEED_UNION//max(1,int(os.getenv('LIGHTHEAD_SEED_COUNT','32'))))
             if not 1<=maximum<=MAX_M:raise ValueError(f'LIGHTHEAD_MAX_M must be 1..{MAX_M}')
-            cfg=options(tp,min(c,maximum))
+            bits=serving_default_base_bits(getattr(getattr(self.model_config,'hf_config',None),'model_type',None),self.model_config.dtype) if not developer and compatible else BASE_BITS
+            cfg=options(tp,min(c,maximum),**({'default_bits':bits} if bits!=BASE_BITS else {}))
         # Both original live installers own their runner hook thereafter. No file
         # based runtime config, benchmark process, or worker extension required.
         cfg['speculative_runtime']=spec is not None

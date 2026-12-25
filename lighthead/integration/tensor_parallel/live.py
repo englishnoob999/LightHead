@@ -87,8 +87,8 @@ def install(runtime_config):
     profile=bool(cfg.get('profile',False)) or serving_timing
     query_fallback=bool(cfg.get('tp2_query_fallback',False))
     spec_global_requested=bool(dynamic and cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF','1')!='0')
-    spec_device_requested=bool(dynamic and cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK')=='1')
-    device_fallback_requested=bool(dynamic and query_fallback and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_DEVICE_FALLBACK')=='1')
+    spec_device_requested=bool(dynamic and cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SPEC_TIMING')!='1' and os.getenv('LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK')=='1')
+    device_fallback_requested=bool(dynamic and query_fallback and not cfg.get('speculative_runtime') and not serving_timing and os.getenv('LIGHTHEAD_TP2_DEVICE_FALLBACK')=='1')
     skip_padding_rows=bool(pad_m and query_fallback and cfg.get('skip_padding_rows',True))
     seed_mode=cfg.get('tp2_seed_mode','native')
     from lighthead.integration.defaults import tp2_query_defaults
@@ -228,6 +228,20 @@ def install(runtime_config):
             print(f'[LightHead] TP{tp} Stock only:',state['meta']['startup_rejection'],flush=True);save();return result
         model,hf,lm,lp,w,n,d,stride,start,end=local
         s=end-start
+
+        def recovery_memory_ok(*,rows,speculative=False,softcap=False):
+            from lighthead.integration.defaults import serving_recovery_min_bytes
+            free,_=torch.cuda.mem_get_info(w.device)
+            # Before vLLM's KV allocation, reserve explicit cache bytes.
+            cache=getattr(self,'cache_config',None) or getattr(self.vllm_config,'cache_config',None)
+            kv=max(0,int(getattr(cache,'kv_cache_memory_bytes',0) or 0))
+            need=serving_recovery_min_bytes(w.numel()*w.element_size(),n,rows,speculative=speculative,softcap=softcap)+kv
+            available=free+max(0,torch.cuda.memory_reserved(w.device)-torch.cuda.memory_allocated(w.device))
+            ok=agree(available>=need,w.device)==tp
+            if not ok:
+                print(f'[LightHead] TP2 device recovery rank={rank} skipped: local available={available} required_floor={need} (includes KV reservation {kv}); host route retained',flush=True)
+            return ok
+
         softcap=None
         if getattr(lp,'soft_cap',None) is not None:
             from lighthead.integration.vllm.softcap import Softcap16
@@ -559,12 +573,12 @@ def install(runtime_config):
                         and tp==2 and not self.sampler.use_flashinfer and not self.sampler.use_xpu_sampler
                         and self.batch_sharder is None and spec_compact
                         and os.getenv('LIGHTHEAD_TP2_SPEC_TIMING')!='1')
-                    if agree(compatible_device,w.device)==tp:
+                    if agree(compatible_device,w.device)==tp and recovery_memory_ok(rows=max(paths),speculative=True):
                         from .speculative_device import build_spec_device_fallbacks
                         spec_device_fallbacks,spec_device_stats=build_spec_device_fallbacks(
                             w,rank,get_tp_group().device_group,spec_dispatch,paths,spec_verifiers,
                             compact_dispatch,self.model_state.compute_sample_logits,agree)
-                    else:print(f'[LightHead] TP2 spec device fallback rank={rank} unavailable: requires standard one-hot FP16 compact verifier',flush=True)
+                    else:print(f'[LightHead] TP2 spec device fallback rank={rank} unavailable: compatibility or memory admission rejected (standard one-hot FP16 compact verifier required)',flush=True)
                     if spec_device_fallbacks:
                         state['device_policy']=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=True,
                             allow_mixed=True,max_k=spec_k,positive_temp_only=True,allow_speculative=True)
@@ -603,11 +617,11 @@ def install(runtime_config):
             # Unsupported models retain the original host path.
             compatible_device=(w.dtype in (torch.float16,torch.bfloat16) and n==tp*stride
                                and tp==2 and not self.sampler.use_flashinfer and not self.sampler.use_xpu_sampler)
-            if agree(compatible_device,w.device)==tp:
+            if agree(compatible_device,w.device)==tp and recovery_memory_ok(rows=max(paths),softcap=softcap is not None):
                 from .device_fallback import build_device_fallbacks
                 device_fallbacks=build_device_fallbacks(w,rank,get_tp_group().device_group,
                     dispatch,state['collective_graphs'],self.model_state.compute_sample_logits,agree,softcap=softcap)
-            else:print(f'[LightHead] TP2 device fallback rank={rank} unavailable: requires ordinary aligned native FP16/BF16 sampler',flush=True)
+            else:print(f'[LightHead] TP2 device fallback rank={rank} unavailable: compatibility or memory admission rejected (ordinary aligned native FP16/BF16 sampler required)',flush=True)
         torch.cuda.synchronize(w.device);extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
         if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra
         state.update(paths=paths,samplers=samplers,shapes=shapes,stock=stock,head=h,lib=lib,n=n,s=s,softcap=softcap,dispatch=dispatch,device_fallbacks=device_fallbacks)

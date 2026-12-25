@@ -77,7 +77,9 @@ class PublicRuntimeTests(unittest.TestCase):
         from lighthead.integration.public_runtime import setup_environment,VERIFICATION_ENV
         with patch.dict(os.environ,{},clear=True):
             setup_environment(False)
-            self.assertNotIn('VLLM_USE_FLASHINFER_SAMPLER',os.environ)
+            self.assertEqual(os.environ['VLLM_USE_FLASHINFER_SAMPLER'],'0')
+            for k in ('LIGHTHEAD_SPEC_DRAFT','LIGHTHEAD_SPEC_SPARSE_UNION','LIGHTHEAD_TP2_DEVICE_FALLBACK','LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK'):
+                self.assertEqual(os.environ[k],'1')
             self.assertNotIn('CUBLAS_WORKSPACE_CONFIG',os.environ)
             self.assertNotIn('VLLM_MARLIN_USE_ATOMIC_ADD',os.environ)
             with self.assertRaisesRegex(RuntimeError,'verification requires'):setup_environment(True)
@@ -88,6 +90,22 @@ class PublicRuntimeTests(unittest.TestCase):
             setup_environment(False)
             self.assertEqual(os.environ['CUBLAS_WORKSPACE_CONFIG'],':16:8')
             self.assertEqual(os.environ['VLLM_MARLIN_USE_ATOMIC_ADD'],'1')
+
+    def test_production_defaults_and_overrides(self):
+        from lighthead.integration.public_runtime import setup_environment
+        from lighthead.integration.defaults import serving_default_base_bits,serving_recovery_min_bytes
+        with patch.dict(os.environ,{'VLLM_USE_FLASHINFER_SAMPLER':'1','LIGHTHEAD_TP2_DEVICE_FALLBACK':'0'},clear=True):
+            setup_environment(False)
+            self.assertEqual(os.environ['VLLM_USE_FLASHINFER_SAMPLER'],'1')
+            self.assertEqual(os.environ['LIGHTHEAD_TP2_DEVICE_FALLBACK'],'0')
+            self.assertEqual(os.environ['LIGHTHEAD_SPEC_DRAFT'],'1')
+        with patch.dict(os.environ,{'LIGHTHEAD_MODE':'strict'},clear=True):
+            setup_environment(False)
+            self.assertNotIn('LIGHTHEAD_TP2_DEVICE_FALLBACK',os.environ)
+        self.assertEqual(serving_default_base_bits('gemma4_text','torch.bfloat16'),7)
+        self.assertEqual(serving_default_base_bits('gemma4_text','torch.bfloat16',speculative=True),5)
+        self.assertEqual(serving_default_base_bits('qwen3_5','torch.float16'),5)
+        self.assertGreater(serving_recovery_min_bytes(100,64,32,softcap=True),serving_recovery_min_bytes(100,64,32))
 
     def test_minimal_serving_registration(self):
         import torch  # preload outside sys.modules patch
@@ -103,7 +121,7 @@ class PublicRuntimeTests(unittest.TestCase):
         Runner.model_config=NS(dtype=torch.float16)
         env=dict(USE_LIGHTHEAD='1',VLLM_USE_FLASHINFER_SAMPLER='1')
         with patch.dict(sys.modules,{'vllm':vllm,'vllm.distributed':dist,'vllm.v1.worker.gpu.model_runner':mr,'vllm.v1.worker.gpu.sample.sampler':sampler}),patch('lighthead.integration.runtime_compat.runner_api_issue',return_value=None),patch.dict(os.environ,env,clear=True),patch.object(pr,'_registered',False),patch.object(pr,'eligible_runner',return_value=(None,32)),patch.object(pr,'options',return_value={'public_startup':True,'variant':'progressive_int5','batch_sizes':[1]}) as opts,patch('lighthead.integration.bootstrap.plugin.install'),patch('lighthead.integration.vllm.live.install') as hook:
-            pr.register();self.assertEqual(Runner().load_model(),'loaded');opts.assert_called_once_with(1,16);hook.assert_called_once_with({'public_startup':True,'variant':'progressive_int5','batch_sizes':[1],'speculative_runtime':False})
+            pr.register();self.assertEqual(Runner().load_model(),'loaded');opts.assert_called_once_with(1,32);hook.assert_called_once_with({'public_startup':True,'variant':'progressive_int5','batch_sizes':[1],'speculative_runtime':False})
             self.assertNotIn('CUBLAS_WORKSPACE_CONFIG',os.environ);self.assertNotIn('VLLM_MARLIN_USE_ATOMIC_ADD',os.environ);self.assertEqual(os.environ['VLLM_USE_FLASHINFER_SAMPLER'],'1');self.assertNotIn('LIGHTHEAD_FORCE_PYTORCH_SAMPLER',os.environ)
             runner=Runner()
             runner.speculative_config=NS(num_speculative_tokens=3)

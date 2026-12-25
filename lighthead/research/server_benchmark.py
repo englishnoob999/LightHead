@@ -40,10 +40,10 @@ def parser():
                    help="Enable/disable asynchronous scheduling for BOTH timed arms; default on for plain decoding")
     p.add_argument("--tp2-decision-readback", choices=("blocking","pinned_event"), default="blocking",
                    help="Ordinary TP2 decision transfer ablation; pinned_event still waits for the verified predicate")
-    p.add_argument("--tp2-device-fallback", action="store_true",
-                   help="Experimental ordinary FP16/BF16 TP2: replicated LM-head shard and GPU-only conditional Native fallback (extra VRAM)")
-    p.add_argument("--tp2-spec-device-fallback", action="store_true",
-                   help="Experimental TP2 FP16 EAGLE3: GPU-only compact target recovery with replicated peer head")
+    p.add_argument("--tp2-device-fallback", action=argparse.BooleanOptionalAction, default=None,
+                   help="Default on for compatible ordinary TP2: GPU-only Native fallback (extra VRAM); --no-* ablates")
+    p.add_argument("--tp2-spec-device-fallback", action=argparse.BooleanOptionalAction, default=None,
+                   help="Default on for compatible TP2 FP16 EAGLE3 target recovery; --no-* ablates")
     p.add_argument("--tp2-spec-global-cutoff", action=argparse.BooleanOptionalAction, default=True,
                    help="Share certified rank-local lower bounds for high-M TP2 spec target (default on); --no-* ablates")
     p.add_argument("--tp2-spec-draft", action=argparse.BooleanOptionalAction, default=None,
@@ -59,8 +59,8 @@ def parser():
     p.add_argument("--spec-timing", action="store_true", help="Untimed TP1 paired spec timing (standalone); TP2 timing requires --spec-shadow")
     p.add_argument("--fused-restore", action="store_true",
                    help="Fuse exact FP32 upper-bound restoration with residual refinement (experimental)")
-    p.add_argument("--spec-sparse-union", action=argparse.BooleanOptionalAction, default=False,
-                   help="Compact Native rescue from sparse lists (default off; experimental)")
+    p.add_argument("--spec-sparse-union", action=argparse.BooleanOptionalAction, default=True,
+                   help="Compact Native rescue from sparse lists (default on)")
     p.add_argument("--tp2-query-mode", choices=("direct_fused","direct_fused_global"), default="direct_fused_global",
                    help="TP2 ordinary cutoff: shared global lower bound (default) or local-only ablation")
     p.add_argument("--tp2-sampler-rescue", action=argparse.BooleanOptionalAction, default=True,
@@ -104,6 +104,16 @@ def tp2_draft_requested(a):
     return compatible if a.tp2_spec_draft is None else a.tp2_spec_draft
 
 
+def device_requested(a,*,speculative=False):
+    if speculative:
+        compatible=(a.tp==2 and bool(a.draft_model) and a.dtype=="half" and not a.spec_timing and not a.tp2_spec_legacy)
+        flag=a.tp2_spec_device_fallback
+    else:
+        compatible=(a.tp==2 and not a.draft_model and a.dtype in ("half","bfloat16") and not a.tp2_serving_profile and a.tp2_decision_readback=="blocking")
+        flag=a.tp2_device_fallback
+    return compatible if flag is None else flag
+
+
 def validate(a):
     if len(a.devices.split(",")) != a.tp:
         raise ValueError("--devices must list exactly TP visible GPUs")
@@ -127,15 +137,15 @@ def validate(a):
     if (a.tp2_serving_profile or a.tp2_serving_shadow) and (
             a.tp!=2 or a.draft_model or a.reuse_stock or (a.tp2_serving_profile and a.tp2_serving_shadow)):
         raise ValueError("TP2 serving profiling/shadow requires ordinary TP2, no Stock reuse; run separately")
-    if a.tp2_device_fallback and (a.tp!=2 or a.draft_model or a.dtype not in ("half","bfloat16") or a.tp2_serving_profile or a.tp2_decision_readback!="blocking"):
+    if device_requested(a) and (a.tp!=2 or a.draft_model or a.dtype not in ("half","bfloat16") or a.tp2_serving_profile or a.tp2_decision_readback!="blocking"):
         raise ValueError("--tp2-device-fallback requires ordinary FP16/BF16 TP2 without host-only profile/readback ablation")
     if a.coverage_audit and (a.draft_model or a.reuse_stock or a.tp2_serving_profile or a.tp2_serving_shadow):
         raise ValueError("--coverage-audit requires ordinary serving without Stock reuse or shadow/profile")
     if a.tp2_spec_draft and (a.tp!=2 or not a.draft_model or a.dtype!="half"):
         raise ValueError("--tp2-spec-draft requires FP16 TP2 EAGLE3")
-    if a.tp2_spec_device_profile and (not a.tp2_spec_device_fallback or not a.spec_shadow or a.spec_timing):
+    if a.tp2_spec_device_profile and (not device_requested(a,speculative=True) or not a.spec_shadow or a.spec_timing):
         raise ValueError("--tp2-spec-device-profile needs --tp2-spec-device-fallback and --spec-shadow")
-    if a.tp2_spec_device_fallback and (a.tp!=2 or not a.draft_model or a.dtype!="half" or a.spec_timing or a.tp2_spec_legacy):
+    if device_requested(a,speculative=True) and (a.tp!=2 or not a.draft_model or a.dtype!="half" or a.spec_timing or a.tp2_spec_legacy):
         raise ValueError("--tp2-spec-device-fallback requires standard compact stochastic FP16 TP2 EAGLE3 without timing ablation")
     if a.tp2_decision_readback!="blocking" and (a.tp!=2 or a.draft_model):
         raise ValueError("--tp2-decision-readback pinned_event requires ordinary TP2")
@@ -215,7 +225,7 @@ def server_env(a, mode, witness_dir=None, base=None):
             env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 or tp2_draft_requested(a) else "0",
                        LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
             if a.spec_shadow:env["LIGHTHEAD_SPEC_TARGET_SHADOW"]="1"
-            if a.tp2_spec_device_fallback:env["LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK"]="1"
+            env["LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK"]="1" if device_requested(a,speculative=True) else "0"
             if a.tp2_spec_device_profile:env["LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE"]="1"
             if a.spec_timing:env["LIGHTHEAD_TP2_SPEC_TIMING" if a.tp==2 else "LIGHTHEAD_SPEC_TIMING"]="1"
             if a.tp==2:
@@ -226,7 +236,7 @@ def server_env(a, mode, witness_dir=None, base=None):
             env.update(LIGHTHEAD_TP2_QUERY_FALLBACK="1",LIGHTHEAD_TP2_QUERY_MODE=a.tp2_query_mode,
                        LIGHTHEAD_TP2_SAMPLER_RESCUE="1" if a.tp2_sampler_rescue else "0",
                        LIGHTHEAD_TP2_TOKEN_REPAIR="1" if a.tp2_token_repair else "0")
-            if a.tp2_device_fallback:env["LIGHTHEAD_TP2_DEVICE_FALLBACK"]="1"
+            env["LIGHTHEAD_TP2_DEVICE_FALLBACK"]="1" if device_requested(a) else "0"
             if a.tp2_decision_readback!="blocking":
                 env["LIGHTHEAD_TP2_DECISION_READBACK"]=a.tp2_decision_readback
             if a.tp2_serving_profile:env["LIGHTHEAD_TP2_SERVING_PROFILE"]="1"
@@ -528,6 +538,11 @@ def reuse_stock(source, manifest, a):
 
 def run(a):
     validate(a)
+    required_device=a.tp2_device_fallback is True
+    required_spec_device=a.tp2_spec_device_fallback is True
+    a=argparse.Namespace(**vars(a))
+    a.tp2_device_fallback=device_requested(a)
+    a.tp2_spec_device_fallback=device_requested(a,speculative=True)
     if not shutil.which("vllm"):raise RuntimeError("vllm executable not found")
     root=a.out.resolve()
     if root.exists():raise FileExistsError(f"output directory already exists: {root}")
@@ -540,7 +555,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
@@ -715,9 +730,11 @@ def run(a):
             if mode=="lighthead":
                 log=(folder/"server.log").read_text(errors="replace")
                 if a.tp2_device_fallback and not device_fallback_evidence(log)["ready_shapes"]:
-                    raise RuntimeError("no common device fallback shape qualified; see lighthead/server.log")
+                    if required_device:raise RuntimeError("no common device fallback shape qualified; see lighthead/server.log")
+                    print("[serving] WARNING: auto device fallback not qualified; host route retained",flush=True)
                 if a.tp2_spec_device_fallback and not spec_device_evidence(log)["ready_shapes"]:
-                    raise RuntimeError("no common spec device fallback shape qualified; see lighthead/server.log")
+                    if required_spec_device:raise RuntimeError("no common spec device fallback shape qualified; see lighthead/server.log")
+                    print("[serving] WARNING: auto spec device fallback not qualified; host route retained",flush=True)
                 if a.draft_model:
                     spec_evidence=speculative_evidence(log,a.tp)
                     shapes=spec_evidence["target_shapes"]
@@ -744,14 +761,16 @@ def run(a):
             write(root/"manifest.json",manifest)
             print("[serving] TP2 device fallback:",device_evidence,flush=True)
             if not device_evidence["ready_shapes"] or not device_evidence["replay"]:
-                raise RuntimeError("device fallback not observed; see server.log (timed numbers are not device-only)")
+                if required_device:raise RuntimeError("device fallback not observed; see server.log (timed numbers are not device-only)")
+                print("[serving] WARNING: auto device replay not observed; timed numbers are not device-only",flush=True)
         if mode=="lighthead" and a.tp2_spec_device_fallback:
             spec_device=spec_device_evidence((folder/"server.log").read_text(errors="replace"))
             manifest["spec_device_evidence"]=spec_device
             write(root/"manifest.json",manifest)
             print("[serving] TP2 spec device fallback:",spec_device,flush=True)
             if not spec_device["ready_shapes"] or not spec_device["replay"]:
-                raise RuntimeError("spec device fallback not observed; see server.log")
+                if required_spec_device:raise RuntimeError("spec device fallback not observed; see server.log")
+                print("[serving] WARNING: auto spec device replay not observed; timed numbers are not device-only",flush=True)
         csvwrite(root/"summary.csv",summary(rows,a,evidence,shapes,spec_evidence))
     result=summary(rows,a,evidence,shapes,spec_evidence)
     manifest.update(complete=True,lighthead_qualified_shapes=shapes,speculative_evidence=spec_evidence)

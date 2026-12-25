@@ -34,7 +34,7 @@ class ServerBenchmarkTests(unittest.TestCase):
 
     def test_tp2_dynamic_serving_diagnostics(self):
         with tempfile.TemporaryDirectory() as d:
-            a=self.args(d);a.tp=2;a.devices='0,1'
+            a=self.args(d);a.tp=2;a.devices='0,1';a.tp2_device_fallback=False
             calls=[]
             @contextlib.contextmanager
             def fake_server(arg,mode,log,*,witness_dir=None):
@@ -139,7 +139,7 @@ class ServerBenchmarkTests(unittest.TestCase):
                 self.assertNotIn('LIGHTHEAD_INITIAL_TOKEN_EARLY_EXIT',env)
             self.assertEqual(stock['USE_LIGHTHEAD'],'0')
             self.assertEqual(lh['USE_LIGHTHEAD'],'1')
-            self.assertFalse(a.spec_sparse_union)
+            self.assertTrue(a.spec_sparse_union)
             self.assertNotIn('LIGHTHEAD_SPEC_SPARSE_UNION',lh)
 
             self.assertEqual(witness['VLLM_PLUGINS'],'lighthead')
@@ -159,7 +159,8 @@ class ServerBenchmarkTests(unittest.TestCase):
     def test_device_fallback_opt_in_and_replay_evidence(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)
-            self.assertFalse(a.tp2_device_fallback)
+            self.assertIsNone(a.tp2_device_fallback)
+            self.assertFalse(b.device_requested(a))
             a.tp2_device_fallback=True
             with self.assertRaisesRegex(ValueError,"ordinary FP16/BF16 TP2"):b.validate(a)
             a.tp=2;a.devices='0,1'
@@ -188,6 +189,28 @@ class ServerBenchmarkTests(unittest.TestCase):
             self.assertEqual(e['shadow_fallback_rows'],32)
             self.assertEqual(e['shadow_forced_steps'],2)
             self.assertFalse(b.device_fallback_evidence(log.splitlines()[0])['replay'])
+
+    def test_default_device_routes_and_explicit_ablation(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.tp=2;a.devices='0,1'
+            for dtype in ('half','bfloat16'):
+                a.dtype=dtype
+                self.assertTrue(b.device_requested(a))
+                self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_DEVICE_FALLBACK'],'1')
+            a.tp2_device_fallback=False
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_DEVICE_FALLBACK'],'0')
+            a.tp2_device_fallback=None
+            a.tp2_serving_profile=True
+            self.assertFalse(b.device_requested(a))
+            a.tp2_serving_profile=False
+            a.draft_model='example/draft';a.dtype='half'
+            self.assertTrue(b.device_requested(a,speculative=True))
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK'],'1')
+            a.tp2_spec_device_fallback=False
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK'],'0')
+            a.tp2_spec_device_fallback=None
+            a.dtype='bfloat16'
+            self.assertFalse(b.device_requested(a,speculative=True))
 
     def test_scheduler_and_readback_ablations(self):
         with tempfile.TemporaryDirectory() as d:

@@ -4,6 +4,31 @@ import os
 BASE_BITS=5
 REFINEMENTS=3
 DEFAULT_MAX_M=16
+SERVING_MAX_M=32
+
+# Public serving only; diagnostics/benchmarks can explicitly choose 0.
+SERVING_FAST_DEFAULTS={
+    'VLLM_USE_FLASHINFER_SAMPLER':'0',
+    'LIGHTHEAD_SPEC_DRAFT':'1',
+    'LIGHTHEAD_SPEC_SPARSE_UNION':'1',
+    'LIGHTHEAD_TP2_DEVICE_FALLBACK':'1',
+    'LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK':'1',
+}
+
+
+def serving_recovery_min_bytes(peer_bytes,vocab,rows,*,speculative=False,softcap=False):
+    # Conservative admission floor before allocating the replicated shard.
+    # A shared FP32 filter, native outputs and (if used) softcap/spec
+    # scratch plus guard space for captures and transient qualification.
+    bytes_per_logit=12 if speculative or softcap else 8
+    return peer_bytes+vocab*rows*bytes_per_logit+512*1024**2
+
+
+def serving_default_base_bits(model_type,dtype,*,speculative=False):
+    # Match the measured ordinary Gemma4 BF16 configuration. Other
+    # architectures and every speculative route retain progressive INT5.
+    return 7 if not speculative and model_type in ('gemma4','gemma4_text') and str(dtype) in ('bfloat16','torch.bfloat16') else BASE_BITS
+
 
 
 BENCHMARK_MP_ENV='VLLM_ENABLE_V1_MULTIPROCESSING'

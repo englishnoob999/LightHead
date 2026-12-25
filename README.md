@@ -5,6 +5,37 @@ acceleration that improved end-to-end throughput.
 
 ## Performance and correctness
 
+### HTTP serving benchmarks (NVIDIA L40S)
+
+Stochastic target sampling (temperature 0.6, top-k 20, top-p 0.95);
+only the EAGLE3 draft is greedy. Values are output tokens/s,
+**Stock vLLM with native Triton top-k/top-p → LightHead**. These are
+server-mode measurements using Spec-Bench, not offline generation results.
+
+| Model | TP | Decoding | C1 | C8 | C16 | C32 |
+|---|---:|---|---:|---:|---:|---:|
+| Qwen3.5-9B GPTQ INT4 | 1 | Plain | 89.94 → **104.30** (+15.97%) | 584.24 → **654.72** (+12.06%) | 964.12 → **1067.23** (+10.69%) | 1449.24 → **1566.67** (+8.10%) |
+| Qwen3.5-9B GPTQ INT4 | 1 | EAGLE3 | 156.13 → **178.88** (+14.57%) | 904.40 → **975.31** (+7.84%) | 1341.53 → **1390.69** (+3.66%) | 1626.12 → **1644.28** (+1.12%) |
+| Qwen3.5-9B GPTQ INT4 | 2 | Plain | 152.80 → **168.17** (+10.06%) | 915.27 → **994.50** (+8.66%) | 1419.58 → **1531.12** (+7.86%) | 1972.29 → **2111.09** (+7.04%) |
+| Qwen3.5-9B GPTQ INT4 | 2 | EAGLE3 | 226.90 → **243.09** (+7.14%) | 1248.40 → **1355.47** (+8.58%) | 1744.27 → **1907.96** (+9.38%) | 2083.25 → **2341.54** (+12.40%) |
+| Qwen3.6-35B-A3B AWQ | 1 | Plain | 130.26 → **146.63** (+12.57%) | 568.22 → **599.71** (+5.54%) | 791.63 → **824.41** (+4.14%) | 1111.96 → **1134.46** (+2.02%) |
+| Gemma4-26B-A4B AWQ | 1 | Plain BF16 | 147.99 → **168.01** (+13.53%) | 619.54 → **657.20** (+6.08%) | 926.63 → **968.45** (+4.51%) | 1365.65 → **1389.83** (+1.77%) |
+| Gemma4-26B-A4B AWQ | 2 | Plain BF16 | 201.63 → **207.64** (+2.98%) | 875.46 → **895.71** (+2.31%) | 1286.19 → **1323.96** (+2.94%) | 1831.63 → **1901.42** (+3.81%) |
+
+Qwen3.5-9B's four configurations passed same-state Native checks:
+124,743 target rows/tokens and 63,256 draft rows, with zero observed
+mismatches. Gemma4-26B BF16 TP2 passed 24,155 checked rows with zero mismatches
+and 99.72% device-only replay. These are empirical checks under matching
+hidden states and sampling metadata, not a universal floating-point proof.
+
+These are initial one-repeat server results with a reused Stock baseline.
+The two MoE TP1 rows are from the earlier server matrix; Qwen3.6 TP2 is
+being remeasured. See [serving results, coverage, versions and commands](docs/SERVING_RESULTS.md).
+The default-enablement change itself is awaiting GPU regression testing.
+
+<details>
+<summary>Historical offline benchmark results</summary>
+
 On NVIDIA DGX Spark (GB10), LightHead improves end-to-end throughput by **16.33–26.79%** over vLLM with Qrita and **21.57–28.08%** over vLLM without Qrita, with 100% token agreement against the Qrita-disabled reference in all evaluated runs.
 
 ### NVIDIA DGX Spark (GB10)
@@ -73,6 +104,8 @@ Set `VLLM_ENABLE_V1_MULTIPROCESSING=0` before running
 `benchmark_speed.py` for reproducible comparisons. For throughput-only
 measurements with multiprocessing, explicitly pass `--allow-multiprocessing`.
 
+</details>
+
 ## How it works
 
 1. Use Humming Native INT5 for a fast approximate projection over the full vocabulary.
@@ -97,19 +130,24 @@ USE_LIGHTHEAD=1 \
   vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --max-num-seqs 16
 ```
 
-FP16 acceleration supports TP=1 and TP=2. For experimental BF16 at TP=1,
-larger batch shapes, and model compatibility, see the [serving guide](docs/PLUGIN.md).
+FP16 and qualified ordinary BF16 acceleration support TP=1 and TP=2.
+In performance mode, ordinary serving captures up to 32 logits rows by default
+(bounded by the engine's configured maximum). Qualified TP2 device recovery
+and greedy draft acceleration are attempted automatically with
+`USE_LIGHTHEAD=1`. Memory/layout/qualification failures retain the existing
+host or Stock paths. Explicit vLLM settings are respected; see the
+[serving guide](docs/PLUGIN.md) for opt-outs and compatibility.
 
 ### Speculative decoding with EAGLE-3
 
 This example enables LightHead on the target and draft heads at TP=1.
-Use greedy requests (`temperature: 0`) for target acceleration.
+Use stochastic target requests (e.g., temperature 0.6, top-k 20, top-p 0.95); only the draft is greedy.
 The example sets vLLM's context limit to 2048 tokens. Adjust `--max-model-len`
 for your workload.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 USE_LIGHTHEAD=1 \
-LIGHTHEAD_SPEC_DRAFT=1 vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --tensor-parallel-size 1 \
+vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --tensor-parallel-size 1 \
   --max-model-len 2048 --max-num-seqs 1 \
   --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
   --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"draft_sample_method":"greedy","rejection_sample_method":"standard"}'

@@ -69,7 +69,7 @@ def parser():
     p.add_argument("--startup-timeout", type=float, default=3600)
     p.add_argument("--client-timeout", type=float, default=1800)
     p.add_argument("--retries", type=int, default=0, help="Extra attempts per failed pair during this invocation")
-    p.add_argument("--spec-sparse-union", action=argparse.BooleanOptionalAction, default=False, help="Experimental speculative sparse union (default off)")
+    p.add_argument("--spec-sparse-union", action=argparse.BooleanOptionalAction, default=True, help="Speculative sparse union (default on)")
     p.add_argument("--skip-witness", action="store_true", help="Skip untimed native sampler witness; Stock remains unverified")
     p.add_argument("--dry-run", action="store_true", help="Print all commands without starting servers")
     return p
@@ -183,7 +183,7 @@ def settings(a):
     return dict(devices=a.devices,concurrency=a.concurrency,repeats=a.repeats,
                 num_prompts=a.num_prompts,output_len=a.output_len,warmups=a.warmups,
                 dataset_sha256=sha(a.input_dataset),skip_witness=a.skip_witness,
-                spec_sparse_union=a.spec_sparse_union,tp2_spec_draft_mode="native",
+                spec_sparse_union=a.spec_sparse_union,tp2_spec_draft_mode="native",fast_defaults_version=2,
                 cases=[asdict(c) for c in cases()])
 
 

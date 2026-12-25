@@ -217,7 +217,7 @@ directory for retries, or increase `--num-prompts`, `--output-len` and
 
 ### Development: ordinary TP2 BF16 device-only fallback
 
-The explicit `--tp2-device-fallback` option now accepts BF16 ordinary TP2,
+The ordinary TP2 device-only route accepts BF16,
 including the existing reviewed Gemma softcap adapter. No new speculative
 BF16 route is admitted. Both ranks must qualify the actual-M replica against
 the stock model-state logits before the GPU-only fallback is usable. Softcap
@@ -235,3 +235,18 @@ Run the TP2 device-fallback CUDA test first, then run the untimed
 `--tp2-serving-shadow --tp2-device-fallback` audit on the actual BF16 model.
 The shadow must pass and report device replay plus forced fallback before
 using the new route in throughput results.
+
+
+### Public default parity
+
+Public performance mode resolves the proven device recovery, speculative
+greedy draft, sparse Native union and native Triton sampler settings by
+default. An explicit environment override always wins. Ordinary M defaults
+to at most 32 and respects model/scheduler geometry; the existing higher
+explicit limits still work. BF16 Gemma4 selects progressive INT7 unless
+overridden. No request sampling, speculative method, scheduler, or graph
+mode is silently rewritten. Device recovery requires shared compatibility
+and memory admission on both ranks, then the existing actual-M
+qualification. The new defaults must be validated with actual GPU replay.
+The benchmark CLI supports `--no-tp2-device-fallback` and
+`--no-tp2-spec-device-fallback` for historical host-only ablations.

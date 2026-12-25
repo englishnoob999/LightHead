@@ -42,12 +42,22 @@ behind candidate screening. Disable it with `USE_LIGHTHEAD=0` or exclude
   decision and can rescue individual queries or fall back to the original runner.
 - Ordinary serving supports TP1 and TP2. TP1 automatically attempts exact
   row-local direct rescore at M>=16 for qualified FP16 heads without softcap;
-  unresolved rows use the original qualified Native union. TP2 uses `direct_fused` query-local
+  unresolved rows use the original qualified Native union. TP2 uses `direct_fused_global` query-local
   fallback by default. Its compact sampler requires matching GPU/sampler
   contracts and exactly two world ranks.
-- The plugin leaves ordinary scheduler, prefix caching, async scheduling,
-  batch sharding and global sampler selection intact. Their combined dynamic
-  behavior still needs GPU validation with LightHead.
+- The plugin leaves scheduler, prefix caching, async scheduling and batch
+  sharding settings intact. In public performance mode it defaults
+  `VLLM_USE_FLASHINFER_SAMPLER=0` to use the measured native Triton sampler;
+  an explicit user value (including 1) is respected. Unsupported sampler
+  combinations retain the existing host/Stock route.
+- Ordinary TP2 automatically attempts device-only recovery for qualified
+  native FP16/BF16 (including reviewed softcap). FP16 TP2 EAGLE3 additionally
+  attempts compact device-only target recovery. Both require a common
+  actual-M qualification and an extra native LM-head shard on each rank.
+  A conservative pre-allocation memory floor reserves explicit KV-cache
+  bytes; on rejection the existing host route remains. Capture memory is
+  device-dependent; reduce max M or disable the recovery flags if needed.
+  These are startup attempts, not claims that every shape will qualify.
 
 ```bash
 curl -sS http://127.0.0.1:8000/v1/completions \
@@ -309,8 +319,8 @@ already-certified rows. Set `LIGHTHEAD_SPEC_DRAFT_MODE=native` or
 `LIGHTHEAD_SPEC_TARGET_MODE=native` to compare with the original union route.
 The optional `LIGHTHEAD_ROW_FALLBACK=1` applies to the Native target route.
 
-Set `LIGHTHEAD_SPEC_DRAFT=1` to qualify the greedy draft LM head from its own
-weights on TP1. The draft path counts one row per proposal request. It supports
+Public performance mode attempts to qualify the greedy draft LM head from its own
+weights on TP1 by default. Set `LIGHTHEAD_SPEC_DRAFT=0` to disable it. The draft path counts one row per proposal request. It supports
 standalone `draft_model` checkpoints with the reviewed model/head layouts and
 the native `Eagle3LlamaForCausalLM` implementation with a compatible vLLM sampling API. The EAGLE-3
 path selects the best certified candidate directly in the target vocabulary,
@@ -368,7 +378,6 @@ remains capped at 128, and the larger shapes need additional graph workspace.
 ```bash
 export CUDA_VISIBLE_DEVICES=0
 export USE_LIGHTHEAD=1
-export LIGHTHEAD_SPEC_DRAFT=1
 
 vllm serve Qwen/Qwen3-8B --dtype half --tensor-parallel-size 1 \
   --max-model-len 2048 --max-num-seqs 1 \
@@ -401,11 +410,15 @@ acceptance length alone does not establish token-by-token agreement.
 |---|---|---|
 | `USE_LIGHTHEAD` | unset | Enable LightHead and accept the numerical assumptions |
 | `LIGHTHEAD_MODE` | `performance` | Select performance or strict mode |
-| `LIGHTHEAD_MAX_M` | 16 ordinary; automatic up to 128 speculative | Maximum captured logits rows (ordinary max 64; experimental TP speculative max 512) |
+| `LIGHTHEAD_MAX_M` | 32 ordinary performance; automatic up to 128 speculative | Maximum captured logits rows (ordinary max 64; experimental TP speculative max 512) |
 | `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated exact capture shapes |
 | `LIGHTHEAD_EXPERIMENTAL_BF16` | 1 in ordinary performance mode | Set 0 to disable experimental BF16; strict requires opt-in |
 | `LIGHTHEAD_PRESERVE_MATMUL_PRECISION` | 0 | Preserve BF16 reduction settings and bypass incompatible heads |
-| `LIGHTHEAD_SPEC_DRAFT` | TP1: off; TP2: on | Enable qualified greedy draft heads; set 0 to disable |
+| `LIGHTHEAD_SPEC_DRAFT` | 1 in public performance mode | Enable qualified greedy draft heads; set 0 to disable |
+| `LIGHTHEAD_TP2_DEVICE_FALLBACK` | 1 in public performance mode | Attempt qualified device-only ordinary TP2 recovery; 0 restores the host route |
+| `LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK` | 1 in public performance mode | Attempt qualified FP16 TP2 speculative target device recovery; 0 restores the host route |
+| `LIGHTHEAD_SPEC_SPARSE_UNION` | 1 in public performance mode | Compact validated Native rescue lists; 0 ablates |
+| `VLLM_USE_FLASHINFER_SAMPLER` | 0 if unset in public performance mode | Use the measured native Triton sampler; explicit 1 remains respected |
 | `LIGHTHEAD_TP2_SPEC_DRAFT_MODE` | native | TP2 greedy draft: Native compact winner exchange; experimental certified screening |
 | `LIGHTHEAD_SPEC_TARGET_SAMPLING` | stochastic | TP1/TP2 target: finite stochastic sampling or legacy greedy-only |
 | `LIGHTHEAD_SPEC_TARGET_TOP_K` | min(20, seed count) | Maximum supported finite top-k for stochastic target |
@@ -423,7 +436,7 @@ Research settings, including coarse bit widths, residual stages, seed count,
 TP2 query modes and the split-INT8 variants, are documented in
 [TP1 experiments](research/TP1.md), [TP2 experiments](research/TP2.md) and
 [split INT8](SPLIT_INT8.md). The production default is INT5 with three
-one-bit residual refinements and 32 seeds.
+one-bit residual refinements and 32 seeds; ordinary Gemma4 BF16 uses INT7 to match the measured configuration. Explicit bit-width settings override the default.
 
 ## Startup and caching
 
