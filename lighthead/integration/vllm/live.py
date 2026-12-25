@@ -724,6 +724,9 @@ def install(runtime_config):
                         stock=stock_projection(probe)
                         actual=materialize(p) if p.spec_compact else p.y
                         if not validate_sampling_projection(stock,actual,p.spec_max_k,support_only=p.spec_rowwise):
+                            if p.spec_tile_max_seed or p.spec_tiled_seed:
+                                from lighthead.native.lt_backend.spec_qualification import projection_issue
+                                print(f'[LightHead] spec seed qualification M={m} direct={p.spec_direct_mode} tile_max={p.spec_tile_max_per_tile}: {projection_issue(stock,actual,p.spec_max_k,p)}',flush=True)
                             raise SpecSamplingQualificationError(f'LightHead {role} candidate/native-filter mismatch M={m}')
                         if p.spec_compact and not check_results(p,stock):
                             raise SpecSamplingQualificationError(f'LightHead {role} compact rejection mismatch M={m}')
@@ -767,7 +770,15 @@ def install(runtime_config):
                         attempts.append(dict(path_options,draft_rescue_q=0))
                     if path_options.get('spec_rowwise'):
                         if path_options.get('spec_tiled_seed') or path_options.get('spec_tile_max_seed'):
-                            attempts.append(dict(attempts[-1],spec_tiled_seed=False,spec_tile_max_seed=False))
+                            # If new seeds move near-cutoff tokens from the
+                            # empirical point-rescore route into terminal dots,
+                            # try the pre-existing directed interval certificate.
+                            # Keep the same strict qualification on all attempts;
+                            # if exact mode fails, restore the original selector
+                            # AND its original direct mode before other ablations.
+                            if path_options.get('spec_direct') and path_options.get('spec_direct_mode')=='qualified':
+                                attempts.append(dict(attempts[-1],spec_direct_mode='exact'))
+                            attempts.append(dict(path_options,spec_tiled_seed=False,spec_tile_max_seed=False))
                         if path_options.get('spec_rescue_qs'):
                             # Retry the identical legacy path first, before
                             # disabling unrelated compact/direct optimizations.
@@ -790,7 +801,7 @@ def install(runtime_config):
                             break
                         except Exception as exc:
                             if attempt_index+1==len(attempts):raise
-                            print(f'[LightHead] TP1 speculative {role} M={m} optimized route unavailable (compact={attempt.get("spec_compact",False)}, direct={attempt.get("spec_direct",False)}, Q={attempt.get("spec_rescue_q",0)}, buckets={attempt.get("spec_rescue_qs",())}, tile_max={attempt.get("spec_tile_max_per_tile",1) if attempt.get("spec_tile_max_seed") else 0}): {exc}; trying fallback',flush=True)
+                            print(f'[LightHead] TP1 speculative {role} M={m} optimized route unavailable (compact={attempt.get("spec_compact",False)}, direct={attempt.get("spec_direct",False)}, direct_mode={attempt.get("spec_direct_mode","qualified")}, Q={attempt.get("spec_rescue_q",0)}, buckets={attempt.get("spec_rescue_qs",())}, tile_max={attempt.get("spec_tile_max_per_tile",1) if attempt.get("spec_tile_max_seed") else 0}): {exc}; trying fallback',flush=True)
                             p=None
                             torch.cuda.synchronize(w.device)
                 except SpecSamplingQualificationError as exc:
@@ -954,7 +965,8 @@ def install(runtime_config):
                 tile_max_ms=[m for m,p in paths.items() if p.spec_tile_max_seed]
                 plugin.LOADED['lighthead_runtime']['speculative_target_sampling_tile_max_seed_shapes']=tile_max_ms
                 tile_max_counts={m:paths[m].spec_tile_max_per_tile for m in tile_max_ms}
-                print(f'[LightHead] TP1 speculative target_sampling tile-max seed qualified M={tile_max_ms}; per_tile={tile_max_counts}',flush=True)
+                tile_max_direct={m:paths[m].spec_direct_mode if paths[m].spec_direct else 'off' for m in tile_max_ms}
+                print(f'[LightHead] TP1 speculative target_sampling tile-max seed qualified M={tile_max_ms}; per_tile={tile_max_counts}; direct={tile_max_direct}',flush=True)
                 compact_ms=[m for m,p in paths.items() if p.spec_compact]
                 stoch_direct_ms=[m for m,p in paths.items() if p.spec_direct]
                 meta_runtime=plugin.LOADED['lighthead_runtime']
@@ -963,7 +975,8 @@ def install(runtime_config):
                 candidate_ms=[m for m in compact_ms if bool(paths[m].spec_sampler_rescue_enabled.item())]
                 meta_runtime['speculative_target_sampling_candidate_rescue_shapes']=candidate_ms
                 print(f'[LightHead] TP1 speculative target_sampling candidate sampler rescue M={candidate_ms}',flush=True)
-                print(f'[LightHead] TP1 speculative target_sampling compact qualified M={compact_ms}; stochastic direct M={stoch_direct_ms}; direct mode={("exact" if os.getenv("LIGHTHEAD_SPEC_STOCH_DIRECT")=="exact" else "qualified")}',flush=True)
+                direct_modes={m:paths[m].spec_direct_mode for m in stoch_direct_ms}
+                print(f'[LightHead] TP1 speculative target_sampling compact qualified M={compact_ms}; stochastic direct M={stoch_direct_ms}; direct mode={("exact" if os.getenv("LIGHTHEAD_SPEC_STOCH_DIRECT")=="exact" else "qualified")}; direct modes={direct_modes}',flush=True)
                 if compact_ms:
                     tie_policies={m:paths[m].spec_native_ties for m in compact_ms}
                     print(f'[LightHead] TP1 speculative target_sampling native tie policy M={tie_policies} (0=all ties, 1=exact K, 2=native tie rescue)',flush=True)
