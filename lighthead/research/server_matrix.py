@@ -27,6 +27,8 @@ DRAFT = "BLR2/Eagle3-Qwen3.5-9B"
 QWEN36 = "QuantTrio/Qwen3.6-35B-A3B-AWQ"
 GEMMA = "axteam/gemma-4-26B-A4B-it-AWQ-4bit"
 GEMMA_E4B = "google/gemma-4-E4B-it-qat-w4a16-ct"
+QWEN38 = "RedHatAI/Qwen3.8-27B-INT4"
+QWEN4 = "Brian6145/Qwen4-35B-A3B-AWQ-INT4"
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -40,6 +42,18 @@ class Case:
     kv_gib: int
     utilization: float
     draft: str | None = None
+    mtp: bool = False
+    mtp_index_share: bool = False
+
+    @property
+    def decoding(self):return "mtp" if self.mtp else "eagle3" if self.draft else "plain"
+
+    def manifest(self):
+        # Do not invalidate preexisting eight/12-pair resume manifests.
+        out=asdict(self)
+        if not self.mtp:
+            out.pop("mtp");out.pop("mtp_index_share")
+        return out
 
 
 def cases(a=None):
@@ -55,6 +69,17 @@ def cases(a=None):
         Case("gemma4_26b_plain_tp2", GEMMA, 2, "bfloat16", 7, 8, .9),
     ]
     if a is not None:
+        if getattr(a,"modern_qwen",False):
+            result=[]
+            for name,model,kvs,utils in (
+                ("qwen38_27b",QWEN38,(8,4),(.9,.6)),
+                ("qwen4_35b",a.qwen4_model,(4,4),(.9,.9))):
+                for tp in (1,2):
+                    opts=(model,tp,"half",5,kvs[tp-1],utils[tp-1])
+                    result.append(Case(f"{name}_plain_tp{tp}",*opts))
+                    result.append(Case(f"{name}_mtp_tp{tp}",*opts,mtp=True,mtp_index_share=name=="qwen4_35b"))
+            if getattr(a,"qwen36_draft",None) or getattr(a,"include_gemma_e4b",False):
+                raise ValueError("--modern-qwen is a separate eight-pair matrix")
         if getattr(a,"qwen36_draft",None):
             draft=str(a.qwen36_draft.resolve())
             result.extend([
@@ -78,6 +103,9 @@ def cases(a=None):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, default=Path("runs/server_night"))
+    p.add_argument("--modern-qwen",action="store_true",help="Only Qwen3.8-27B and Qwen4-35B; plain and native MTP, TP1/TP2; require same-state MTP audit")
+    p.add_argument("--qwen4-model",default=QWEN4,help="Override Qwen4 checkpoint in the modern matrix (must include native MTP)")
+    p.add_argument("--mtp-tokens",type=int,choices=(1,2,3),default=2)
     p.add_argument("--include-gemma-e4b",action="store_true",help="Add Gemma 4 E4B QAT INT4 BF16 ordinary TP1/TP2")
     p.add_argument("--qwen36-draft",type=Path,help="Add Qwen3.6-35B TP1/TP2 EAGLE3 using this converted local vLLM checkpoint")
     p.add_argument("--matrix-case",nargs="+",help="Run only these enabled case keys")
@@ -127,6 +155,10 @@ def command(a, case, out):
            "--temperature", ".6", "--top-k", "20", "--top-p", ".95", "--seed", "1270000",
            "--max-model-len", "8192", "--max-num-batched-tokens", "32768",
            "--allow-witness-failure", "--out", str(out)]
+    if case.mtp:
+        cmd += ["--mtp","--num-speculative-tokens",str(a.mtp_tokens),
+                "--spec-sparse-union" if a.spec_sparse_union else "--no-spec-sparse-union"]
+        if case.mtp_index_share:cmd+=["--mtp-index-share"]
     if case.draft:
         cmd += ["--draft-model", case.draft, "--num-speculative-tokens", "3",
                 "--spec-sparse-union" if a.spec_sparse_union else "--no-spec-sparse-union"]
@@ -135,6 +167,14 @@ def command(a, case, out):
     if a.skip_witness:
         cmd += ["--skip-witness"]
     return cmd
+
+
+def mtp_shadow_command(a,case,path):
+    import copy
+    trial=copy.copy(a)
+    trial.repeats=1
+    trial.num_prompts=min(a.num_prompts,max(64,max(a.concurrency)))
+    return command(trial,case,path.with_name(path.name+"-shadow"))+["--spec-shadow"]
 
 
 def utcnow():
@@ -150,15 +190,20 @@ def read_completed(out, case, a):
         settings=manifest["settings"]
         if (settings.get("model")!=case.model or settings.get("tp")!=case.tp
             or settings.get("dtype")!=case.dtype or settings.get("draft_model")!=case.draft
+            or settings.get("mtp",False)!=case.mtp
             or settings.get("concurrency")!=a.concurrency or settings.get("repeats")!=a.repeats):
             return None
+        if case.mtp:
+            shadow=read(out.with_name(out.name+"-shadow")/"shadow_accuracy.json")
+            if not shadow.get("passed") or not (manifest.get("speculative_evidence") or {}).get("target_replay"):
+                return None
         with (out/"summary.csv").open(newline="",encoding="utf-8") as f:
             rows=list(csv.DictReader(f))
         if len(rows)!=len(a.concurrency) or {int(r["c"]) for r in rows}!=set(a.concurrency):
             return None
         for r in rows:
             if (r["model"]!=case.model or int(r["tp"])!=case.tp
-                or r.get("decoding")!=("eagle3" if case.draft else "plain")
+                or r.get("decoding")!=case.decoding
                 or int(r["stock_repeats"])!=a.repeats or int(r["lighthead_repeats"])!=a.repeats
                 or not all(math.isfinite(float(r[k])) and float(r[k])>0 for k in ("stock_tok_s","lighthead_tok_s"))):
                 return None
@@ -186,7 +231,7 @@ def report(root, manifest, a):
                 r=by_c[c]
                 s,l=float(r["stock_tok_s"]),float(r["lighthead_tok_s"])
                 mark="\\*" if r["stock_sampler"]=="stock_unverified" else ""
-                if status not in (("target_replay_only","target_and_draft_replay") if case.tp==2 and case.draft else
+                if status not in (("target_replay_only",) if case.mtp else ("target_replay_only","target_and_draft_replay") if case.tp==2 and case.draft else
                                   ("target_and_draft_replay",) if case.draft else ("qualified",)):
                     mark+="†"
                 cells.append(f"{s:.2f} → **{l:.2f}** ({100*(l/s-1):+.2f}%){mark}")
@@ -194,21 +239,25 @@ def report(root, manifest, a):
             cell=" | ".join(cells)
         else:
             status=entry.get("status","pending");sampler="—";cell=" | ".join("—" for _ in a.concurrency)
-        lines.append(f"| {case.model} | {case.tp} | {'EAGLE3 (3 tokens)' if case.draft else 'Plain'} | {status} | {sampler} | {cell} |")
+        decoding=f"MTP ({a.mtp_tokens} tokens, Native draft)" if case.mtp else "EAGLE3 (3 tokens)" if case.draft else "Plain"
+        lines.append(f"| {case.model} | {case.tp} | {decoding} | {status} | {sampler} | {cell} |")
     lines += ["","\\* Stock native Triton dispatch was not established for this concurrency.",
               "† LightHead qualification or expected replay evidence was not established. Inspect server logs.",
               "TP2 EAGLE3 requests Native compact greedy draft and stochastic target acceleration. The status reports observed replay."]
+    if any(c.mtp for c in cases(a)):lines.append("MTP uses unchanged Native draft; target-only acceleration must pass its separate same-state audit.")
     if rows:csvwrite(root/"matrix_summary.csv",rows)
     (root/"matrix_summary.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
     return lines
 
 
 def settings(a):
-    return dict(devices=a.devices,concurrency=a.concurrency,repeats=a.repeats,
+    result=dict(devices=a.devices,concurrency=a.concurrency,repeats=a.repeats,
                 num_prompts=a.num_prompts,output_len=a.output_len,warmups=a.warmups,
                 dataset_sha256=sha(a.input_dataset),skip_witness=a.skip_witness,
                 spec_sparse_union=a.spec_sparse_union,tp2_spec_draft_mode="native",fast_defaults_version=2,
-                cases=[asdict(c) for c in cases(a)])
+                cases=[c.manifest() for c in cases(a)])
+    if any(c.mtp for c in cases(a)):result.update(mtp_tokens=a.mtp_tokens,mtp_shadow_required=True)
+    return result
 
 
 def execute(a, *, runner=subprocess.run):
@@ -216,7 +265,9 @@ def execute(a, *, runner=subprocess.run):
     root=a.out.resolve()
     if a.dry_run:
         for case in cases(a):
-            print(shlex.join(command(a,case,root/case.key/"attempt-001")))
+            path=root/case.key/"attempt-001"
+            if case.mtp:print(shlex.join(mtp_shadow_command(a,case,path)))
+            print(shlex.join(command(a,case,path)))
         return 0
     for case in cases(a):
         if case.model==QWEN36 and case.draft and not (Path(case.draft)/"config.json").is_file():
@@ -285,10 +336,27 @@ def run_locked(a,root,runner):
             print(f"[matrix {i}/{total}] START {case.key} → {log}",flush=True)
             try:
                 with log.open("w",encoding="utf-8") as f:
-                    f.write(shlex.join(cmd)+"\n");f.flush()
-                    result=runner(cmd,stdout=f,stderr=subprocess.STDOUT,cwd=REPO,
-                                  env={**os.environ,"PYTHONUNBUFFERED":"1"})
-                attempt["returncode"]=result.returncode
+                    can_measure=True
+                    if case.mtp:
+                        shadow_cmd=mtp_shadow_command(a,case,path)
+                        attempt["shadow_command"]=shadow_cmd
+                        attempt["shadow_path"]=str(path.with_name(path.name+"-shadow").relative_to(root))
+                        f.write(shlex.join(shadow_cmd)+"\n");f.flush()
+                        result=runner(shadow_cmd,stdout=f,stderr=subprocess.STDOUT,cwd=REPO,
+                                      env={**os.environ,"PYTHONUNBUFFERED":"1"})
+                        try:
+                            audit=read(path.with_name(path.name+"-shadow")/"shadow_accuracy.json")
+                            can_measure=result.returncode==0 and audit.get("passed") is True
+                        except (OSError,ValueError,TypeError):can_measure=False
+                        attempt["shadow_passed"]=can_measure
+                        if not can_measure:
+                            f.write("MTP shadow failed; skipping timed comparison for this case.\n")
+                            attempt["returncode"]=1
+                    if can_measure:
+                        f.write(shlex.join(cmd)+"\n");f.flush()
+                        result=runner(cmd,stdout=f,stderr=subprocess.STDOUT,cwd=REPO,
+                                      env={**os.environ,"PYTHONUNBUFFERED":"1"})
+                        attempt["returncode"]=result.returncode
             except KeyboardInterrupt:
                 entry["status"]="interrupted";attempt["finished_at"]=utcnow()
                 write(mp,manifest);report(root,manifest,a)

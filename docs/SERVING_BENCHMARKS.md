@@ -312,3 +312,23 @@ the same-state compact draft and original native consumer. A timed run
 must omit shadow. Native compact is the default after the L40S TP2 EAGLE3
 throughput experiment; certified screening remains an opt-in ablation.
 Check actual Native compact replay and same-state agreement for each new workload.
+
+
+### Experimental native MTP matrix (Qwen3.8 / Qwen4)
+
+Qwen3.8-27B and Qwen4-35B-A3B have native MTP, rather than requiring an
+external EAGLE3 checkpoint. The separate eight-pair matrix uses direct
+FP16/INT5 target acceleration with an unchanged greedy Native draft.
+MTP uses two draft tokens by default. Qwen4 requests MTP index sharing.
+Every MTP pair runs an untimed same-state target audit first and skips
+the throughput comparison if it fails. This is experimental; do not call
+an unqualified/bypassed run a LightHead speed result.
+
+```bash
+python scripts/benchmark_matrix.py --modern-qwen --repeats 3 --out runs/qwen_mtp_final
+```
+
+Use --qwen4-model to choose an alternate local/Hub Qwen4 checkpoint with
+native MTP. The default AWQ checkpoint relies on a compatible Qwen4 PLE
+loader. GPU memory admission, model-state compatibility and target replay
+must all qualify. No MTP draft acceleration is claimed.

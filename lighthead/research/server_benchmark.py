@@ -52,6 +52,8 @@ def parser():
                    help="Native local argmax + compact winner communication (default); certified is experimental")
     p.add_argument("--tp2-spec-device-profile", action="store_true",
                    help="Untimed same-state GPU-only TP2 target stage timings; requires --spec-shadow and device fallback")
+    p.add_argument("--mtp",action="store_true",help="Use checkpoint-native MTP, Native greedy draft and experimental LightHead stochastic target")
+    p.add_argument("--mtp-index-share",action="store_true",help="Qwen4 MTP index sharing (requires --mtp)")
     p.add_argument("--draft-model", help="Enable EAGLE3 using this compatible draft checkpoint")
     p.add_argument("--num-speculative-tokens", type=int, default=3)
     p.add_argument("--spec-shadow", action="store_true",
@@ -117,6 +119,14 @@ def parser():
     return p
 
 
+def spec_enabled(a):
+    return bool(a.draft_model or getattr(a,"mtp",False))
+
+
+def spec_method(a):
+    return "mtp" if getattr(a,"mtp",False) else "eagle3" if a.draft_model else "plain"
+
+
 def tp2_draft_requested(a):
     compatible=a.tp==2 and bool(a.draft_model) and a.dtype=="half"
     return compatible if a.tp2_spec_draft is None else a.tp2_spec_draft
@@ -124,15 +134,18 @@ def tp2_draft_requested(a):
 
 def device_requested(a,*,speculative=False):
     if speculative:
-        compatible=(a.tp==2 and bool(a.draft_model) and a.dtype=="half" and not a.spec_timing and not a.tp2_spec_legacy)
+        compatible=(a.tp==2 and spec_enabled(a) and a.dtype=="half" and not a.spec_timing and not a.tp2_spec_legacy)
         flag=a.tp2_spec_device_fallback
     else:
-        compatible=(a.tp==2 and not a.draft_model and a.dtype in ("half","bfloat16") and not a.tp2_serving_profile and a.tp2_decision_readback=="blocking")
+        compatible=(a.tp==2 and not spec_enabled(a) and a.dtype in ("half","bfloat16") and not a.tp2_serving_profile and a.tp2_decision_readback=="blocking")
         flag=a.tp2_device_fallback
     return compatible if flag is None else flag
 
 
 def validate(a):
+    if getattr(a,"mtp",False) and a.draft_model:raise ValueError("--mtp and --draft-model are mutually exclusive")
+    if getattr(a,"mtp_index_share",False) and not getattr(a,"mtp",False):raise ValueError("--mtp-index-share requires --mtp")
+    if getattr(a,"mtp",False) and (a.dtype!="half" or a.tp2_spec_draft):raise ValueError("MTP requires FP16 target and Native draft")
     if len(a.devices.split(",")) != a.tp:
         raise ValueError("--devices must list exactly TP visible GPUs")
     if not a.concurrency or len(set(a.concurrency)) != len(a.concurrency) or not all(1<=c<=64 for c in a.concurrency):
@@ -147,24 +160,24 @@ def validate(a):
         raise ValueError("invalid memory budget")
     if not a.input_dataset.is_file():
         raise ValueError(f"dataset missing: {a.input_dataset} (run scripts/prepare_bench.py or recreate compose)")
-    if a.spec_shadow and (not a.draft_model or a.reuse_stock):
-        raise ValueError("--spec-shadow needs --draft-model and does not reuse Stock")
-    if a.spec_timing and (not a.draft_model or a.reuse_stock or
+    if a.spec_shadow and (not spec_enabled(a) or a.reuse_stock):
+        raise ValueError("--spec-shadow needs --draft-model or --mtp and does not reuse Stock")
+    if a.spec_timing and (not spec_enabled(a) or a.reuse_stock or
                          (a.tp==2 and not a.spec_shadow) or (a.tp==1 and a.spec_shadow)):
         raise ValueError("--spec-timing: TP1 standalone, TP2 with --spec-shadow; no Stock reuse")
-    if a.spec_tiled_seed and (a.tp!=1 or not a.draft_model or a.dtype!="half"):
+    if a.spec_tiled_seed and (a.tp!=1 or not spec_enabled(a) or a.dtype!="half"):
         raise ValueError("--spec-tiled-seed requires FP16 TP1 EAGLE3")
-    if a.spec_tile_max_seed and (a.tp!=1 or not a.draft_model or a.dtype!="half" or a.spec_tiled_seed):
+    if a.spec_tile_max_seed and (a.tp!=1 or not spec_enabled(a) or a.dtype!="half" or a.spec_tiled_seed):
         raise ValueError("--spec-tile-max-seed requires FP16 TP1 EAGLE3 and excludes --spec-tiled-seed")
     if a.spec_tile_max_per_tile!=1 and not a.spec_tile_max_seed:
         raise ValueError("--spec-tile-max-per-tile requires --spec-tile-max-seed")
-    if a.spec_prune_native_union and (a.tp!=1 or not a.draft_model or a.dtype!="half"):
+    if a.spec_prune_native_union and (a.tp!=1 or not spec_enabled(a) or a.dtype!="half"):
         raise ValueError("--spec-prune-native-union requires FP16 TP1 EAGLE3")
     if a.spec_uncertain_candidates and (not a.spec_timing or a.tp!=1 or a.dtype!="half"):
         raise ValueError("--spec-uncertain-candidates requires FP16 TP1 standalone --spec-timing")
     if a.spec_seed_quality and (not a.spec_timing or a.tp!=1 or a.dtype!="half"):
         raise ValueError("--spec-seed-quality requires FP16 TP1 standalone --spec-timing")
-    if a.spec_multi_dense_rescue and (a.tp!=1 or not a.draft_model or a.dtype!="half"):
+    if a.spec_multi_dense_rescue and (a.tp!=1 or not spec_enabled(a) or a.dtype!="half"):
         raise ValueError("--spec-multi-dense-rescue requires FP16 TP1 EAGLE3")
     if a.spec_candidate_overlap and (not a.spec_timing or a.tp!=1 or a.fused_restore):
         raise ValueError("--spec-candidate-overlap needs TP1 --spec-timing without fused restore")
@@ -173,23 +186,23 @@ def validate(a):
     if a.spec_timing_every!=32 and (not a.spec_timing or a.tp!=1):
         raise ValueError("--spec-timing-every only controls standalone TP1 spec timing")
     if (a.tp2_serving_profile or a.tp2_serving_shadow) and (
-            a.tp!=2 or a.draft_model or a.reuse_stock or (a.tp2_serving_profile and a.tp2_serving_shadow)):
+            a.tp!=2 or spec_enabled(a) or a.reuse_stock or (a.tp2_serving_profile and a.tp2_serving_shadow)):
         raise ValueError("TP2 serving profiling/shadow requires ordinary TP2, no Stock reuse; run separately")
-    if device_requested(a) and (a.tp!=2 or a.draft_model or a.dtype not in ("half","bfloat16") or a.tp2_serving_profile or a.tp2_decision_readback!="blocking"):
+    if device_requested(a) and (a.tp!=2 or spec_enabled(a) or a.dtype not in ("half","bfloat16") or a.tp2_serving_profile or a.tp2_decision_readback!="blocking"):
         raise ValueError("--tp2-device-fallback requires ordinary FP16/BF16 TP2 without host-only profile/readback ablation")
-    if a.coverage_audit and (a.draft_model or a.reuse_stock or a.tp2_serving_profile or a.tp2_serving_shadow):
+    if a.coverage_audit and (spec_enabled(a) or a.reuse_stock or a.tp2_serving_profile or a.tp2_serving_shadow):
         raise ValueError("--coverage-audit requires ordinary serving without Stock reuse or shadow/profile")
-    if a.tp2_spec_draft and (a.tp!=2 or not a.draft_model or a.dtype!="half"):
+    if a.tp2_spec_draft and (a.tp!=2 or not spec_enabled(a) or a.dtype!="half"):
         raise ValueError("--tp2-spec-draft requires FP16 TP2 EAGLE3")
     if a.tp2_spec_device_profile and (not device_requested(a,speculative=True) or not a.spec_shadow or a.spec_timing):
         raise ValueError("--tp2-spec-device-profile needs --tp2-spec-device-fallback and --spec-shadow")
-    if device_requested(a,speculative=True) and (a.tp!=2 or not a.draft_model or a.dtype!="half" or a.spec_timing or a.tp2_spec_legacy):
+    if device_requested(a,speculative=True) and (a.tp!=2 or not spec_enabled(a) or a.dtype!="half" or a.spec_timing or a.tp2_spec_legacy):
         raise ValueError("--tp2-spec-device-fallback requires standard compact stochastic FP16 TP2 EAGLE3 without timing ablation")
-    if a.tp2_decision_readback!="blocking" and (a.tp!=2 or a.draft_model):
+    if a.tp2_decision_readback!="blocking" and (a.tp!=2 or spec_enabled(a)):
         raise ValueError("--tp2-decision-readback pinned_event requires ordinary TP2")
-    if a.tp2_spec_legacy and (not a.draft_model or a.tp!=2):
+    if a.tp2_spec_legacy and (not spec_enabled(a) or a.tp!=2):
         raise ValueError("--tp2-spec-legacy requires TP2 speculative decoding")
-    if a.draft_model:
+    if spec_enabled(a):
         if a.num_speculative_tokens<1:
             raise ValueError("positive speculative token count required")
         if a.base_bits!=5:
@@ -208,7 +221,7 @@ def server_command(a):
     # request counts to the next capture size.
     # EAGLE3 needs PIECEWISE so the draft sampler can call LightHead outside
     # vLLM's full draft graph. Both measured arms use exactly the same mode.
-    graph_config=(dict(cudagraph_mode="PIECEWISE") if a.draft_model else
+    graph_config=(dict(cudagraph_mode="PIECEWISE") if spec_enabled(a) else
                   dict(cudagraph_mode="FULL_AND_PIECEWISE",decode_cudagraph_capture_request_sizes=sizes))
     compile_config=json.dumps(graph_config,separators=(",",":"))
     args=["vllm","serve",a.model,"--host","127.0.0.1","--port",str(a.port),
@@ -225,11 +238,17 @@ def server_command(a):
     # implicit scheduling default unless explicitly requested.
     if a.async_scheduling is not None:
         args+=["--async-scheduling" if a.async_scheduling else "--no-async-scheduling"]
-    elif not a.draft_model:args+=["--async-scheduling"]
+    elif not spec_enabled(a):args+=["--async-scheduling"]
     args+=["--compilation-config",compile_config]
-    if a.draft_model:
-        spec=dict(method="eagle3",model=a.draft_model,num_speculative_tokens=a.num_speculative_tokens,
-                  draft_sample_method="greedy",rejection_sample_method="standard")
+    if spec_enabled(a):
+        if getattr(a,"mtp",False):
+            spec=dict(method="mtp",num_speculative_tokens=a.num_speculative_tokens,
+                      draft_sample_method="greedy",rejection_sample_method="standard",
+                      enable_adaptive_verification=False)
+            if getattr(a,"mtp_index_share",False):spec["index_share_for_mtp_iteration"]=True
+        else:
+            spec=dict(method="eagle3",model=a.draft_model,num_speculative_tokens=a.num_speculative_tokens,
+                      draft_sample_method="greedy",rejection_sample_method="standard")
         args+=["--speculative-config",json.dumps(spec,separators=(",",":"))]
     if a.revision:args+=["--revision",a.revision]
     return args
@@ -251,21 +270,22 @@ def server_env(a, mode, witness_dir=None, base=None):
                USE_LIGHTHEAD="1" if mode=="lighthead" else "0",
                VLLM_PLUGINS="lighthead" if mode=="lighthead" or witness_dir else "")
     if mode=="lighthead":
-        env.update(LIGHTHEAD_MAX_M=str(max(a.concurrency)*(1+a.num_speculative_tokens if a.draft_model else 1)),LIGHTHEAD_PROGRESSIVE_BASE_BITS=str(a.base_bits),
+        env.update(LIGHTHEAD_MAX_M=str(max(a.concurrency)*(1+a.num_speculative_tokens if spec_enabled(a) else 1)),LIGHTHEAD_PROGRESSIVE_BASE_BITS=str(a.base_bits),
                    LIGHTHEAD_TOP_K=str(a.top_k),LIGHTHEAD_TOP_P=str(a.top_p),
                    LIGHTHEAD_TEMPERATURE=str(a.temperature))
         if a.fused_restore:env["LIGHTHEAD_FUSED_RESTORE"]="1"
         if a.coverage_audit:
             if a.tp==1:env["LIGHTHEAD_SERVING_DIAGNOSTICS_FILE"]=str(a.out.resolve()/"lighthead"/"route_diagnostics.json")
             else:env.update(LIGHTHEAD_TP2_SERVING_DIAGNOSTICS="1",LIGHTHEAD_TP2_DEVICE_COVERAGE="1")
-        if a.draft_model:
+        if spec_enabled(a):
             if a.spec_tiled_seed:env["LIGHTHEAD_SPEC_TILED_SEED"]="1"
             if a.spec_prune_native_union:env["LIGHTHEAD_SPEC_PRUNE_NATIVE_UNION"]="1"
             if a.spec_tile_max_seed:env.update(LIGHTHEAD_SPEC_TILE_MAX_SEED="1",LIGHTHEAD_SPEC_TILE_MAX_PER_TILE=str(a.spec_tile_max_per_tile))
             if a.spec_multi_dense_rescue:env["LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE"]="1"
             env["LIGHTHEAD_SPEC_SPARSE_UNION"]="1" if a.spec_sparse_union else "0"
-            env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.tp==1 or tp2_draft_requested(a) else "0",
+            env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.draft_model and (a.tp==1 or tp2_draft_requested(a)) else "0",
                        LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
+            if getattr(a,"mtp",False):env["LIGHTHEAD_EXPERIMENTAL_MTP_TARGET"]="1"
             if a.spec_shadow:env["LIGHTHEAD_SPEC_TARGET_SHADOW"]="1"
             env["LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK"]="1" if device_requested(a,speculative=True) else "0"
             if a.tp2_spec_device_profile:env["LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE"]="1"
@@ -521,8 +541,8 @@ def summary(rows,a,evidence,shapes,spec_evidence=None):
         result.append(dict(model=a.model,platform=a.platform,tp=a.tp,c=c,stock_sampler=evidence["sampler"] if evidence["per_c_witness"].get(str(c),False) else "stock_unverified",
                            stock_dispatch_witnessed=evidence["per_c_witness"].get(str(c),False),
                            lighthead_qualified_shapes=";".join(map(str,shapes)),
-                           decoding="eagle3" if a.draft_model else "plain",
-                           draft_model=a.draft_model or "",num_speculative_tokens=a.num_speculative_tokens if a.draft_model else 0,
+                           decoding=spec_method(a),
+                           draft_model=a.draft_model or "",num_speculative_tokens=a.num_speculative_tokens if spec_enabled(a) else 0,
                            acceleration_status=spec_evidence["status"] if spec_evidence else ("qualified" if shapes else "not_qualified"),
                            draft_qualified_shapes=";".join(map(str,spec_evidence["draft_shapes"])) if spec_evidence else "",
                            stock_tok_s=s,lighthead_tok_s=l,gain_pct=100*(l/s-1),
@@ -606,7 +626,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_SPEC_TIMING_EVERY","LIGHTHEAD_SPEC_CANDIDATE_OVERLAP","LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE","LIGHTHEAD_SPEC_TILED_SEED","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
+          "LIGHTHEAD_EXPERIMENTAL_MTP_TARGET","LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_SPEC_TIMING_EVERY","LIGHTHEAD_SPEC_CANDIDATE_OVERLAP","LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE","LIGHTHEAD_SPEC_TILED_SEED","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
@@ -618,8 +638,8 @@ def run(a):
                   dataset_sha256=sha(a.input_dataset),
                   stock_sampler="stock_unverified",timed_witness=False)
     rows=[];shapes=[];spec_evidence=None
-    if a.draft_model and a.tp==2:
-        print("[serving] TP2 EAGLE3: stochastic target acceleration, "+(a.tp2_spec_draft_mode+" compact draft" if tp2_draft_requested(a) else "original vLLM draft head")+"; verify replay evidence.",flush=True)
+    if spec_enabled(a) and a.tp==2:
+        print("[serving] TP2 "+spec_method(a).upper()+": stochastic target acceleration, "+(a.tp2_spec_draft_mode+" compact draft" if tp2_draft_requested(a) else "original vLLM draft head")+"; verify replay evidence.",flush=True)
     evidence=dict(sampler="stock_unverified",per_c_witness={},full_vocab_dispatch_confirmed=False,
                   witness_not_in_timed_arms=True)
     if a.reuse_stock:
@@ -739,7 +759,13 @@ def run(a):
                 counts=re.findall(r"speculative target_sampling shadow checked=[^\n]*? "+key+r"=(\d+)",log)
                 outcome[key]=max(map(int,counts),default=0)
         outcome["passed"]=outcome["checked_steps"]>0 and outcome["mismatched_steps"]==0
-        if a.tp==1:
+        if getattr(a,"mtp",False):
+            mtp_drafts=re.findall(r"speculative target_sampling shadow checked=[^\n]*? draft_rows=(\d+) draft_steps=(\d+)",log)
+            outcome["verified_draft_rows"]=max((int(x[0]) for x in mtp_drafts),default=0)
+            outcome["verified_draft_steps"]=max((int(x[1]) for x in mtp_drafts),default=0)
+            outcome["passed"]=outcome["passed"] and outcome["speculative_evidence"]["target_replay"] and outcome["verified_draft_steps"]>0
+            outcome["draft_scope"]="native_unchanged"
+        if a.tp==1 and a.draft_model:
             events=re.findall(r"TP1 speculative draft shadow checked=(\d+) mismatch=(\d+)",log)
             outcome["draft_checked_rows"]=max((int(x[0]) for x in events),default=0)
             outcome["draft_mismatched_steps"]=max((int(x[1]) for x in events),default=0)
@@ -807,7 +833,7 @@ def run(a):
                 if a.tp2_spec_device_fallback and not spec_device_evidence(log)["ready_shapes"]:
                     if required_spec_device:raise RuntimeError("no common spec device fallback shape qualified; see lighthead/server.log")
                     print("[serving] WARNING: auto spec device fallback not qualified; host route retained",flush=True)
-                if a.draft_model:
+                if spec_enabled(a):
                     spec_evidence=speculative_evidence(log,a.tp)
                     shapes=spec_evidence["target_shapes"]
                 else:shapes=ready_shapes(log,a.tp)
@@ -819,12 +845,12 @@ def run(a):
                     rows.append(dict(model=a.model,platform=a.platform,tp=a.tp,mode=mode,c=c,repeat=repeat,**r))
                     csvwrite(root/"speed.csv",rows)
                     print(f"[serving] {mode} C={c} repeat={repeat}: {r['output_tok_s']:.2f} tok/s",flush=True)
-        if mode=="lighthead" and a.draft_model:
+        if mode=="lighthead" and spec_enabled(a):
             spec_evidence=speculative_evidence((folder/"server.log").read_text(errors="replace"),a.tp)
             shapes=spec_evidence["target_shapes"]
             print("[serving] speculative LightHead:",spec_evidence,flush=True)
         if mode=="lighthead":
-            coverage=route_coverage_report((folder/"server.log").read_text(errors="replace"),a.tp,bool(a.draft_model))
+            coverage=route_coverage_report((folder/"server.log").read_text(errors="replace"),a.tp,spec_enabled(a))
             write(root/"route_coverage.json",coverage)
             manifest["route_coverage"]=coverage
         if mode=="lighthead" and a.tp2_device_fallback:

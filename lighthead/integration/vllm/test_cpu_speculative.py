@@ -34,6 +34,26 @@ class Flags(list):
 
 
 class SpeculativeTests(unittest.TestCase):
+    def test_mtp_target_opt_in_requires_one_hot_native_contract(self):
+        from lighthead.integration.vllm.speculative import experimental_mtp_target,target_configuration_issue
+        class Reject:pass
+        spec=NS(method='mtp',draft_sample_method='greedy',rejection_sample_method='standard',enable_adaptive_verification=False)
+        runner=NS(speculator=NS(draft_logits=None),rejection_sampler=Reject(),batch_sharder=None)
+        with patch.dict(os.environ,{},clear=True):
+            self.assertFalse(experimental_mtp_target(spec))
+            self.assertIsNotNone(target_configuration_issue(runner,spec,Reject))
+        with patch.dict(os.environ,{'LIGHTHEAD_EXPERIMENTAL_MTP_TARGET':'1'},clear=True):
+            for method in ('mtp','qwen4_exp_mtp','qwen3_5_mtp'):
+                spec.method=method
+                self.assertTrue(experimental_mtp_target(spec))
+                self.assertIsNone(target_configuration_issue(runner,spec,Reject))
+                self.assertFalse(draft_enabled(spec,tp=2))
+            runner.speculator.draft_logits=object()
+            self.assertIsNotNone(target_configuration_issue(runner,spec,Reject))
+            runner.speculator.draft_logits=None
+            spec.enable_adaptive_verification=True
+            self.assertIsNotNone(target_configuration_issue(runner,spec,Reject))
+
     def test_performance_compatibility_includes_speculative_not_ordinary_features(self):
         from lighthead.integration.runtime_compat import performance_compatibility,relaxed_runtime,version_issue
         cfg=dict(public_startup=True,execution_mode='performance',mode='speed',speculative_runtime=True)

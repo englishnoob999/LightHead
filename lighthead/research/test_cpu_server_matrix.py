@@ -65,6 +65,38 @@ class ServerMatrixTests(unittest.TestCase):
             a.include_gemma_e4b=False
             with self.assertRaises(ValueError):m.validate(a)
 
+    def test_modern_matrix_audits_before_timing(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.modern_qwen=True
+            cs=m.cases(a);self.assertEqual(len(cs),8)
+            self.assertEqual(sum(c.mtp for c in cs),4)
+            for c in cs:
+                args=b.parser().parse_args(m.command(a,c,Path(d)/c.key)[2:])
+                b.validate(args)
+                self.assertEqual(args.mtp,c.mtp)
+                if c.mtp:self.assertEqual(args.mtp_index_share,c.mtp_index_share)
+            a.matrix_case=['qwen38_27b_mtp_tp1'];calls=[];passing=False
+            def fake(cmd,**kwargs):
+                args=b.parser().parse_args(cmd[2:]);out=args.out;out.mkdir();calls.append(args.spec_shadow)
+                if args.spec_shadow:
+                    write(out/'shadow_accuracy.json',dict(passed=passing))
+                    return SimpleNamespace(returncode=0 if passing else 1)
+                write(out/'manifest.json',dict(complete=True,speculative_evidence={'target_replay':True},
+                    settings={k:getattr(args,k) for k in ('model','tp','dtype','draft_model','mtp','concurrency','repeats')}))
+                csvwrite(out/'summary.csv',[dict(model=args.model,tp=args.tp,c=c,decoding='mtp',
+                    stock_repeats=args.repeats,lighthead_repeats=args.repeats,stock_tok_s=100,lighthead_tok_s=110,
+                    stock_sampler='native_triton_top_k_top_p',acceleration_status='target_replay_only') for c in args.concurrency])
+                return SimpleNamespace(returncode=0)
+            with patch.object(m.shutil,'which',return_value='/fake/vllm'):
+                self.assertEqual(m.execute(a,runner=fake),1)
+                self.assertEqual(calls,[True])
+                passing=True;calls.clear()
+                self.assertEqual(m.execute(a,runner=fake),0)
+                self.assertEqual(calls,[True,False])
+                calls.clear()
+                self.assertEqual(m.execute(a,runner=fake),0)
+                self.assertEqual(calls,[])
+
     def test_continue_resume_and_summary(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)

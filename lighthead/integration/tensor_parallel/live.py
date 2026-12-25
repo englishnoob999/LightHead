@@ -161,8 +161,12 @@ def install(runtime_config):
         has_spec=spec is not None or getattr(self,'speculator',None) is not None
         spec_target=dynamic and target_supported(self,spec,RejectionSampler)
         spec_k=(target_sampling_k(cfg['seed_count']) if spec_target and tp==2 and target_sampling_enabled() else None)
+        from lighthead.integration.vllm.speculative import experimental_mtp_target
+        mtp_target=bool(spec_target and spec_k is not None and tp==2 and experimental_mtp_target(spec))
         def model_contract():
-            if (has_spec or tp>2) and self.model_config.hf_config.model_type in GEMMA4_TYPES+QWEN4_TYPES:
+            model_type=self.model_config.hf_config.model_type
+            if ((has_spec or tp>2) and model_type in GEMMA4_TYPES+QWEN4_TYPES
+                    and not (mtp_target and model_type in QWEN4_TYPES)):
                 raise RuntimeError('Gemma4/Qwen3.8/Qwen4 sharded acceleration requires ordinary TP2 sampling')
             if (has_spec or tp>2) and not spec_target:
                 from lighthead.integration.vllm.speculative import target_configuration_issue
@@ -193,7 +197,7 @@ def install(runtime_config):
                 model_dtype=self.model_config.dtype,allowed_dtypes=(torch.float16,torch.bfloat16) if native16 else (torch.float16,),
                 quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),allow_softcap=gemma_softcap,performance=compatible)
             if d%256 and not progressive:issues.append('non-256 hidden size requires ordinary progressive screening')
-            if new_model and not native16 and not relaxed:issues.append('new model TP2 requires ordinary public three-stage progressive full_gather_graph')
+            if new_model and not native16 and not relaxed and not (mtp_target and hf.model_type in QWEN4_TYPES):issues.append('new model TP2 requires ordinary public three-stage progressive full_gather_graph')
             if not relaxed and hf.model_type in GEMMA4_TYPES and getattr(lp,'soft_cap',None) is not None and not gemma_softcap:
                 issues.append('Gemma4 TP2 softcap requires --tp2-query-fallback and exact reviewed LogitsProcessor')
             if w.dtype==torch.bfloat16:

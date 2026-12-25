@@ -149,11 +149,14 @@ def native_verify(runner,logits,batch,hidden=None,counts=None,*,shadow_agree=Non
         if counts is not None:
             key='spec_sampling_shadow_checked';counts[key]=counts.get(key,0)+1
             row_key='spec_sampling_shadow_rows';counts[row_key]=counts.get(row_key,0)+stock.shape[0]
+            draft_rows=int(batch.num_draft_tokens)
+            dkey='spec_sampling_shadow_draft_rows';counts[dkey]=counts.get(dkey,0)+draft_rows
+            skey='spec_sampling_shadow_draft_steps';counts[skey]=counts.get(skey,0)+int(draft_rows>0)
             bad_key='spec_sampling_shadow_mismatch'
             counts[bad_key]=counts.get(bad_key,0)+int(not matched)
-            if shadow_agree is not None or counts[key]==1 or counts[key]%128==0 or not matched:
+            if shadow_agree is not None or counts[key]==1 or counts[key]%128==0 or (draft_rows>0 and counts[skey]==1) or not matched:
                 extra=(f' compact_rows={counts.get("spec_sampling_compact_rows",0)} sampler_rescue_rows={counts.get("spec_sampling_sampler_rescue_rows",0)} native_packet_rows={counts.get("spec_sampling_native_rows",0)}' if shadow_agree is not None else '')
-                print(f'[LightHead] speculative target_sampling shadow checked={counts[key]} mismatch={counts[bad_key]} rows={counts[row_key]} distribution={same_distribution} tokens={same_tokens} consensus={matched}'+extra,flush=True)
+                print(f'[LightHead] speculative target_sampling shadow checked={counts[key]} mismatch={counts[bad_key]} rows={counts[row_key]} distribution={same_distribution} tokens={same_tokens} consensus={matched} draft_rows={counts[dkey]} draft_steps={counts[skey]}'+extra,flush=True)
         if profile_probe:profile_probe.finish()
         if not matched:
             result=reference

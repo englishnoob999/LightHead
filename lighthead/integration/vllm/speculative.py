@@ -17,8 +17,25 @@ def draft_enabled(spec, *, tp=1):
     )
 
 
+MTP_METHODS=("mtp","qwen3_5_mtp","qwen4_exp_mtp")
+
+
+def experimental_mtp_target(spec):
+    """Explicit opt-in for a native greedy MTP proposer; never hook its draft."""
+    return bool(spec is not None and os.getenv("LIGHTHEAD_EXPERIMENTAL_MTP_TARGET")=="1"
+                and getattr(spec,"method",None) in MTP_METHODS
+                and getattr(spec,"draft_sample_method",None)=="greedy"
+                and getattr(spec,"rejection_sample_method",None)=="standard"
+                and not getattr(spec,"enable_adaptive_verification",True))
+
+
 def target_configuration_issue(runner,spec,rejection_sampler_type):
     if spec is None:return 'no speculative configuration'
+    if getattr(spec,'method',None) in MTP_METHODS:
+        if not experimental_mtp_target(spec):return 'MTP target requires experimental opt-in, greedy draft and standard verification'
+        proposer=getattr(runner,'speculator',None)
+        if not hasattr(proposer,'draft_logits') or proposer.draft_logits is not None:
+            return 'MTP proposer does not expose native one-hot draft contract'
     if getattr(spec,'rejection_sample_method',None)!='standard':return 'requires standard rejection sampling'
     if getattr(spec,'enable_adaptive_verification',True):return 'adaptive verification unsupported'
     if type(getattr(runner,'rejection_sampler',None)) is not rejection_sampler_type:return 'unsupported rejection sampler class'

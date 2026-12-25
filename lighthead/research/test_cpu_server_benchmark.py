@@ -32,6 +32,37 @@ class ServerBenchmarkTests(unittest.TestCase):
         return b.parser().parse_args(['--model','example/model','--out',d+'/out',
             '--input-dataset',str(p),'--concurrency','1','32','--repeats','3'])
 
+    def test_mtp_config_native_draft_and_target_only_shadow(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.mtp=True;a.mtp_index_share=True;a.num_speculative_tokens=2
+            a.spec_shadow=True
+            b.validate(a)
+            cmd=b.server_command(a)
+            spec=json.loads(cmd[cmd.index('--speculative-config')+1])
+            self.assertEqual(spec,dict(method='mtp',num_speculative_tokens=2,draft_sample_method='greedy',
+                rejection_sample_method='standard',enable_adaptive_verification=False,index_share_for_mtp_iteration=True))
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_SPEC_DRAFT'],'0')
+            self.assertEqual(b.server_env(a,'lighthead',base={})['LIGHTHEAD_EXPERIMENTAL_MTP_TARGET'],'1')
+            self.assertNotIn('LIGHTHEAD_EXPERIMENTAL_MTP_TARGET',b.server_env(a,'stock',base={}))
+            @contextlib.contextmanager
+            def fake_server(arg,mode,log,*,witness_dir=None):
+                Path(log).write_text('[LightHead] TP1 speculative target_sampling ready M=[128]\n'
+                    '[LightHead] TP1 speculative target_sampling replay M=128\n'
+                    '[LightHead] speculative target_sampling shadow checked=8 mismatch=0 rows=256 distribution=True tokens=True consensus=True draft_rows=128 draft_steps=8\n')
+                yield
+            with patch.object(b,'server',fake_server),patch.object(b,'run_client'),patch.object(b,'capture_command',return_value='fake'),patch.object(b.shutil,'which',return_value='vllm'),patch.object(b,'checkpoint_metadata',return_value={'vocab_size':100}):
+                out=b.run(a)
+            audit=b.read(out/'shadow_accuracy.json')
+            self.assertTrue(audit['passed'])
+            self.assertEqual(audit['draft_scope'],'native_unchanged')
+            self.assertEqual(audit['verified_draft_rows'],128)
+            self.assertFalse(audit['speculative_evidence']['draft_replay'])
+            a.tp=2;a.devices='0,1'
+            self.assertTrue(b.device_requested(a,speculative=True))
+            self.assertFalse(b.tp2_draft_requested(a))
+            a.tp2_spec_draft=True
+            with self.assertRaises(ValueError):b.validate(a)
+
     def test_tp2_dynamic_serving_diagnostics(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d);a.tp=2;a.devices='0,1';a.tp2_device_fallback=False

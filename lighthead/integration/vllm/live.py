@@ -415,7 +415,9 @@ def install(runtime_config):
         if hidden is not None and greedy_logits and hidden%256:
             issues.append('speculative head requires 256-aligned hidden size')
         if hf.model_type in QWEN4_TYPES and greedy_logits:
-            issues.append('Qwen3.8/Qwen4 speculative acceleration is not qualified')
+            from .speculative import experimental_mtp_target
+            if not (role=='target_sampling' and experimental_mtp_target(getattr(runner,'speculative_config',None))):
+                issues.append('Qwen3.8/Qwen4 speculative acceleration is not qualified')
         lm=getattr(model,'lm_head',None);lp=getattr(model,'logits_processor',None);w=getattr(lm,'weight',None)
         gemma_softcap=((relaxed or hf.model_type in GEMMA4_TYPES) and getattr(lp,'soft_cap',None) is not None
                        and not greedy_logits and w is not None
