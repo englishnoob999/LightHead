@@ -26,7 +26,8 @@ and sampler baseline and should not be combined with these.
   `BLR2/Eagle3-Qwen3.5-9B` draft. Source: `runs/refactor_after`, revision
   `2856403`, same-state audit `runs/final_audit` at `d3b2750`.
 - Qwen3.6: `QuantTrio/Qwen3.6-35B-A3B-AWQ`, FP16, progressive INT5.
-  TP1 source `runs/server_night`; TP2 retest pending.
+  TP1 source `runs/server_night`; TP2 source `runs/qwen36_35b_tp2_new`
+  (reported throughput; exact run revision not independently confirmed).
 - Gemma4: `axteam/gemma-4-26B-A4B-it-AWQ-4bit`, BF16, progressive INT7.
   TP1 source `runs/server_night`; TP2 source `runs/gemma26_bf16_bench`
   and `runs/gemma26_bf16_shadow`, revision `f103a0b`.
@@ -79,7 +80,10 @@ concurrencies. Current measured LightHead values are
 The old Qwen3.6 TP2 run was also slower than Stock
 (158.27 / 728.58 / 1010.89 / 1372.84 versus
 184.19 / 812.31 / 1126.38 / 1550.11 tok/s).
-Do not use these obsolete LightHead results as measurements of the new route.
+The new TP2 results are 187.71 / 834.76 / 1150.08 / 1583.08 tok/s
+(+1.91 / +2.76 / +2.10 / +2.13 percent vs Stock). This supersedes the
+old negative-throughput result. The corresponding new same-state Native audit
+has not yet been reported; no new accuracy claim is made for this model.
 
 ## Reproduce
 

@@ -19,6 +19,7 @@ server-mode measurements using Spec-Bench, not offline generation results.
 | Qwen3.5-9B GPTQ INT4 | 2 | Plain | 152.80 → **168.17** (+10.06%) | 915.27 → **994.50** (+8.66%) | 1419.58 → **1531.12** (+7.86%) | 1972.29 → **2111.09** (+7.04%) |
 | Qwen3.5-9B GPTQ INT4 | 2 | EAGLE3 | 226.90 → **243.09** (+7.14%) | 1248.40 → **1355.47** (+8.58%) | 1744.27 → **1907.96** (+9.38%) | 2083.25 → **2341.54** (+12.40%) |
 | Qwen3.6-35B-A3B AWQ | 1 | Plain | 130.26 → **146.63** (+12.57%) | 568.22 → **599.71** (+5.54%) | 791.63 → **824.41** (+4.14%) | 1111.96 → **1134.46** (+2.02%) |
+| Qwen3.6-35B-A3B AWQ | 2 | Plain | 184.19 → **187.71** (+1.91%) | 812.31 → **834.76** (+2.76%) | 1126.38 → **1150.08** (+2.10%) | 1550.11 → **1583.08** (+2.13%) |
 | Gemma4-26B-A4B AWQ | 1 | Plain BF16 | 147.99 → **168.01** (+13.53%) | 619.54 → **657.20** (+6.08%) | 926.63 → **968.45** (+4.51%) | 1365.65 → **1389.83** (+1.77%) |
 | Gemma4-26B-A4B AWQ | 2 | Plain BF16 | 201.63 → **207.64** (+2.98%) | 875.46 → **895.71** (+2.31%) | 1286.19 → **1323.96** (+2.94%) | 1831.63 → **1901.42** (+3.81%) |
 
@@ -29,8 +30,8 @@ and 99.72% device-only replay. These are empirical checks under matching
 hidden states and sampling metadata, not a universal floating-point proof.
 
 These are initial one-repeat server results with a reused Stock baseline.
-The two MoE TP1 rows are from the earlier server matrix; Qwen3.6 TP2 is
-being remeasured. See [serving results, coverage, versions and commands](docs/SERVING_RESULTS.md).
+The two MoE TP1 rows are from the earlier server matrix. The Qwen3.6 TP2
+retest is a throughput measurement; its new same-state audit is pending. See [serving results, coverage, versions and commands](docs/SERVING_RESULTS.md).
 The default-enablement change itself is awaiting GPU regression testing.
 
 <details>
