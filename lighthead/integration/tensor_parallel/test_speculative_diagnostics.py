@@ -53,24 +53,6 @@ class SnapshotQueueTest(unittest.TestCase):
         self.assertEqual(q.errors,1)
         self.assertEqual(q.dropped,2)
 
-    def test_default_projections_do_not_allocate_snapshot_ring(self):
-        from unittest.mock import patch
-        from collections import Counter
-        from lighthead.integration.tensor_parallel.speculative_sampling import DistributedStochasticProjection
-        from lighthead.integration.vllm.speculative import GreedyProjection
-        with patch.dict('os.environ',{},clear=True),patch(
-            'lighthead.integration.tensor_parallel.speculative_diagnostics.SpecProjectionDiagnostics',
-            side_effect=AssertionError('unexpected pinned snapshot allocation')):
-            a=DistributedStochasticProjection({},None,Counter(),None,10,5,2,None,2)
-            self.assertIsNone(a.spec_diag)
-            b=GreedyProjection({},None,{},'target_sampling')
-            self.assertFalse(b.route_diagnostics)
-        with patch.dict('os.environ',{'LIGHTHEAD_SPEC_ROUTE_DIAGNOSTICS':'1'},clear=True),patch(
-            'lighthead.integration.tensor_parallel.speculative_diagnostics.SpecProjectionDiagnostics') as diag:
-            a=DistributedStochasticProjection({},None,Counter(),None,10,5,2,None,2)
-            self.assertIs(a.spec_diag,diag.return_value)
-            self.assertTrue(GreedyProjection({},None,{},'draft').route_diagnostics)
-
     def test_oversize_drops_without_allocating(self):
         backend=FakeBackend();q=AsyncIntSnapshots(1,1,backend=backend)
         self.assertFalse(q.submit([1,2],lambda _:self.fail('unexpected callback')))

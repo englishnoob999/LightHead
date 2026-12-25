@@ -160,11 +160,10 @@ class DistributedStochasticProjection:
         self.compact_dispatch=set(compact_dispatch or ())
         self.timing=timing
         import os
-        from lighthead.integration.defaults import spec_route_diagnostics_enabled
-        self.diagnostics=timing or spec_route_diagnostics_enabled()
+        self.diagnostics=timing or os.getenv('LIGHTHEAD_TP2_SPEC_DIAGNOSTICS')=='1'
         self.dispatch=dispatch_shapes(paths) if dispatch is None else dispatch
         from .speculative_diagnostics import SpecProjectionDiagnostics
-        self.spec_diag=SpecProjectionDiagnostics(counts,tp) if self.diagnostics else None
+        self.spec_diag=SpecProjectionDiagnostics(counts,tp)
         self.device_fallbacks=device_fallbacks or {}
         self.device_stats=device_stats
         self.device_event=None
@@ -185,7 +184,7 @@ class DistributedStochasticProjection:
         import torch
         rows=hidden_states.shape[0] if rows is None else rows
         path=self.paths[self.dispatch[rows]]
-        if self.spec_diag is not None:self.spec_diag.poll()
+        self.spec_diag.poll()
         if self.device_event is not None:
             stream=torch.cuda.current_stream(path.x.device)
             if stream!=self.device_stream:stream.wait_event(self.device_event)
@@ -256,7 +255,7 @@ class DistributedStochasticProjection:
                 print(f'[LightHead] TP2 spec device fallback replay M={rows} Q={path.m}; no CPU decision readback steps={c["spec_device_steps"]}/{c["spec_sampling_attempted_steps"]} rows={c["spec_device_rows"]}/{c["spec_sampling_attempted_rows"]}',flush=True)
                 def report_device(v):
                     print(f'[LightHead] TP2 spec device stats steps={v[0]} rows={v[1]} compact={v[2]} sampler_rescue={v[3]} native_packet={v[4]} full_head={v[5]}',flush=True)
-                if self.spec_diag is not None:self.spec_diag.submit(self.device_stats,report_device)
+                self.spec_diag.submit(self.device_stats,report_device)
             status=None
             if shadow:
                 status,direct,rescue=map(int,verifier.read.tolist())
@@ -271,7 +270,7 @@ class DistributedStochasticProjection:
                 else:c['spec_sampling_fallback_rows']+=rows
                 if path.rank==0 and (step==0 or forced_full or forced_packet or step%32==31):
                     print(f'[LightHead] TP2 spec device shadow steps={c["spec_device_shadow_steps"]} rows={c["spec_device_shadow_rows"]} forced_full={c["spec_device_shadow_forced_full"]} forced_packet={c["spec_device_shadow_forced_packet"]}',flush=True)
-            if self.spec_diag is not None:self.spec_diag.local(path,rows,c['spec_device_steps'])
+            self.spec_diag.local(path,rows,c['spec_device_steps'])
             if probe:probe.status=status;probe.forced=forced_full or forced_packet
             return DistributedCompactOutput(verifier,rows,gathered,recovery,status,probe)
         status=2
@@ -305,7 +304,7 @@ class DistributedStochasticProjection:
             # Diagnostic synchronization is deliberately sampled unless
             # explicitly requested. Do not add a GPU wait on every fallback.
             first_shape=self.counts[base+'stock_rows']==rows
-            if self.spec_diag is not None and (first_shape or self.diagnostics or self.counts['spec_sampling_attempted_steps']%64==0):
+            if self.diagnostics or first_shape or self.counts['spec_sampling_attempted_steps']%64==0:
                 self.spec_diag.fallback(path,rows,gathered,status,replayed,first_shape=first_shape)
             if self.counts['spec_sampling_fallback_steps']==1 and path.rank==0:
                 print(f'[LightHead] TP{self.tp} speculative target_sampling collective fallback M={path.m}',flush=True)
@@ -336,4 +335,4 @@ class DistributedStochasticProjection:
                   f'compact_rejected={c[base+"compact_rejected_rows"]} '
                   f'compact_rejected_valid={c[base+"compact_rejected_valid_packet_rows"]} '
                   f'sampled_malformed={c[base+"malformed_payload_rows"]}',flush=True)
-        if self.spec_diag is not None:self.spec_diag.local(path,rows,steps)
+        self.spec_diag.local(path,rows,steps)

@@ -54,8 +54,6 @@ def parser():
                    help="Untimed same-state GPU-only TP2 target stage timings; requires --spec-shadow and device fallback")
     p.add_argument("--draft-model", help="Enable EAGLE3 using this compatible draft checkpoint")
     p.add_argument("--num-speculative-tokens", type=int, default=3)
-    p.add_argument("--legacy-host-policy",action="store_true",help="Ablate NumPy request admission; original scalar policy")
-    p.add_argument("--spec-route-diagnostics",action="store_true",help="Enable sampled GPU route counters during speculative serving; adds diagnostic overhead")
     p.add_argument("--spec-shadow", action="store_true",
                    help="Untimed LightHead-only same-state speculative target audit, not a throughput benchmark")
     p.add_argument("--spec-timing", action="store_true", help="Untimed TP1 paired spec timing (standalone); TP2 timing requires --spec-shadow")
@@ -149,7 +147,6 @@ def validate(a):
         raise ValueError("invalid memory budget")
     if not a.input_dataset.is_file():
         raise ValueError(f"dataset missing: {a.input_dataset} (run scripts/prepare_bench.py or recreate compose)")
-    if a.spec_route_diagnostics and not a.draft_model:raise ValueError("--spec-route-diagnostics requires --draft-model")
     if a.spec_shadow and (not a.draft_model or a.reuse_stock):
         raise ValueError("--spec-shadow needs --draft-model and does not reuse Stock")
     if a.spec_timing and (not a.draft_model or a.reuse_stock or
@@ -257,13 +254,11 @@ def server_env(a, mode, witness_dir=None, base=None):
         env.update(LIGHTHEAD_MAX_M=str(max(a.concurrency)*(1+a.num_speculative_tokens if a.draft_model else 1)),LIGHTHEAD_PROGRESSIVE_BASE_BITS=str(a.base_bits),
                    LIGHTHEAD_TOP_K=str(a.top_k),LIGHTHEAD_TOP_P=str(a.top_p),
                    LIGHTHEAD_TEMPERATURE=str(a.temperature))
-        env["LIGHTHEAD_HOST_VECTOR_POLICY"]="0" if a.legacy_host_policy else "1"
         if a.fused_restore:env["LIGHTHEAD_FUSED_RESTORE"]="1"
         if a.coverage_audit:
             if a.tp==1:env["LIGHTHEAD_SERVING_DIAGNOSTICS_FILE"]=str(a.out.resolve()/"lighthead"/"route_diagnostics.json")
             else:env.update(LIGHTHEAD_TP2_SERVING_DIAGNOSTICS="1",LIGHTHEAD_TP2_DEVICE_COVERAGE="1")
         if a.draft_model:
-            if a.spec_route_diagnostics or a.spec_shadow or a.spec_timing:env["LIGHTHEAD_SPEC_ROUTE_DIAGNOSTICS"]="1"
             if a.spec_tiled_seed:env["LIGHTHEAD_SPEC_TILED_SEED"]="1"
             if a.spec_prune_native_union:env["LIGHTHEAD_SPEC_PRUNE_NATIVE_UNION"]="1"
             if a.spec_tile_max_seed:env.update(LIGHTHEAD_SPEC_TILE_MAX_SEED="1",LIGHTHEAD_SPEC_TILE_MAX_PER_TILE=str(a.spec_tile_max_per_tile))
@@ -497,13 +492,13 @@ def spec_device_evidence(log):
     replay=re.findall(r"TP2 spec device fallback replay M=(\d+) Q=(\d+); no CPU decision readback steps=(\d+)/(\d+) rows=(\d+)/(\d+)",log)
     stats=re.findall(r"TP2 spec device stats steps=(\d+) rows=(\d+) compact=(\d+) sampler_rescue=(\d+) native_packet=(\d+) full_head=(\d+)",log)
     audits=re.findall(r"TP2 spec device shadow steps=(\d+) rows=(\d+) forced_full=(\d+) forced_packet=(\d+)",log)
-    sampled=max((tuple(map(int,v)) for v in stats),default=None)
+    sampled=max((tuple(map(int,v)) for v in stats),default=(0,0,0,0,0,0))
     return dict(ready_shapes=ready,replay=bool(replay),replayed_steps=max((int(x[2]) for x in replay),default=0),
         total_steps=max((int(x[3]) for x in replay),default=0),
         replayed_rows=max((int(x[4]) for x in replay),default=0),total_rows=max((int(x[5]) for x in replay),default=0),
         shadow_steps=max((int(x[0]) for x in audits),default=0),shadow_rows=max((int(x[1]) for x in audits),default=0),
         shadow_forced_full=max((int(x[2]) for x in audits),default=0),shadow_forced_packet=max((int(x[3]) for x in audits),default=0),
-        sampled_gpu_counters=dict(zip(("steps","rows","compact","sampler_rescue","native_packet","full_head"),sampled)) if sampled is not None else None,
+        sampled_gpu_counters=dict(zip(("steps","rows","compact","sampler_rescue","native_packet","full_head"),sampled)),
         extra_allocated_bytes={str(rank):int(size) for rank,_,size in match})
 
 
@@ -611,7 +606,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_HOST_VECTOR_POLICY","LIGHTHEAD_SPEC_ROUTE_DIAGNOSTICS","LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_SPEC_TIMING_EVERY","LIGHTHEAD_SPEC_CANDIDATE_OVERLAP","LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE","LIGHTHEAD_SPEC_TILED_SEED","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
+          "LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_SPEC_TIMING_EVERY","LIGHTHEAD_SPEC_CANDIDATE_OVERLAP","LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE","LIGHTHEAD_SPEC_TILED_SEED","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,

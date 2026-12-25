@@ -2,7 +2,7 @@
 import math
 import os
 from typing import NamedTuple
-from lighthead.sampling.policy import effective_parameters,all_supported_numpy
+from lighthead.sampling.policy import effective_parameters
 
 
 class CompactTargetOutput(NamedTuple):
@@ -75,7 +75,6 @@ def stochastic_request_issue(runner,sampler,batch,max_k,*,allow_no_draft=False):
         if [type(p).__name__ for p in processors]!=['LogitBiasState','PenaltiesState','BadWordsState']:
             return 'custom logits processors'
         bias,penalties,bad_words=processors
-        if all_supported_numpy(sampler,batch.idx_mapping_np,max_k,positive_only=True):return None
         for j in batch.idx_mapping_np:
             j=int(j)
             if (bias.use_logit_bias[j] or penalties.use_penalty[j] or bad_words.num_bad_words.np[j]

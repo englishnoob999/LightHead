@@ -398,7 +398,7 @@ Check `[LightHead] TP1 speculative target_sampling replay` and `draft replay`
 logs to confirm live execution. Enable `LIGHTHEAD_SPEC_TARGET_SHADOW=1` for an
 untimed same-hidden-state check of filtered distributions, accepted tokens,
 and accepted/rejected counts. A shadow mismatch uses the native result.
-Do not enable shadow during throughput measurements. With `LIGHTHEAD_SPEC_ROUTE_DIAGNOSTICS=1` (automatic in shadow/timing), per-shape sparse/partial/dense graph counts and bypass reasons distinguish accelerated work from stock execution. A replay may still use the full
+Do not enable shadow during throughput measurements. Per-shape sparse/partial/dense graph counts and bypass reasons distinguish accelerated work from stock execution. A replay may still use the full
 projection when the certificate fails. Direct-path logs also break down graph
 rows (including padding) into interval-only, direct, Native rescue and dense
 resolution. Verify the new direct and padded routes on the actual GPU;
@@ -422,8 +422,6 @@ acceptance length alone does not establish token-by-token agreement.
 | `LIGHTHEAD_TP2_SPEC_DRAFT_MODE` | native | TP2 greedy draft: Native compact winner exchange; experimental certified screening |
 | `LIGHTHEAD_SPEC_TARGET_SAMPLING` | stochastic | TP1/TP2 target: finite stochastic sampling or legacy greedy-only |
 | `LIGHTHEAD_SPEC_TARGET_TOP_K` | min(20, seed count) | Maximum supported finite top-k for stochastic target |
-| `LIGHTHEAD_HOST_VECTOR_POLICY` | 1 | Batch CPU NumPy admission for 24+ requests; unknown layouts or negative results use scalar guards; 0 ablates |
-| `LIGHTHEAD_SPEC_ROUTE_DIAGNOSTICS` | 0 | Sampled D2H route snapshots; automatically enabled in shadow/timing; host replay evidence remains available without snapshots |
 | `LIGHTHEAD_SPEC_TARGET_SHADOW` | 0 | Untimed native distribution and rejection-output comparison |
 | `LIGHTHEAD_SPEC_TARGET_MODE` / `LIGHTHEAD_SPEC_DRAFT_MODE` | auto | TP1 greedy route: auto, direct, or native |
 | `LIGHTHEAD_SPEC_DRAFT_SEED` | rowwise | Indexed draft seed projection (native, rowwise, rowwise_splitk) |

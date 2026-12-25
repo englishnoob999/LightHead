@@ -109,9 +109,7 @@ class StochasticPackets(unittest.TestCase):
         x=torch.zeros((3,8),dtype=torch.float16)
         path=NS(x=x,m=3,rank=1,spec_wire_cap=4,run=Mock(return_value=packets[0]))
         gather=Mock(side_effect=lambda p,**kw:torch.cat((p,packets[1]),1))
-        from unittest.mock import patch
-        with patch.dict("os.environ",{"LIGHTHEAD_SPEC_ROUTE_DIAGNOSTICS":"1"}):
-            projection=DistributedStochasticProjection({3:path},None,Counter(),gather,10,6,2,NS(draft_logits=None),2)
+        projection=DistributedStochasticProjection({3:path},None,Counter(),gather,10,6,2,NS(draft_logits=None),2)
         # CPU fixture: execute the snapshot callback on an already-host tensor.
         # The separate queue test verifies real asynchronous callback ordering.
         def host_snapshot(values,callback):
