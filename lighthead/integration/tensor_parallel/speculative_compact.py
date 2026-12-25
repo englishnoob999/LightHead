@@ -8,7 +8,7 @@ If the head packet itself is incomplete, all ranks use the original runner.
 import torch
 import triton as tr
 import triton.language as tl
-from lighthead.integration.graph_runtime.conditional import capture_if
+from lighthead.integration.graph_runtime.lifecycle import warmup_stream,eager_branch,capture_branches
 from lighthead.integration.vllm.compact_verifier import compact_verify
 from lighthead.native.lt_backend.spec_compact_path import (
     stage_extra,native_topk_tie_policy,native_row_results,_scatter_results)
@@ -116,11 +116,9 @@ class PacketVerifier:
         self.read=tensor((3,),torch.int32,0)
         self.spec_filter_buffers={}
         self.tie_policy=native_topk_tie_policy(vocab,str(dev))
-        side=torch.cuda.Stream(device=dev);side.wait_stream(torch.cuda.current_stream(dev))
-        with torch.cuda.stream(side):self.execute(lambda flag,body:body())
-        torch.cuda.current_stream(dev).wait_stream(side);torch.cuda.synchronize(dev)
+        with warmup_stream(dev) as side:self.execute(eager_branch)
         self.graph=torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph):self.execute(lambda flag,body:capture_if(self.graph,flag,body))
+        with capture_branches(self.graph) as if_body:self.execute(if_body)
 
     def execute(self,if_body):
         m,c,w=self.m,self.c,self.w;dev=self.device

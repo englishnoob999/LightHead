@@ -9,7 +9,7 @@ import torch
 import triton as tr
 import triton.language as tl
 from .device_fallback import ReplicatedHead
-from lighthead.integration.graph_runtime.conditional import capture_if
+from lighthead.integration.graph_runtime.lifecycle import warmup_stream,capture_branches
 from lighthead.native.qualification_tools.dispatch import bits_bad
 from lighthead.native.lt_backend.spec_compact_path import (
     filter_dense,filter_scaled,native_filtered_row_results)
@@ -71,14 +71,12 @@ class SpecBucketSampler:
         self.spec_filter_buffers={};dev=raw.device
         self.flag=torch.empty((),device=dev,dtype=torch.bool)
         self.graph=torch.cuda.CUDAGraph()
-        side=torch.cuda.Stream(device=dev);side.wait_stream(torch.cuda.current_stream(dev))
-        with torch.cuda.stream(side):
+        with warmup_stream(dev) as side:
             self.raw.zero_()
             self.sample()
-        torch.cuda.current_stream(dev).wait_stream(side);torch.cuda.synchronize(dev)
-        with torch.cuda.graph(self.graph,pool=pool):
+        with capture_branches(self.graph,pool=pool) as if_body:
             _sample_flag[(1,)](verifier.read,self.flag,num_warps=1)
-            capture_if(self.graph,self.flag,self.sample)
+            if_body(self.flag,self.sample)
 
     def sample(self):
         v=self.verifier;q=v.m;n=v.n
@@ -111,14 +109,12 @@ class SpecDeviceFallback:
         dev=raw.device
         self.flags=torch.empty(2,device=dev,dtype=torch.bool)
         self.graph=torch.cuda.CUDAGraph()
-        side=torch.cuda.Stream(device=dev);side.wait_stream(torch.cuda.current_stream(dev))
-        with torch.cuda.stream(side):
+        with warmup_stream(dev) as side:
             self.full();self.packet()
-        torch.cuda.current_stream(dev).wait_stream(side);torch.cuda.synchronize(dev)
-        with torch.cuda.graph(self.graph,pool=pool):
+        with capture_branches(self.graph,pool=pool) as if_body:
             _flags[(1,)](verifier.read,self.flags,num_warps=1)
-            capture_if(self.graph,self.flags[0],self.full)
-            capture_if(self.graph,self.flags[1],self.packet)
+            if_body(self.flags[0],self.full)
+            if_body(self.flags[1],self.packet)
             _account[(1,)](verifier.read,self.stats,rows,num_warps=1)
 
     def full(self):

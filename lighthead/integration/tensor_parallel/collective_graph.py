@@ -10,7 +10,7 @@ from time import perf_counter
 import torch
 import triton as tr
 import torch.distributed as dist
-from lighthead.integration.graph_runtime.conditional import capture_if
+from lighthead.integration.graph_runtime.lifecycle import warmup_stream,eager_branch,capture_branches
 from .sync_kernels import attach_metadata,decision
 from .sync_wire import rank_major_to_rows
 
@@ -63,13 +63,11 @@ class CollectiveHeadGraph:
         self.last_profile={}
         # Warm up exactly the operation sequence that will be captured, on a
         # non-default stream; initialize NCCL and compile Triton/Humming first.
-        side=torch.cuda.Stream(device=dev);side.wait_stream(torch.cuda.current_stream(dev))
-        with torch.cuda.stream(side):
-            for _ in range(3):self.execute(lambda pred,body:body(),warm=True)
-        torch.cuda.current_stream(dev).wait_stream(side);torch.cuda.synchronize(dev)
+        with warmup_stream(dev) as side:
+            for _ in range(3):self.execute(eager_branch,warm=True)
         # All ranks construct this graph exactly once and in the same order.
-        with torch.cuda.graph(self.graph):
-            self.execute(lambda pred,body:capture_if(self.graph,pred,body))
+        with capture_branches(self.graph) as if_body:
+            self.execute(if_body)
         self.path.stats.zero_()
 
     def execute(self,if_body,warm=False):

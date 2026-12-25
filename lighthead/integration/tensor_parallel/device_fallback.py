@@ -10,7 +10,7 @@ import torch.distributed as dist
 import triton as tr
 import triton.language as tl
 
-from lighthead.integration.graph_runtime.conditional import capture_if
+from lighthead.integration.graph_runtime.lifecycle import warmup_stream,capture_branches
 from lighthead.native.lt_backend.spec_compact_path import filter_scaled
 from lighthead.native.qualification_tools.dispatch import bits_bad
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature,gumbel_sample
@@ -55,13 +55,11 @@ class DeviceFallback:
         # scheduler). All primary/fallback replays are stream ordered.
         self.dense=self.s.filtered[:rows]
         dev=collective.path.x.device
-        side=torch.cuda.Stream(device=dev);side.wait_stream(torch.cuda.current_stream(dev))
-        with torch.cuda.stream(side):self.native()
-        torch.cuda.current_stream(dev).wait_stream(side);torch.cuda.synchronize(dev)
+        with warmup_stream(dev) as side:self.native()
         self.graph=torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph):
+        with capture_branches(self.graph) as if_body:
             _needs_fallback[(1,)](collective.readback,self.flag,num_warps=1)
-            capture_if(self.graph,self.flag,self.native)
+            if_body(self.flag,self.native)
 
     def native(self):
         c=self.collective;s=self.s;m=self.rows

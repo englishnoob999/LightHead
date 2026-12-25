@@ -54,17 +54,48 @@ and Native descriptors remain unchanged. GPU regression validation is still
 required before replacing more code. Source fingerprint changes intentionally
 invalidate stale qualification evidence.
 
-## Follow-up phases (after Phase 1 verification)
+## Phase 2: shared seed stage and graph construction
 
-1. Extract shared seed/backend selection and head graph configuration as
-   explicit capture-time policy. Retain per-route proof requirements and
-   preserve all existing defaults until measured.
-2. Consolidate graph staging, active-row bookkeeping and native row-rescue
-   planning where the same predicate and exact shape contract hold. Never
-   force a union into TP2 ordinary direct, or introduce conditional collectives.
-3. Normalize route diagnostics into comparable seen/attempt/direct/native/
+* `native/lt_backend/seed_stage.py` is the common seed-ID selection,
+  buffer allocation, Native/directed/rowwise projection and cutoff
+  finalization for fixed and dynamic head captures. Existing static and
+  dynamic Triton launch specializations, split-column Native shape,
+  per-row failure semantics, softcap widening, rank cutoff collective,
+  timing event order, and temporary buffer lifetimes are retained.
+  Mode selection remains capture-time policy; no backend is newly enabled.
+* `integration/graph_runtime/lifecycle.py` now supplies the shared
+  side-stream warmup/barriers, eager branch-body execution and conditional
+  graph capture used by BatchPath, TP2 collective, speculative projection,
+  compact verifier, draft and device fallback. All ranks retain the
+  existing collective admission order, warmup repetition counts, graph
+  ownership and pool choices. No replay-time Python is introduced.
+* `integration/shape_policy.py` already owns capture shapes and the
+  smallest-qualified-bucket mapping, and the shared vLLM speculative
+  staging code already owns verified row duplication. Keep per-route
+  qualification probes separate instead of trading correctness for a
+  single universal shape check.
+
+Phase 2 regression tests (in addition to Phase 1):
+
+```bash
+python -m unittest -v \
+  lighthead.integration.graph_runtime.test_cpu_lifecycle \
+  lighthead.native.lt_backend.test_cpu_seed_policy \
+  lighthead.native.lt_backend.test_cuda_seed_bounds \
+  lighthead.integration.tensor_parallel.test_cuda_draft \
+  lighthead.integration.tensor_parallel.test_cuda_device_fallback \
+  lighthead.integration.tensor_parallel.test_cuda_spec_device
+```
+
+## Follow-up phases (after GPU regression verification)
+
+1. Consolidate remaining graph staging, active-row bookkeeping and native
+   row-rescue planning where the same predicate and exact shape contract
+   hold. Never force a union into TP2 ordinary direct, or introduce
+   conditional collectives.
+2. Normalize route diagnostics into comparable seen/attempt/direct/native/
    stock row metrics while preserving existing log names for benchmarks.
-4. With the four adapters validated, address the remaining FP16/BF16 device
+3. With the four adapters validated, address the remaining FP16/BF16 device
    fallback disparity and TP1 Spec high-M screening as separate optimizations.
 
 ## Phase 1 regression gate

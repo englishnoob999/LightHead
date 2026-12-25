@@ -10,6 +10,7 @@ import torch
 import triton as tr
 import triton.language as tl
 from .path import LocalPath
+from lighthead.integration.graph_runtime.lifecycle import warmup_stream,eager_branch,capture_branches
 from lighthead.bounds.screening.union_dispatch import compact_candidates,select_spec
 from lighthead.bounds.directed.kernels import native_rows
 from lighthead.core.metadata.kernels import pack_union
@@ -149,24 +150,19 @@ class StochasticLocalPath(LocalPath):
         """Compile local kernels before entering any captured collective."""
         if not self.global_threshold or self.threshold_group is not None or self.graph is not None:
             raise RuntimeError('invalid speculative global warmup state')
-        side=torch.cuda.Stream(device=self.x.device);side.wait_stream(torch.cuda.current_stream(self.x.device))
-        with torch.cuda.stream(side):self.execute(lambda pred,body:body(),warm=True)
-        torch.cuda.current_stream(self.x.device).wait_stream(side);torch.cuda.synchronize(self.x.device)
+        with warmup_stream(self.x.device) as side:self.execute(eager_branch,warm=True)
 
     def capture_global(self,group):
         """Both ranks call in identical order after successful local warmup."""
         import torch.distributed as dist
-        from lighthead.integration.graph_runtime.conditional import capture_if
         if not self.global_threshold or self.graph is not None or group is None:
             raise RuntimeError('invalid speculative global capture state')
         if dist.get_world_size(group)!=2 or str(dist.get_backend(group))!='nccl':
             raise RuntimeError('speculative global cutoff needs a dedicated TP2 NCCL group')
         self.threshold_group=group
-        side=torch.cuda.Stream(device=self.x.device);side.wait_stream(torch.cuda.current_stream(self.x.device))
-        with torch.cuda.stream(side):self.execute(lambda pred,body:body(),warm=True)
-        torch.cuda.current_stream(self.x.device).wait_stream(side);torch.cuda.synchronize(self.x.device)
+        with warmup_stream(self.x.device) as side:self.execute(eager_branch,warm=True)
         self.graph=torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph):self.execute(lambda pred,body:capture_if(self.graph,pred,body))
+        with capture_branches(self.graph) as if_body:self.execute(if_body)
         self.stats.zero_()
 
     def reduce_threshold(self,t,bad):

@@ -14,7 +14,7 @@ import triton as tr
 from .draft_kernels import interval_packet,exact_packet,dense_winners,merge_packets
 from .draft_policy import buckets
 from .speculative import shard_range
-from lighthead.integration.graph_runtime.conditional import capture_if
+from lighthead.integration.graph_runtime.lifecycle import warmup_stream,eager_branch,capture_branches
 from lighthead.integration.vllm.speculative import stage_speculative_input,draft_enabled,draft_configuration_issue,valid_draft_targets
 from lighthead.native.lt_backend.greedy_direct import _bound_candidates
 
@@ -68,15 +68,13 @@ class DraftBucket:
         if_body(pending,direct)
 
     def warm(self):
-        side=torch.cuda.Stream(device=self.x.device);side.wait_stream(torch.cuda.current_stream(self.x.device))
-        with torch.cuda.stream(side):self.execute(lambda pred,body:body())
-        torch.cuda.current_stream(self.x.device).wait_stream(side);torch.cuda.synchronize(self.x.device)
+        with warmup_stream(self.x.device) as side:self.execute(eager_branch)
 
     def capture(self,group=None):
         self.group=group
         if group is not None:self.warm()
         self.graph=torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph):self.execute(lambda pred,body:capture_if(self.graph,pred,body))
+        with capture_branches(self.graph) as if_body:self.execute(if_body)
 
     def replay(self,hidden,force=False):
         stage_speculative_input(self.x,hidden)
@@ -89,12 +87,10 @@ class DraftNative:
     def __init__(self,x,packet,targets,stock,*,conditional,pool=None):
         self.x=x;self.packet=packet;self.targets=targets;self.stock=stock
         self.conditional=conditional;self.graph=torch.cuda.CUDAGraph()
-        side=torch.cuda.Stream(device=x.device);side.wait_stream(torch.cuda.current_stream(x.device))
-        with torch.cuda.stream(side):
+        with warmup_stream(x.device) as side:
             self.packet.fill_(-1);self.dense()
-        torch.cuda.current_stream(x.device).wait_stream(side);torch.cuda.synchronize(x.device)
-        with torch.cuda.graph(self.graph,pool=pool):
-            if conditional:capture_if(self.graph,(self.packet<0).any(),self.dense)
+        with capture_branches(self.graph,pool=pool) as if_body:
+            if conditional:if_body((self.packet<0).any(),self.dense)
             else:
                 self.packet.fill_(-1);self.dense()
 

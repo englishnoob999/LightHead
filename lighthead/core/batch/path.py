@@ -2,7 +2,7 @@
 import torch
 import torch.nn.functional as F
 import triton as tr
-from lighthead.integration.graph_runtime.conditional import capture_if
+from lighthead.integration.graph_runtime.lifecycle import warmup_stream,eager_branch,capture_branches
 from .kernels import compact_mask,scatter_selected
 from .spec import token_window
 from lighthead.core.variant.kernels import guarded_gather
@@ -27,9 +27,7 @@ class BatchPath:
         self.used_capacity=torch.zeros(self.m,device=x.device,dtype=torch.int32)
         self.graph=None
         if graph:
-            side=torch.cuda.Stream(device=x.device);side.wait_stream(torch.cuda.current_stream(x.device))
-            with torch.cuda.stream(side):self.execute(lambda pred,body:body(),warm=True)
-            torch.cuda.current_stream(x.device).wait_stream(side);torch.cuda.synchronize(x.device)
+            with warmup_stream(x.device) as side:self.execute(eager_branch,warm=True)
             if release_warm:
                 # Eager warmup's transient outputs otherwise remain live until
                 # the capture overwrites these attributes. Only release known
@@ -38,7 +36,7 @@ class BatchPath:
                     if hasattr(self,name):delattr(self,name)
                 torch.cuda.empty_cache()
             self.graph=torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph):self.execute(lambda pred,body:capture_if(self.graph,pred,body))
+            with capture_branches(self.graph) as if_body:self.execute(if_body)
 
     def compact(self,mask,cap):
         ids=torch.zeros(cap,device=self.x.device,dtype=torch.int32);ct=torch.zeros(1,device=self.x.device,dtype=torch.int32)

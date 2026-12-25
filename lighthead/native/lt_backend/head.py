@@ -7,14 +7,13 @@ import torch.nn.functional as F
 import triton as tr
 from lighthead.data.channel_layout.plan import layout
 from lighthead.core.variant.spec import parse_variant
-from lighthead.data.captures.selection import select_seed
-from lighthead.kernels.seed_gather.kernels import seed_gather
+from .seed_stage import select_seed_ids,project_seed_bounds,finalize_seed_cutoff
 from lighthead.bounds.directed.head import norm
 from lighthead.bounds.storage import candidate_buffers as allocate_candidate_buffers,sparse_initial_write_enabled
 from lighthead.bounds.screening.sparse_mask import sparse_mask_enabled,sparse_validate_mask
 from lighthead.bounds.screening.kernels import initial_emit,validate_mask,validate_meta,refine_emit
 from lighthead.core.metadata.metadata import DirectedResidualMetadata
-from lighthead.core.metadata.kernels import group_norm,seed_interval,refine_three
+from lighthead.core.metadata.kernels import group_norm,refine_three
 
 from lighthead.core.metadata.head import ProgressiveResidualHead
 
@@ -236,27 +235,12 @@ class NativeRescoreHead(ProgressiveResidualHead):
         hp,y,hn,an,bad=self.coarse_and_norm(x,approximate_logits,
             profile=profile,head_events=head_events)
         # Restore the hierarchical seed selector for M1 and FP16 top-k seed FP16 topk for M>1.
-        seed=(select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:] if m==1 and self.seed_backend=='hierarchical' else y.topk(seed_count,dim=1).indices).contiguous()
+        seed=select_seed_ids(self,y,m,seed_count)
         if profile:profile.mark('seed_prepare_end')
         from .seed_policy import resolve_seed_mode
         seed_mode=resolve_seed_mode(getattr(self,'performance_seed_mode','native') if seed_mode is None else seed_mode,m,snapshots=snapshots)
-        sv=torch.empty((m,seed_count),device=dev,dtype=torch.float32);sl=torch.empty_like(sv);su=torch.empty_like(sv)
-        t=torch.empty(m,device=dev,dtype=torch.float32);sm=self.dense_mask('seed_mask',m,n,dev,clear=True)
-        if seed_mode=='directed':
-            from .seed_rescore import directed_seed_bounds
-            directed_seed_bounds(x,self.w,seed,hn,self.wn,sv,sl,su,t,sm,bad,self.sample_k,self.acc)
-            if profile:
-                profile.mark('seed_gather_end');profile.mark('seed_gemm_end')
-        else:
-            sw=self.seed_weights(seed_capacity,d,x)
-            seed_gather[(seed_capacity,)](self.w,seed,sw,n,d,m*seed_count,db,num_warps=4)
-            if profile:profile.mark('seed_gather_end')
-            values=self.native_linear(x,sw)
-            if profile:profile.mark('seed_gemm_end')
-            seed_interval[(m,)](values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),num_warps=4,enable_fp_fusion=False)
-        if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
-        if getattr(self,'softcap',None) is not None:
-            t.copy_(self.softcap.widen(t))
+        sv,sl,su,t,sm,_seed_live=project_seed_bounds(self,x,seed,hn,bad,seed_capacity,seed_count,seed_mode,profile=profile)
+        finalize_seed_cutoff(self,t,bad,domain_bad)
         if profile:profile.mark('threshold_end')
         if head_events is not None:head_events[2].record()
         if getattr(self,'split_mode','split')!='split':
@@ -359,48 +343,11 @@ class NativeRescoreHead(ProgressiveResidualHead):
         hp,y,hn,an,bad=self.coarse_and_norm(x,approximate_logits,
             rowwise=rowwise,head_events=head_events)
         # Restore the hierarchical seed selector for M1 and FP16 top-k seed FP16 topk for M>1.
-        seed=(select_seed(y.flatten().float(),seed_count,'hierarchical')[None,:] if m==1 and self.seed_backend=='hierarchical' else y.topk(seed_count,dim=1).indices).contiguous()
-        sv=torch.empty((m,seed_count),device=dev,dtype=torch.float32);sl=torch.empty_like(sv);su=torch.empty_like(sv)
-        t=torch.empty(m,device=dev,dtype=torch.float32);sm=self.dense_mask('seed_mask',m,n,dev,clear=True)
-        if seed_events is not None:seed_events[0].record()
-        if seed_mode=='native':
-            sw=self.seed_weights(seed_capacity,d,x)
-            for start in range(0,m,rows_per_seed_gemm):
-                stop=min(start+rows_per_seed_gemm,m)
-                seed_gather[(seed_capacity,)](self.w,seed[start:stop],sw,n,d,(stop-start)*seed_count,db,num_warps=4)
-                # Preserve the original M and its qualified descriptor. Split
-                # only the weight columns used by each subset of seed rows.
-                values=self.native_linear(x,sw)
-                if seed_events is not None:seed_events[1].record()
-                seed_interval[(stop-start,)](
-                    values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_capacity,
-                    self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),
-                    runtime_k if runtime_k is not None else seed,runtime_k is not None,
-                    rowwise,start,num_warps=4,enable_fp_fusion=False,
-                )
-        elif seed_mode=='directed':
-            from .seed_rescore import directed_seed_bounds
-            directed_seed_bounds(x,self.w,seed,hn,self.wn,sv,sl,su,t,sm,bad,self.sample_k,self.acc,runtime_k=runtime_k,rowwise=rowwise)
-            if seed_events is not None:seed_events[1].record()
-        else:
-            from .seed_rescore import seed_rescore
-            values,layout,parts=seed_rescore(x,self.w,seed,seed_mode)
-            if seed_events is not None:seed_events[1].record()
-            # No gathered W buffer or cross-query output. The split-K
-            # reduction and single FP16 rounding happen in seed_interval.
-            seed_interval[(m,)](
-                values,seed,hn,self.wn,sv,sl,su,t,sm,bad,n,seed_count,seed_count,
-                self.sample_k,self.acc,tr.next_power_of_2(max(2,seed_count)),
-                runtime_k if runtime_k is not None else seed,runtime_k is not None,
-                True,0,layout,parts,num_warps=4,enable_fp_fusion=False,
-            )
-        if seed_events is not None:seed_events[2].record()
-        if domain_bad is not None:bad.bitwise_or_(domain_bad.to(bad.dtype))
-        if getattr(self,'softcap',None) is not None:
-            # Widen the raw seed cutoff before sharing it. max of safe local
-            # lower bounds remains a safe lower bound for the global cutoff.
-            t.copy_(self.softcap.widen(t))
-        if threshold_reduce is not None:threshold_reduce(t,bad)
+        seed=select_seed_ids(self,y,m,seed_count)
+        sv,sl,su,t,sm,_seed_live=project_seed_bounds(self,x,seed,hn,bad,seed_capacity,seed_count,seed_mode,
+            dynamic=True,rows_per_seed_gemm=rows_per_seed_gemm,runtime_k=runtime_k,
+            rowwise=rowwise,seed_events=seed_events)
+        finalize_seed_cutoff(self,t,bad,domain_bad,threshold_reduce)
         if head_events is not None:head_events[2].record()
         if getattr(self,'split_mode','split')!='split':
             return self._fused_candidates(x,hp,y,hn,an,seed,sv,sl,su,t,sm,bad,domain_bad,seed_count,snapshots,runtime_k=runtime_k,max_k=max_k,if_body=if_body,rowwise=rowwise,prune_bounds=prune_bounds,actual_m=actual_m,head_events=head_events)

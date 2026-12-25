@@ -79,14 +79,21 @@ class Test(unittest.TestCase):
         # from the pre-Native implementation. Preserve the directed stages,
         # native seed projection and fail-closed validation in each entry point.
         tree=ast.parse((Path(__file__).parent/'head.py').read_text())
+        stage=ast.parse((Path(__file__).parent/'seed_stage.py').read_text())
+        project=next(n for n in ast.walk(stage) if isinstance(n,ast.FunctionDef) and n.name=='project_seed_bounds')
+        seed_code=ast.unparse(project)
+        self.assertIn('head.native_linear(',seed_code)
+        self.assertIn('seed_interval[',seed_code)
+        self.assertIn('directed_seed_bounds(',seed_code)
         for name in ('candidates','candidates_dynamic'):
             fn=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name==name)
             code=ast.unparse(fn)
-            self.assertIn('self.native_linear(',code)
-            for kernel in ('seed_interval','initial_emit','refine_emit','refine_three','validate_mask','validate_meta'):
+            self.assertIn('select_seed_ids(',code)
+            for kernel in ('initial_emit','refine_emit','refine_three','validate_mask','validate_meta'):
                 with self.subTest(function=name,kernel=kernel):
                     self.assertIn(kernel+'[',code)
-            self.assertLess(code.index('seed_interval['),code.index('initial_emit['))
+            self.assertLess(code.index('project_seed_bounds('),code.index('finalize_seed_cutoff('))
+            self.assertLess(code.index('finalize_seed_cutoff('),code.index('initial_emit['))
             self.assertLess(code.index('initial_emit['),code.index('validate_mask['))
             self.assertLess(code.index('validate_mask['),code.index('validate_meta['))
             self.assertIn('enable_fp_fusion=False',code)
