@@ -76,9 +76,9 @@ def exact_packet(Keys,Lower,Upper,Count,Counts,Bad,Actual,Force,Packet,Done,
 
 @tr.jit
 def dense_partial(Logits,Targets,Packet,PV,PI,N:tl.constexpr,STRIDE:tl.constexpr,
-                  PARTS:tl.constexpr,B:tl.constexpr):
+                  PARTS:tl.constexpr,B:tl.constexpr,TOKEN_ONLY:tl.constexpr=False):
     row=tl.program_id(0);part=tl.program_id(1)
-    if tl.load(Packet+row)<0:
+    if TOKEN_ONLY or tl.load(Packet+row)<0:
         j=part*B+tl.arange(0,B)
         value=tl.load(Logits+row*STRIDE+j,j<N,-float('inf')).to(tl.float32)
         value=tl.where(value!=value,-float('inf'),value)
@@ -90,9 +90,9 @@ def dense_partial(Logits,Targets,Packet,PV,PI,N:tl.constexpr,STRIDE:tl.constexpr
 
 
 @tr.jit
-def dense_finish(Packet,PV,PI,PARTS:tl.constexpr,B:tl.constexpr):
+def dense_finish(Packet,PV,PI,PARTS:tl.constexpr,B:tl.constexpr,TOKEN_ONLY:tl.constexpr=False):
     row=tl.program_id(0)
-    if tl.load(Packet+row)<0:
+    if TOKEN_ONLY or tl.load(Packet+row)<0:
         j=tl.arange(0,B)
         val=tl.load(PV+row*PARTS+j,j<PARTS,-float('inf'))
         ids=tl.load(PI+row*PARTS+j,j<PARTS,2147483647)
@@ -100,7 +100,11 @@ def dense_finish(Packet,PV,PI,PARTS:tl.constexpr,B:tl.constexpr):
         winner=tl.min(tl.where((j<PARTS)&(val==best),ids,2147483647),axis=0)
         # All -inf (including NaNs) in both shards reproduces greedy_argmax's
         # first index in the full target vocabulary, even if unmapped.
-        tl.store(Packet+row,_word(tl.where(best==-float('inf'),0,winner),best))
+        token=tl.where(best==-float('inf'),0,winner)
+        if TOKEN_ONLY:
+            tl.store(Packet+row,token.to(tl.int64))
+        else:
+            tl.store(Packet+row,_word(token,best))
 
 
 @tr.jit
@@ -114,14 +118,31 @@ def merge(Packet,Tokens,M:tl.constexpr,B:tl.constexpr):
     tl.store(Tokens+i,out,i<M)
 
 
-def dense_winners(logits,targets,packet):
+def _dense_reduce(logits,targets,packet,*,token_only):
     m=packet.numel();n=targets.numel();parts=tr.cdiv(n,1024)
     if logits.shape[0]!=m or logits.shape[1]<n or logits.stride(1)!=1:
         raise ValueError('draft dense logit shape')
     pv=torch.empty((m,parts),device=logits.device,dtype=torch.float32)
     pi=torch.empty((m,parts),device=logits.device,dtype=torch.int32)
-    dense_partial[(m,parts)](logits,targets,packet,pv,pi,n,logits.stride(0),parts,1024,num_warps=4)
-    dense_finish[(m,)](packet,pv,pi,parts,tr.next_power_of_2(parts),num_warps=4)
+    if token_only:
+        dense_partial[(m,parts)](logits,targets,packet,pv,pi,n,logits.stride(0),parts,1024,TOKEN_ONLY=True,num_warps=4)
+        dense_finish[(m,)](packet,pv,pi,parts,tr.next_power_of_2(parts),TOKEN_ONLY=True,num_warps=4)
+    else:
+        dense_partial[(m,parts)](logits,targets,packet,pv,pi,n,logits.stride(0),parts,1024,num_warps=4)
+        dense_finish[(m,)](packet,pv,pi,parts,tr.next_power_of_2(parts),num_warps=4)
+
+
+def dense_winners(logits,targets,packet):
+    _dense_reduce(logits,targets,packet,token_only=False)
+
+
+def dense_tokens(logits,targets,tokens):
+    """Exact local mapped argmax, no packet initialization or score packing.
+
+    Compare stored FP16/BF16 logits in FP32; ties use the lowest target ID.
+    The length of targets is the logical vocabulary, including no padding.
+    """
+    _dense_reduce(logits,targets,tokens,token_only=True)
 
 
 def merge_packets(packet):

@@ -11,7 +11,7 @@ from contextvars import ContextVar
 import torch
 import triton as tr
 
-from .draft_kernels import interval_packet,exact_packet,dense_winners,merge_packets
+from .draft_kernels import interval_packet,exact_packet,dense_winners,dense_tokens,merge_packets
 from .draft_policy import buckets
 from .speculative import shard_range
 from lighthead.integration.graph_runtime.lifecycle import warmup_stream,eager_branch,capture_branches
@@ -84,18 +84,22 @@ class DraftBucket:
 
 class DraftNative:
     """Original actual-M local projection, only for rows lacking a proof."""
-    def __init__(self,x,packet,targets,stock,*,conditional,pool=None):
+    def __init__(self,x,packet,targets,stock,*,conditional,pool=None,token_only=False):
+        if conditional and token_only:raise ValueError('token-only draft does not use conditional packet rescue')
         self.x=x;self.packet=packet;self.targets=targets;self.stock=stock
-        self.conditional=conditional;self.graph=torch.cuda.CUDAGraph()
+        self.conditional=conditional;self.token_only=token_only;self.graph=torch.cuda.CUDAGraph()
         with warmup_stream(x.device) as side:
-            self.packet.fill_(-1);self.dense()
+            if not token_only:self.packet.fill_(-1)
+            self.dense()
         with capture_branches(self.graph,pool=pool) as if_body:
-            if conditional:if_body((self.packet<0).any(),self.dense)
+            if token_only:self.dense()
+            elif conditional:if_body((self.packet<0).any(),self.dense)
             else:
                 self.packet.fill_(-1);self.dense()
 
     def dense(self):
-        dense_winners(self.stock(self.x),self.targets,self.packet)
+        if self.token_only:dense_tokens(self.stock(self.x),self.targets,self.packet)
+        else:dense_winners(self.stock(self.x),self.targets,self.packet)
 
     def replay(self):self.graph.replay()
 

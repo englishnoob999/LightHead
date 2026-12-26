@@ -1,9 +1,9 @@
-"""TP1 EAGLE3 with a physical LM-head padding suffix.
+"""Mapped EAGLE3 TP1 Native compact draft, independent of model names.
 
-The real vocabulary defines all candidates and mapped token IDs. Humming
-may pad its approximate weights independently; the recovery projection is
-the original actual-M vLLM head, with the original padding and slicing.
-Reuse the TP2 local certificate/native packet machinery without a collective.
+The original actual-M LM-head GEMM supplies the stored logits. Reduction over
+only the logical vocabulary selects the lowest mapped target ID on ties.
+No approximate projection, candidate screening, full target-vocabulary
+expansion, score packet, host synchronization or conditional recovery graph.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -32,20 +32,20 @@ def mapped_draft_layout_issue(lm, vocab, hidden):
 class LocalMappedDraft:
     profile_compatible = False
 
-    def __init__(self, x, packet, paths, dispatch, native):
-        self.x=x; self.packet=packet; self.paths=paths
-        self.dispatch=dispatch; self.native=native
+    def __init__(self,x,tokens,native):
+        self.x=x;self.tokens=tokens;self.native=native
+        self.paths={};self.dispatch={}
         self.in_sample=ContextVar('lighthead_tp1_mapped_draft',default=False)
-        self.owner=None; self.logged=set(); self.ready=False
-        self.steps=0; self.rows=0; self.bypass_rows=0
+        self.owner=None;self.logged=set();self.ready=False
+        self.steps=0;self.rows=0;self.bypass_rows=0
 
     @contextmanager
     def for_sample(self):
         flag=self.in_sample.set(True)
         try: yield
-        finally: self.in_sample.reset(flag)
+        finally:self.in_sample.reset(flag)
 
-    def project(self, hidden, *, force=False):
+    def project(self,hidden,*,force=False):
         import torch
         m=hidden.shape[0] if hidden.ndim else 0
         if (m not in self.native or hidden.ndim!=2 or hidden.shape[1]!=self.x.shape[1]
@@ -57,45 +57,36 @@ class LocalMappedDraft:
             owner=(get_ident(),torch.cuda.current_stream(hidden.device).cuda_stream)
             if self.owner is None:self.owner=owner
             if self.owner!=owner:
-                self.bypass_rows+=m; return None
-        q=self.dispatch.get(m); p=self.paths.get(q)
-        if p is not None:p.replay(hidden,force=force)
-        else:
-            self.x[:m].copy_(hidden)
-            self.packet[:m].fill_(-1)
+                self.bypass_rows+=m;return None
+        self.x[:m].copy_(hidden)
         self.native[m].replay()
-        token=self.packet[:m]>>16
         if self.ready:
             self.steps+=1;self.rows+=m
             if m not in self.logged:
                 self.logged.add(m)
-                print(f'[LightHead] TP1 speculative draft replay M={m} Q={q or m} mode={"certified" if q else "native_compact"}',flush=True)
+                print(f'[LightHead] TP1 speculative draft replay M={m} Q={m} mode=native_compact',flush=True)
             if self.steps==1 or self.steps%128==0:
                 print(f'[LightHead] TP1 speculative draft mapped stats steps={self.steps} rows={self.rows} bypass={self.bypass_rows}',flush=True)
-        return token
+        # Like the established graph path, the consumer uses this before the
+        # next draft replay; no post-graph token unpack kernel is needed.
+        return self.tokens[:m]
 
 
 def prepare_mapped_draft(runner,cfg,model,mc,stock,reference,targets,*,compatible):
     import torch
-    from lighthead.integration.tensor_parallel.speculative_draft import DraftBucket,DraftNative
-    from lighthead.integration.tensor_parallel.draft_policy import buckets
-    from lighthead.integration.shape_policy import dispatch_shapes
+    from lighthead.integration.tensor_parallel.speculative_draft import DraftNative
     from lighthead.integration.vllm.contract import projection_issues
-    from lighthead.integration.vllm.shard import build_shard_head
-    from lighthead.integration.public_runtime import asset_for,final_norm
-    from lighthead.data.checkpoint_tools.capture import digest
-    from lighthead.core.metadata.memory import MetadataMemoryGuard
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
-    lm=model.lm_head; lp=model.logits_processor; w=lm.weight
+    lm=model.lm_head;lp=model.logits_processor;w=lm.weight
     n=int(model.config.draft_vocab_size);d=int(model.config.hidden_size)
     vocab=int(model.config.vocab_size)
     problem=mapped_draft_layout_issue(lm,n,d)
     if problem:raise ValueError(problem)
     issues=projection_issues(model,mc.hf_config,lm,lp,shape=tuple(w.shape),vocab=n,tp=1,
-        model_dtype=mc.dtype,allowed_dtypes=(torch.float16,),
+        model_dtype=mc.dtype,allowed_dtypes=(torch.float16,torch.bfloat16),
         quant_methods=(UnquantizedEmbeddingMethod,UnquantizedLinearMethod),require_tied=False,performance=compatible)
     if issues:raise ValueError('; '.join(issues))
     tie=torch.full((4,vocab),-torch.inf,device=w.device,dtype=w.dtype)
@@ -108,67 +99,27 @@ def prepare_mapped_draft(runner,cfg,model,mc,stock,reference,targets,*,compatibl
     before=torch.cuda.memory_allocated(w.device);reserved=torch.cuda.memory_reserved(w.device)
     targets=targets.contiguous()
     x=torch.zeros((limit,d),device=w.device,dtype=w.dtype)
-    packet=torch.full((limit,),-1,device=w.device,dtype=torch.int64)
-    paths={};head=None
-    # Optional certificate uses only real rows. Native recovery retains the
-    # exact physical GEMM; never use a differently-shaped sliced GEMM as Stock.
-    if (n>=4096 and d>=256 and d%256==0 and cfg['variant'] in ('progressive_int5','progressive_int6','progressive_int7')
-            and isinstance(lm.quant_method,(UnquantizedEmbeddingMethod,UnquantizedLinearMethod))
-            and not getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',False)):
-        try:
-            real=w[:n];wh=digest(real)
-            _,asset=asset_for(real,final_norm(model,mc.hf_config,performance=compatible),wh,cfg['asset_cache'])
-            guard=MetadataMemoryGuard(w.device)
-            head,_=build_shard_head(real,asset,cfg['variant'],ctas=cfg['ctas'],warps=cfg['warps'],
-                pipeline=cfg['pipeline'],seed_backend=cfg['seed_backend'],memory_guard=guard)
-            head.sample_k=1;head.configure_initial_norms(True)
-            del asset
-        except (ValueError,RuntimeError) as exc:
-            print(f'[LightHead] TP1 mapped draft certificate unavailable: {exc}; trying Native compact',flush=True)
-            head=None
-    if head is not None:
-        for q in buckets(limit):
-            try:
-                p=DraftBucket(head,x[:q],packet[:q],targets,vocab,cfg['seed_count'])
-                p.warm();p.capture();paths[q]=p
-            except (ValueError,RuntimeError) as exc:
-                print(f'[LightHead] TP1 mapped draft certificate Q={q} unavailable: {exc}',flush=True)
-    dispatch=dispatch_shapes(paths,padding=True);native={}
-    pool=torch.cuda.graph_pool_handle()
+    tokens=torch.empty((limit,),device=w.device,dtype=torch.int64)
+    native={};pool=torch.cuda.graph_pool_handle()
     for m in range(1,limit+1):
         try:
-            native[m]=DraftNative(x[:m],packet[:m],targets,stock,conditional=m in dispatch,pool=pool)
+            native[m]=DraftNative(x[:m],tokens[:m],targets,stock,conditional=False,pool=pool,token_only=True)
         except (ValueError,RuntimeError) as exc:
-            dispatch.pop(m,None)
             print(f'[LightHead] TP1 mapped draft Native M={m} unavailable: {exc}',flush=True)
-    projection=LocalMappedDraft(x,packet,paths,dispatch,native)
+    projection=LocalMappedDraft(x,tokens,native)
     for m in tuple(native):
-        native_ok=True;cert_ok=True
         gen=torch.Generator(device=w.device).manual_seed(27151+m)
         probes=[torch.randn((m,d),device=w.device,dtype=w.dtype,generator=gen)*scale for scale in (.125,1.)]
-        probes += [torch.zeros((m,d),device=w.device,dtype=w.dtype)]
+        probes.append(torch.zeros((m,d),device=w.device,dtype=w.dtype))
         if m==1:probes.append(torch.full((m,d),float('nan'),device=w.device,dtype=w.dtype))
-        for z in probes:
-            ref=reference(z)
-            raw=stock(z)
-            if raw.shape!=(m,n) or raw.dtype!=w.dtype or not torch.equal(projection.project(z,force=True),ref):
-                native_ok=False;break
-            if m in dispatch:
-                physical=torch.nn.functional.linear(z,w)[:,:n]
-                if not torch.equal(raw.contiguous().view(torch.int16),physical.contiguous().view(torch.int16)):
-                    cert_ok=False
-                cert_ok &= torch.equal(projection.project(z),ref)
-        if not native_ok:
-            native.pop(m);dispatch.pop(m,None)
+        if not all(torch.equal(projection.project(z),reference(z)) for z in probes):
+            native.pop(m)
             print(f'[LightHead] TP1 mapped draft Native qualification failed M={m}; Stock',flush=True)
-        elif not cert_ok:
-            dispatch.pop(m,None)
-            print(f'[LightHead] TP1 mapped draft certificate qualification failed M={m}; Native compact retained',flush=True)
     if not native:raise ValueError('no qualified mapped draft shape')
-    for q in set(paths)-set(dispatch.values()):paths.pop(q)
     torch.cuda.synchronize(w.device)
+    projection.dispatch={m:m for m in native}
     projection.ready=True
     extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
     if isinstance(getattr(runner,'model_memory_usage',None),(int,float)):runner.model_memory_usage+=extra
-    print(f'[LightHead] TP1 speculative draft ready M={sorted(native)} (mapped padding logical={n} physical={w.shape[0]}); certified M={sorted(dispatch)}; native compact M={sorted(set(native)-set(dispatch))}; missing={sorted(set(range(1,limit+1))-set(native))}',flush=True)
+    print(f'[LightHead] TP1 speculative draft ready M={sorted(native)} (mapped padding logical={n} physical={w.shape[0]}); native compact M={sorted(native)}; missing={sorted(set(range(1,limit+1))-set(native))}',flush=True)
     return projection

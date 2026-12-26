@@ -22,9 +22,9 @@ class DraftPacketsGPU(unittest.TestCase):
         raw[1,:n]=torch.nan
         raw[2,4]=torch.inf;raw[2,8]=torch.inf
         packet=torch.full((m,),-1,device=dev,dtype=torch.int64)
-        def stock(z):return raw[:len(z),:n]
-        native={m:DraftNative(x,packet,targets,stock,conditional=False)}
-        projection=LocalMappedDraft(x,packet,{}, {},native)
+        def stock(z):return raw[:len(z)]
+        native={m:DraftNative(x,packet,targets,stock,conditional=False,token_only=True)}
+        projection=LocalMappedDraft(x,packet,native)
         def ref():
             logits=raw.new_full((m,n+1),-torch.inf)
             logits[:,targets.long()]=raw[:,:n]
@@ -32,8 +32,17 @@ class DraftPacketsGPU(unittest.TestCase):
         for _ in range(2):
             self.assertTrue(torch.equal(projection.project(x,force=True),ref()))
             raw[:,n:]*=-1
-            raw[0,0]-=1
+            raw[0,n-1]-=2
         native[m].graph.reset()
+
+    def test_native_token_only_bf16_extreme_values(self):
+        from .draft_kernels import dense_tokens
+        logits=torch.tensor([[1e20,1e20,-1e20],[float('nan'),-float('inf'),float('nan')],
+                             [-1e20,-1e20,-1e21]],device='cuda',dtype=torch.bfloat16)
+        targets=torch.tensor([7,2,3],device='cuda',dtype=torch.int32)
+        tokens=torch.full((3,),99,device='cuda',dtype=torch.int64)
+        dense_tokens(logits,targets,tokens)
+        self.assertEqual(tokens.tolist(),[2,0,2])
 
     def test_native_ties_nans_and_conditional_graph(self):
         from .draft_kernels import dense_winners,merge_packets

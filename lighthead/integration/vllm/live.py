@@ -332,7 +332,17 @@ def install(runtime_config):
         draft_seed_count=speculative_draft_seed_count(cfg['seed_count'],direct=draft_direct)
         draft_cfg=dict(cfg,batch_sizes=draft_shapes,seed_count=draft_seed_count)
         padded_mapped=eagle and (draft_vocab%128!=0 or model.lm_head.weight.shape[0]!=draft_vocab)
-        if padded_mapped:
+        projection=None
+        if not padded_mapped:
+            projection = prepare(
+                runner, draft_cfg, model,
+                drafter.draft_model_config, stock_projection, False, role='draft',
+                draft_targets=targets, stock_draft_tokens=stock_draft_tokens,
+            )
+        # Generic mapped Native compact route: directly use it for padding
+        # that the existing screening implementation cannot represent, or
+        # after a normal qualification rejection of that implementation.
+        if projection is None and eagle:
             from .mapped_draft import prepare_mapped_draft
             try:
                 projection=prepare_mapped_draft(runner,draft_cfg,model,drafter.draft_model_config,
@@ -340,18 +350,13 @@ def install(runtime_config):
             except (ValueError,RuntimeError) as exc:
                 spec_reject('draft',str(exc));return
             meta=plugin.LOADED['lighthead_runtime']
+            meta.pop('startup_rejection',None)
             meta['speculative_draft_shapes']=sorted(projection.native)
             meta['speculative_draft_dispatch_m']={str(m):q for m,q in projection.dispatch.items()}
             meta['speculative_draft_missing_shapes']=sorted(set(range(1,max(draft_shapes)+1))-set(projection.native))
-            meta['speculative_draft_native_compact_shapes']=sorted(set(projection.native)-set(projection.dispatch))
+            meta['speculative_draft_native_compact_shapes']=sorted(projection.native)
             meta['ready']=True
             flush()
-        else:
-            projection = prepare(
-                runner, draft_cfg, model,
-                drafter.draft_model_config, stock_projection, False, role='draft',
-                draft_targets=targets, stock_draft_tokens=stock_draft_tokens,
-            )
         if projection is None:
             spec_reject('draft',plugin.LOADED['lighthead_runtime'].get('startup_rejection','Native qualification did not produce a draft path'));return
         if projection is not None:
