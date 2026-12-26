@@ -5,7 +5,7 @@ Target environment: vLLM Model Runner V2; see the benchmark page for the measure
 
 ## Abstract
 
-LightHead accelerates the language model output projection using a full-vocabulary INT5 projection followed by three selective one-bit residual refinements. Conservative error bounds identify candidates that can be safely excluded from finite top-$k$ sampling. The remaining candidates are recomputed using the original 16-bit weights, with a reference-compatible fallback when a certificate is inconclusive. No training, calibration data or checkpoint modification is required. In a five-model Qwen HTTP serving matrix on NVIDIA L40S, LightHead improves 74 of 80 measured configurations (geometric mean +5.12%, peak +20.11%) against Stock vLLM with native Triton top-k/top-p. Earlier Qwen3.5-9B same-state audits observed zero mismatches across 124,743 target rows/tokens and 63,256 draft rows. Candidate containment is mathematically established under explicit arithmetic assumptions; native-logit bit equality is empirically qualified.
+LightHead accelerates the language model output projection using a full-vocabulary INT5 projection followed by three selective one-bit residual refinements. Conservative error bounds identify candidates that can be safely excluded from finite top-$k$ sampling. The remaining candidates are recomputed using the original 16-bit weights, with a reference-compatible fallback when a certificate is inconclusive. No training, calibration data or checkpoint modification is required. In a five-model Qwen HTTP serving matrix on NVIDIA L40S, LightHead improves 76 of 80 measured configurations (geometric mean +5.56%, peak +20.11%) against Stock vLLM with native Triton top-k/top-p. Earlier Qwen3.5-9B same-state audits observed zero mismatches across 124,743 target rows/tokens and 63,256 draft rows. Candidate containment is mathematically established under explicit arithmetic assumptions; native-logit bit equality is empirically qualified.
 
 ## 1. Method
 
@@ -135,11 +135,14 @@ The final server-mode experiment compares Stock native Triton top-k/top-p
 against LightHead, using Spec-Bench HTTP requests with stochastic target
 sampling (temperature 0.6, top-k 20, top-p 0.95). Five Qwen checkpoints,
 TP1/TP2, plain/speculative and concurrency 1/8/16/32 form 80 paired
-conditions. LightHead improves 74/80 conditions, with a geometric mean
-throughput gain of 5.12%; plain decoding alone improves 39/40 conditions
+conditions. LightHead improves 76/80 conditions, with a geometric mean
+throughput gain of 5.56%; plain decoding alone improves 39/40 conditions
 (geometric mean +7.03%). The peak is +20.11% on Qwen3.5-4B TP1 at C1.
-Qwen4 TP2 MTP regresses at low concurrency. These are single-repeat
-measurements, not confidence intervals. For all values, experimental
+Qwen4 TP2 MTP was remeasured after correcting device-route qualification
+(commit `94b0a96`), using the original Stock results; its gains are +4.93%,
++1.55%, +2.73%, and +3.24% across C1/8/16/32. The other 19 rows remain from
+the original matrix. These are single-repeat measurements, not confidence
+intervals; the Qwen4 rerun is throughput-only, not a new same-state audit. For all values, experimental
 flags and reproducibility, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### 4.3 Same-state verification
