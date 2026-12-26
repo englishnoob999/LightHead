@@ -89,6 +89,12 @@ See [same-state audits and route coverage](#earlier-same-state-audits).
 | Draft / rejection | greedy draft, standard stochastic target rejection |
 | Metric | successfully generated output tokens per second |
 
+For faster exploratory runs, `--num-prompts-c1 16` with either serving
+benchmark script changes only C1 to 16 timed requests in both arms
+(the published table above retains 128). With `--reuse-stock`, C1 is
+remeasured if its request count differs; unchanged Stock results are reused.
+Use a new matrix output directory when the workload changes.
+
 Each pair has independent Stock and LightHead server lifetimes. Both arms
 receive identical client and serving settings; startup, graph capture,
 untimed witness, qualification and audits are excluded from measurement.

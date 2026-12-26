@@ -102,6 +102,7 @@ def parser():
                    help="Untimed ordinary TP2 dynamic serving same-state Native token comparison")
     p.add_argument("--tp2-spec-legacy", action="store_true", help="Ablate TP2 row-local head and compact verifier (use Native union/packet sampler)")
     p.add_argument("--num-prompts", type=int, default=128)
+    p.add_argument("--num-prompts-c1", type=int, help="Override the timed request count only at C=1 (both arms)")
     p.add_argument("--output-len", type=int, default=256)
     p.add_argument("--input-dataset", type=Path, default=Path("spec_bench.jsonl"))
     p.add_argument("--max-model-len", type=int, default=8192)
@@ -121,7 +122,7 @@ def parser():
     p.add_argument("--vocab-size", type=int, help="Override config vocabulary size for dispatch witness")
     p.add_argument("--skip-witness", action="store_true",
                    help="Measure stock without claiming Qrita dispatch (unverified stock label)")
-    p.add_argument("--reuse-stock", type=Path, help="Reuse completed benchmark Stock rows and witness; measure only LightHead")
+    p.add_argument("--reuse-stock", type=Path, help="Reuse matching completed Stock rows and witness; remeasure changed C1 requests if overridden")
     p.add_argument("--stock-only", action="store_true", help="Measure Stock only, without LightHead or shadow verification")
     p.add_argument("--stock-last", action="store_true", help="Reverse the order of the timed arms")
     return p
@@ -190,7 +191,7 @@ def validate(a):
         raise ValueError("positive run settings required")
     if a.client_timeout is not None and (not math.isfinite(a.client_timeout) or a.client_timeout<=0):
         raise ValueError("positive client timeout required")
-    if a.num_prompts < max(a.concurrency) or a.warmups < 0 or not 0<a.top_p<1 or not 0<a.temperature<float("inf"):
+    if (getattr(a,"num_prompts_c1",None) is not None and a.num_prompts_c1<1) or any(prompt_count(a,c)<c for c in a.concurrency) or a.warmups < 0 or not 0<a.top_p<1 or not 0<a.temperature<float("inf"):
         raise ValueError("need at least C prompts, nonnegative warmups, finite positive temperature and active top-p")
     if not 0<a.gpu_memory_utilization<=1 or not math.isfinite(a.kv_cache_gib) or a.kv_cache_gib<=0:
         raise ValueError("invalid memory budget")
@@ -360,6 +361,11 @@ def server_env(a, mode, witness_dir=None, base=None):
     return env
 
 
+def prompt_count(a,c):
+    override=getattr(a,"num_prompts_c1",None)
+    return override if c==1 and override is not None else a.num_prompts
+
+
 def client_command(a,c,*,witness=False):
     # Use the same proven CLI flags and dataset for both timing arms.
     return ["vllm","bench","serve","--backend","openai-chat",
@@ -367,7 +373,7 @@ def client_command(a,c,*,witness=False):
             "--endpoint","/v1/chat/completions","--dataset-name","spec_bench",
             "--dataset-path",str(a.input_dataset.resolve()),
             "--spec-bench-output-len",str(min(a.output_len,16) if witness else a.output_len),
-            "--num-prompts",str(c if witness else a.num_prompts),
+            "--num-prompts",str(c if witness else prompt_count(a,c)),
             "--max-concurrency",str(c),"--request-rate","inf",
             "--temperature",str(a.temperature),"--top-k",str(a.top_k),
             "--top-p",str(a.top_p),"--seed",str(a.seed),
@@ -407,7 +413,7 @@ def run_client(a,c,log,*,witness=False):
             raise TimeoutError(f"benchmark client timed out after {a.client_timeout:g}s; see {log}") from exc
     if result.returncode:
         raise RuntimeError(f"client failed ({result.returncode}); see {log}")
-    return parse_log(Path(log).read_text(errors="replace"),c if witness else a.num_prompts)
+    return parse_log(Path(log).read_text(errors="replace"),c if witness else prompt_count(a,c))
 
 
 def wait_ready(proc,a,log):
@@ -658,7 +664,7 @@ def summary(rows,a,evidence,shapes,spec_evidence=None):
                            draft_model=a.draft_model or "",num_speculative_tokens=a.num_speculative_tokens if spec_enabled(a) else 0,
                            acceleration_status="stock_only" if stock_only else spec_evidence["status"] if spec_evidence else ("qualified" if shapes else "not_qualified"),
                            draft_qualified_shapes=";".join(map(str,spec_evidence["draft_shapes"])) if spec_evidence else "",
-                           stock_tok_s=s,lighthead_tok_s=l,gain_pct=None if l is None else 100*(l/s-1),
+                           num_prompts=prompt_count(a,c),stock_tok_s=s,lighthead_tok_s=l,gain_pct=None if l is None else 100*(l/s-1),
                            stock_repeats=len(d["stock"]),lighthead_repeats=len(d["lighthead"]),
                            stock_min=min(d["stock"]),stock_max=max(d["stock"]),
                            lighthead_min=min(d["lighthead"],default=None),lighthead_max=max(d["lighthead"],default=None)))
@@ -696,6 +702,8 @@ def reuse_stock(source, manifest, a):
     if old.get("gpu_topology") and manifest.get("gpu_topology") and old["gpu_topology"]!=manifest["gpu_topology"]:
         raise ValueError("reused Stock GPU topology differs")
     evidence=read(source/"qrita_evidence.json")
+    old_settings=argparse.Namespace(**old["settings"])
+    changed={c for c in a.concurrency if prompt_count(old_settings,c)!=prompt_count(a,c)}
     rows=[];seen=set()
     with (source/"speed.csv").open(newline="") as f:
         for row in csv.DictReader(f):
@@ -707,17 +715,20 @@ def reuse_stock(source, manifest, a):
             ident=(row["c"],row["repeat"])
             if (ident in seen or row["c"] not in a.concurrency or row["repeat"]<1 or
                 row["model"]!=a.model or row["platform"]!=a.platform or row["tp"]!=a.tp or
-                row["successful_requests"]!=a.num_prompts or row["failed_requests"]!=0 or
+                row["successful_requests"]!=prompt_count(old_settings,row["c"]) or row["failed_requests"]!=0 or
                 row["output_tok_s"] is None or not math.isfinite(row["output_tok_s"]) or row["output_tok_s"]<=0):
                 raise ValueError("invalid reused Stock measurement")
             seen.add(ident);rows.append(row)
-    counts=[sum(r["c"]==c for r in rows) for c in a.concurrency]
+    counts={c:sum(r["c"]==c for r in rows) for c in a.concurrency}
     expected=old.get("stock_reused_repeats",old["settings"]["repeats"])
-    if not counts or any(n!=expected for n in counts):
+    by_c=old.get("stock_repeats_by_c",{})
+    if not counts or any(n!=by_c.get(str(c),expected) for c,n in counts.items()):
         raise ValueError("reused Stock measurements are incomplete")
-    if any({r["repeat"] for r in rows if r["c"]==c}!=set(range(1,counts[0]+1)) for c in a.concurrency):
+    if any({r["repeat"] for r in rows if r["c"]==c}!=set(range(1,counts[c]+1)) for c in a.concurrency):
         raise ValueError("reused Stock repeat sequence is incomplete")
-    return rows,evidence
+    # Only the explicit C1 override may change the workload. Measure that
+    # concurrency again in both arms; retain identical Stock C8/C16/C32.
+    return [r for r in rows if r["c"] not in changed],evidence
 
 
 def run(a):
@@ -755,11 +766,16 @@ def run(a):
         print("[serving] TP2 "+spec_method(a).upper()+": stochastic target acceleration, "+(a.tp2_spec_draft_mode+" compact draft" if tp2_draft_requested(a) else "original vLLM draft head")+"; verify replay evidence.",flush=True)
     evidence=dict(sampler="stock_unverified",per_c_witness={},full_vocab_dispatch_confirmed=False,
                   witness_not_in_timed_arms=True)
+    stock_cs=list(a.concurrency)
     if a.reuse_stock:
         rows,evidence=reuse_stock(a.reuse_stock,manifest,a)
+        reused_cs=sorted({r["c"] for r in rows})
+        stock_cs=[c for c in a.concurrency if c not in reused_cs]
         manifest["stock_reused_from"]=str(a.reuse_stock.resolve())
-        manifest["stock_reused_repeats"]=len(rows)//len(a.concurrency)
-        print(f"[serving] reusing {len(rows)} Stock measurements from {a.reuse_stock}; timing LightHead only",flush=True)
+        manifest["stock_reused_concurrency"]=reused_cs
+        if not stock_cs and len({sum(r["c"]==c for r in rows) for c in reused_cs})==1:
+            manifest["stock_reused_repeats"]=len(rows)//len(a.concurrency)
+        print(f"[serving] reusing {len(rows)} Stock measurements from {a.reuse_stock}; remeasure Stock C={stock_cs}",flush=True)
     root.mkdir(parents=True,exist_ok=False)
     write(root/"manifest.json",manifest)
     if a.coverage_audit:
@@ -937,7 +953,7 @@ def run(a):
     print("[serving] stock sampler:",evidence["sampler"],"per-C witness:",evidence["per_c_witness"],flush=True)
     if not evidence["full_vocab_dispatch_confirmed"]:
         print("[serving] WARNING: no native Triton dispatch evidence; results are unverified Stock, not Qrita.",flush=True)
-    modes=("stock",) if a.stock_only else ("lighthead",) if a.reuse_stock else (tuple(reversed(MODES)) if a.stock_last else MODES)
+    modes=("stock",) if a.stock_only else ("lighthead",) if not stock_cs else (tuple(reversed(MODES)) if a.stock_last else MODES)
     for mode in modes:
         folder=root/mode;folder.mkdir()
         print(f"[serving] starting timed {mode}",flush=True)
@@ -965,7 +981,7 @@ def run(a):
                 if not shapes and not (spec_evidence and spec_evidence["draft_shapes"]):
                     print("[serving] WARNING: no LightHead ready shapes found; check server.log",flush=True)
             for repeat in range(1,a.repeats+1):
-                for c in a.concurrency:
+                for c in (stock_cs if mode=="stock" else a.concurrency):
                     r=run_client(a,c,folder/f"c{c}_r{repeat}.log")
                     rows.append(dict(model=a.model,platform=a.platform,tp=a.tp,mode=mode,c=c,repeat=repeat,**r))
                     csvwrite(root/"speed.csv",rows)
@@ -1000,8 +1016,10 @@ def run(a):
                 print("[serving] WARNING: auto spec device replay not observed; timed numbers are not device-only",flush=True)
         csvwrite(root/"summary.csv",summary(rows,a,evidence,shapes,spec_evidence))
     result=summary(rows,a,evidence,shapes,spec_evidence)
-    manifest.update(complete=True,lighthead_qualified_shapes=shapes,speculative_evidence=spec_evidence)
+    manifest.update(complete=True,lighthead_qualified_shapes=shapes,speculative_evidence=spec_evidence,
+                    stock_repeats_by_c={str(c):sum(r["mode"]=="stock" and r["c"]==c for r in rows) for c in a.concurrency})
     write(root/"manifest.json",manifest)
+    print(f"Timed requests by C: { {c:prompt_count(a,c) for c in a.concurrency} }")
     print(f"Stock sampler: {evidence['sampler']} (per-C evidence in summary.csv)")
     print(f"{'C':>4} {'Stock tok/s':>14} {'LightHead tok/s':>17} {'Gain':>10}",flush=True)
     for r in result:

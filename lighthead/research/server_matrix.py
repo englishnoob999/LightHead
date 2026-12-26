@@ -138,6 +138,7 @@ def parser():
     p.add_argument("--concurrency", nargs="+", type=int, default=[1,8,16,32])
     p.add_argument("--repeats", type=int, default=1)
     p.add_argument("--num-prompts", type=int, default=128)
+    p.add_argument("--num-prompts-c1", type=int, help="Override timed request count only at C=1")
     p.add_argument("--output-len", type=int, default=256)
     p.add_argument("--warmups", type=int, default=8)
     p.add_argument("--input-dataset", type=Path, default=Path("spec_bench.jsonl"))
@@ -158,7 +159,8 @@ def validate(a):
         raise ValueError("--devices must identify two different GPUs")
     if not a.concurrency or len(set(a.concurrency))!=len(a.concurrency) or not all(1<=c<=32 for c in a.concurrency):
         raise ValueError("concurrency must be distinct values in 1..32 (EAGLE3 target M<=128)")
-    if min(a.repeats,a.num_prompts,a.output_len)<1 or a.num_prompts<max(a.concurrency):
+    if (min(a.repeats,a.num_prompts,a.output_len)<1 or a.num_prompts<max(a.concurrency)
+            or (a.num_prompts_c1 is not None and a.num_prompts_c1<1)):
         raise ValueError("positive repeats and lengths, with at least C prompts")
     if a.warmups<0 or a.retries<0 or not 1<=a.port<=65535:
         raise ValueError("invalid warmups, retry count, or port")
@@ -189,6 +191,7 @@ def command(a, case, out, *, stock_only=False):
            "--temperature", ".6", "--top-k", "20", "--top-p", ".95", "--seed", "1270000",
            "--max-model-len", "8192", "--max-num-batched-tokens", "32768",
            "--allow-witness-failure", "--out", str(out)]
+    if getattr(a,"num_prompts_c1",None) is not None:cmd += ["--num-prompts-c1",str(a.num_prompts_c1)]
     if case.mtp:
         cmd += ["--mtp","--num-speculative-tokens",str(a.mtp_tokens),
                 "--spec-sparse-union" if a.spec_sparse_union else "--no-spec-sparse-union"]
@@ -227,7 +230,8 @@ def read_completed(out, case, a):
         if (settings.get("model")!=case.model or settings.get("tp")!=case.tp
             or settings.get("dtype")!=case.dtype or settings.get("draft_model")!=case.draft
             or settings.get("mtp",False)!=case.mtp
-            or settings.get("concurrency")!=a.concurrency or settings.get("repeats")!=a.repeats):
+            or settings.get("concurrency")!=a.concurrency or settings.get("repeats")!=a.repeats
+            or settings.get("num_prompts_c1")!=getattr(a,"num_prompts_c1",None)):
             return None
         if a.final_qwen:
             if not manifest.get("lighthead_qualified_shapes"):return None
@@ -262,7 +266,8 @@ def read_stock_only(out,case,a):
         child=read(out/"manifest.json");st=child["settings"]
         if not child.get("complete") or not st.get("stock_only"):return None
         if any(st.get(k)!=v for k,v in dict(model=case.model,tp=case.tp,dtype=case.dtype,
-                   mtp=case.mtp,concurrency=a.concurrency,repeats=a.repeats).items()):return None
+                   mtp=case.mtp,concurrency=a.concurrency,repeats=a.repeats,
+                   num_prompts_c1=getattr(a,"num_prompts_c1",None)).items()):return None
         with (out/"summary.csv").open(newline="",encoding="utf-8") as f:
             rows=list(csv.DictReader(f))
         if len(rows)!=len(a.concurrency) or {int(r["c"]) for r in rows}!=set(a.concurrency):return None
@@ -342,6 +347,7 @@ def report(root, manifest, a):
               "TP2 EAGLE3 requests Native compact greedy draft and stochastic target acceleration. The status reports observed replay."]
     if a.final_qwen:lines.append("Final preset: FP16 plain TP1 radix; plain TP2 Triton dense Top-k; Qwen4 TP2 BF16 Stock precision and explicit Lt (plain). Spec uses established device replay; no unmeasured speculative Top-k or tile-max changes. 4B EAGLE3 draft is a candidate, not previously GPU-qualified. Completed cases may have different git revisions after resume; see CSV.")
     if any(c.mtp for c in cases(a)):lines.append("MTP measures Stock first. A separate same-state audit is required by default; explicitly skipped audits provide throughput-only evidence, not exactness. Stock-only rows are not qualified comparisons.")
+    if getattr(a,"num_prompts_c1",None) is not None:lines += ["",f"Timed requests: C1={a.num_prompts_c1}; other C={a.num_prompts} (both arms)."]
     if route_warnings:lines += ["","## Route warnings",*route_warnings]
     if rows:csvwrite(root/"matrix_summary.csv",rows)
     (root/"matrix_summary.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
@@ -354,6 +360,7 @@ def settings(a):
                 dataset_sha256=sha(a.input_dataset),skip_witness=a.skip_witness,
                 spec_sparse_union=a.spec_sparse_union,tp2_spec_draft_mode="native",fast_defaults_version=2,
                 cases=[c.manifest() for c in cases(a)])
+    if getattr(a,"num_prompts_c1",None) is not None:result["num_prompts_c1"]=a.num_prompts_c1
     if any(c.mtp for c in cases(a)):result.update(mtp_tokens=a.mtp_tokens,mtp_shadow_required=True)
     if a.final_qwen:result.update(final_qwen=True,final_flags={c.key:final_flags(c) for c in cases(a)})
     return result

@@ -32,6 +32,40 @@ class ServerBenchmarkTests(unittest.TestCase):
         return b.parser().parse_args(['--model','example/model','--out',d+'/out',
             '--input-dataset',str(p),'--concurrency','1','32','--repeats','3'])
 
+    def test_short_c1_reuses_only_unchanged_stock(self):
+        import csv
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.vocab_size=100;a.repeats=1;a.skip_witness=True
+            calls=[]
+            @contextlib.contextmanager
+            def server(arg,mode,log,*,witness_dir=None):
+                Path(log).write_text('[LightHead] TP1 ready M=[1, 32]' if mode=='lighthead' else '')
+                yield
+            def client(arg,c,log,*,witness=False):
+                n=b.prompt_count(arg,c)
+                calls.append((Path(log).parent.name,c,n))
+                return dict(output_tok_s=110. if 'lighthead' in str(log) else 100.,successful_requests=n,failed_requests=0)
+            with patch.object(b,'server',server),patch.object(b,'run_client',client),patch.object(b,'capture_command',return_value='fake'),patch.object(b.shutil,'which',return_value='vllm'),patch.object(b,'checkpoint_metadata',return_value={'vocab_size':100}):
+                old=b.run(a)
+                a.out=Path(d)/'short';a.reuse_stock=old;a.num_prompts_c1=16
+                calls.clear()
+                new=b.run(a)
+                self.assertEqual(calls,[('stock',1,16),('lighthead',1,16),('lighthead',32,128)])
+                manifest=b.read(new/'manifest.json')
+                self.assertEqual(manifest['stock_reused_concurrency'],[32])
+                self.assertEqual(manifest['stock_repeats_by_c'],{'1':1,'32':1})
+                with (new/'summary.csv').open() as f:rows=list(csv.DictReader(f))
+                self.assertEqual([r['num_prompts'] for r in rows],['16','128'])
+                # Reusing the mixed-source run requires identical C counts.
+                a.out=Path(d)/'short_again';a.reuse_stock=new
+                calls.clear();b.run(a)
+                self.assertEqual(calls,[('lighthead',1,16),('lighthead',32,128)])
+            for c,witness,n in [(1,False,16),(32,False,128),(1,True,1),(32,True,32)]:
+                cmd=b.client_command(a,c,witness=witness)
+                self.assertEqual(int(cmd[cmd.index('--num-prompts')+1]),n)
+            a.num_prompts_c1=0
+            with self.assertRaises(ValueError):b.validate(a)
+
     def test_qwen4_compat_template_and_preflight_error(self):
         from io import BytesIO
         from urllib.error import HTTPError

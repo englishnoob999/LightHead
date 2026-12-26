@@ -18,6 +18,21 @@ class ServerMatrixTests(unittest.TestCase):
         return m.parser().parse_args(["--out",str(root/"runs"),"--input-dataset",str(dataset),
                                       "--port",str(port),"--concurrency","1","8","16","32"])
 
+    def test_short_c1_flag_is_part_of_matrix_workload(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);case=m.cases(a)[0]
+            original=m.settings(a)
+            self.assertNotIn('num_prompts_c1',original)
+            a.num_prompts_c1=16
+            m.validate(a)
+            self.assertEqual(m.settings(a)['num_prompts_c1'],16)
+            for stock_only in (False,True):
+                parsed=b.parser().parse_args(m.command(a,case,Path(d)/'out',stock_only=stock_only)[2:])
+                self.assertEqual(b.prompt_count(parsed,1),16)
+                self.assertEqual(b.prompt_count(parsed,8),128)
+            a.num_prompts_c1=0
+            with self.assertRaises(ValueError):m.validate(a)
+
     def test_all_eight_pairs(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)
