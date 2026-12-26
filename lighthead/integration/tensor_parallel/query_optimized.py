@@ -171,7 +171,8 @@ class OptimizedQueryFallbackPath(LocalPath):
         # Called only in the unconditional portion of the composite graph,
         # never inside a CUDA IF or a rank-dependent predicate.
         from .global_threshold import share_cutoff
-        share_cutoff(t,bad,self.force,self.threshold_group,actual_m=self.actual_m)
+        share_cutoff(t,bad,self.force,self.threshold_group,actual_m=self.actual_m,
+                     diagnostic_local=getattr(self,"diagnostic_local_threshold",False))
 
     def execute(self,if_body,warm=False):
         h,x,m,n=self.head,self.x,self.m,self.n

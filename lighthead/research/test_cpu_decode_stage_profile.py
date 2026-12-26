@@ -298,13 +298,15 @@ class DecodeStageTests(unittest.TestCase):
                     shapes='[]' if stage_profile_startup_cut=='metadata' else '[1]'
                     lines.extend([f'TP2 startup cut rank={rank} reached={stage_profile_startup_cut} M={shapes};',
                                   f'TP2 startup cut rank={rank} active={stage_profile_startup_cut}; Native sampler only'])
+                    if stage_profile_startup_cut in ('single_replay_local','single_replay_side'):
+                        lines.append(f'TP2 replay control rank={rank} M=1 stage={stage_profile_startup_cut}; local={stage_profile_startup_cut=="single_replay_local"}')
                 log.write_text('\n'.join(lines));yield
             with patch.object(b,'server',server),patch.object(b,'run_client'),patch.object(b,'checkpoint_metadata',return_value={}),patch.object(b,'capture_command',return_value='fake'):
                 rc=bench.main(['--out',str(root/'out'),'--input-dataset',str(dataset),'--case','qwen4_35b_plain_tp2',
-                               '--startup-cut','replayed','captured','warmup','single_replay','bypass_replayed','forced_replayed','--bf16-stock-precision','--explicit-dense-lt',
+                               '--startup-cut','replayed','captured','warmup','single_replay','single_replay_local','single_replay_side','bypass_replayed','forced_replayed','--bf16-stock-precision','--explicit-dense-lt',
                                '--concurrency','1','8','16','32','--profile-concurrency','1','--min-samples','1'])
-            self.assertEqual(rc,0);self.assertEqual(calls,['replayed','captured','warmup','single_replay','bypass_replayed','forced_replayed'])
-            self.assertEqual((root/'out/decode_stages.md').read_text().count('startup phase and Native-only runtime confirmed'),6)
+            self.assertEqual(rc,0);self.assertEqual(calls,['replayed','captured','warmup','single_replay','single_replay_local','single_replay_side','bypass_replayed','forced_replayed'])
+            self.assertEqual((root/'out/decode_stages.md').read_text().count('startup phase and Native-only runtime confirmed'),8)
 
 
 if __name__=='__main__':unittest.main()

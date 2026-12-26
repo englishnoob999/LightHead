@@ -13,7 +13,7 @@ def effective_screen_rows(Force,Out,M:tl.constexpr,ActualM=None):
     tl.store(Out,tl.where(tl.load(Force),0,real))
 
 
-def share_cutoff(t,bad,force,group,actual_m=None):
+def share_cutoff(t,bad,force,group,actual_m=None,*,diagnostic_local=False):
     """Max of valid rank-local kth lower bounds, query by query.
 
     The global kth logit is no smaller than either rank-local kth logit.
@@ -28,7 +28,7 @@ def share_cutoff(t,bad,force,group,actual_m=None):
     good=(bad==0)&torch.isfinite(t)&~force
     if actual_m is not None:good &= torch.arange(t.numel(),device=t.device)<actual_m
     peer=torch.where(good,t,-float('inf')).contiguous()
-    dist.all_reduce(peer,op=dist.ReduceOp.MAX,group=group)
+    if not diagnostic_local:dist.all_reduce(peer,op=dist.ReduceOp.MAX,group=group)
     t.copy_(torch.where(good,torch.maximum(t,peer),t))
 
 

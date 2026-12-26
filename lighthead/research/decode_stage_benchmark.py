@@ -25,7 +25,7 @@ def parser():
     p.add_argument('--late-head-init',action='store_true',help='Experimental: initialize LH after actual model Graph capture')
     p.add_argument('--nccl-graph-only',action='store_true',help='Stock with tiny retained NCCL and conditional CUDA Graphs, no LH head assets')
     p.add_argument('--nccl-group-only',action='store_true',help='Stock model with only the dedicated TP2 NCCL group created and eagerly warmed')
-    p.add_argument('--startup-cut',nargs='+',choices=('metadata','native','warmup','captured','single_replay','bypass_replayed','forced_replayed','replayed','collective'),help='Stock-only startup bisection through the named phase(s), after actual model Graph capture')
+    p.add_argument('--startup-cut',nargs='+',choices=('metadata','native','warmup','captured','single_replay','single_replay_local','single_replay_side','bypass_replayed','forced_replayed','replayed','collective'),help='Stock-only startup bisection through the named phase(s), after actual model Graph capture')
     p.add_argument('--release-initialized-stock',action='store_true',help='Fully initialize LH after model capture, release head graphs/weights/workspaces, then run original Stock sampler')
     p.add_argument('--initialized-stock-only',action='store_true',help='Allocate and qualify LH graphs, but use only Native sampling at runtime')
     p.add_argument('--profile-concurrency',nargs='+',type=int,help='Measure a subset of --concurrency without changing graph capture shapes')
@@ -271,6 +271,11 @@ def main(argv=None):
                 active={int(r) for r in re.findall(r'TP2 startup cut rank=(\d+) active='+stage+r'; Native sampler only',log_text)}
                 if reached!=set(range(case.tp)) or active!=set(range(case.tp)) or 'TP2 device fallback replay M=' in log_text:
                     error=error or 'requested startup cut not established on all ranks; inspect server.log'
+                if stage in ('single_replay_local','single_replay_side'):
+                    local=str(stage=='single_replay_local')
+                    probes=re.findall(r'TP2 replay control rank=(\d+) M=(\d+) stage='+stage+r'; local='+local,log_text)
+                    if {int(rank) for rank,_ in probes}!=set(range(case.tp)) or len(probes)!=case.tp or len({m for _,m in probes})!=1:
+                        error=error or 'single replay isolation not established on all ranks; inspect server.log'
             if a.explicit_dense_lt and not mode.startswith('cut_') and mode not in ('stock','nccl_graph_only','nccl_group_only'):
                 import re
                 log_text=log.read_text(errors='replace') if log.is_file() else ''

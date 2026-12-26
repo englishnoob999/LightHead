@@ -24,7 +24,11 @@ def new_graph_group(rank):
 
 
 class CollectiveHeadGraph:
-    def __init__(self,path,sampler,group,profile=False,*,padding=False,skip_padding_rows=False,capture=True):
+    def __init__(self,path,sampler,group,profile=False,*,padding=False,skip_padding_rows=False,capture=True,diagnostic_no_collectives=False):
+        if diagnostic_no_collectives and (os.getenv('LIGHTHEAD_TP2_STARTUP_CUT')!='single_replay_local' or
+                os.getenv('LIGHTHEAD_TP2_INITIALIZED_STOCK')!='1' or not capture):
+            raise ValueError('local-only replay graph is a Stock-only diagnostic')
+        self.diagnostic_no_collectives=diagnostic_no_collectives
         self.path=path;self.sampler=sampler;self.group=group
         m=path.m;k=path.packet_cap;dev=path.x.device
         if path.graph is not None or sampler.graph is not None:
@@ -67,6 +71,11 @@ class CollectiveHeadGraph:
             for _ in range(3):self.execute(eager_branch,warm=True)
         # All ranks construct this graph exactly once and in the same order.
         if capture:
+            if self.diagnostic_no_collectives:
+                if not self.global_threshold:raise ValueError('local replay requires global-threshold path')
+                # Keep identical eager NCCL warmup. Remove only captured
+                # collectives from this first (disabled-only) diagnostic graph.
+                path.diagnostic_local_threshold=True
             with capture_branches(self.graph) as if_body:
                 self.execute(if_body)
         self.path.stats.zero_()
@@ -80,7 +89,13 @@ class CollectiveHeadGraph:
         # Disabled ranks send a zero header AND zero payload, independent of
         # stale static buffers. The NCCL node is unconditional, even on bypass.
         if self.events:self.events[2].record()
-        dist.all_gather_into_tensor(self.rank_major,self.wire,group=self.group)
+        if self.diagnostic_no_collectives and not warm:
+            # Both ranks are disabled at the sole allowed replay; duplicate
+            # the zero wire locally, preserving shape and decoder work.
+            self.rank_major[:self.m].copy_(self.wire)
+            self.rank_major[self.m:].copy_(self.wire)
+        else:
+            dist.all_gather_into_tensor(self.rank_major,self.wire,group=self.group)
         if self.events:self.events[3].record()
         # Decode directly in rank-major layout: no transpose or packet copy.
         s.execute_deferred(if_body)
@@ -98,6 +113,8 @@ class CollectiveHeadGraph:
                 self.candidate_counts=candidate_summary(self.path.state,self.actual_m)
 
     def replay(self,eligible,hidden=None,indices=None,seeds=None,mapping=None,positions=None,*,force_local=False,states=None,wait=True):
+        if self.diagnostic_no_collectives and eligible:
+            raise RuntimeError('local-only diagnostic cannot replay an eligible request')
         t0=perf_counter() if self.events else 0
         if self.events:self.profile_start.record()
         self.enabled.fill_(eligible);self.path.force.fill_(force_local or not eligible)
