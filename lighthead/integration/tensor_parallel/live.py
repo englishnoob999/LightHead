@@ -80,6 +80,8 @@ def install(runtime_config):
     issue=runner_api_issue(GPUModelRunner,mod.Sampler)
     if issue:raise RuntimeError(f'LightHead incompatible vLLM {vllm.__version__}: {issue}')
     if not dynamic:configure_reference_sampler()
+    initialized_stock=bool(dynamic and mode=='speed' and not cfg.get('speculative_runtime') and
+        os.getenv('LIGHTHEAD_DECODE_PROFILE_DIR') and os.getenv('LIGHTHEAD_TP2_INITIALIZED_STOCK')=='1')
     serving_timing=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_PROFILE')=='1')
     serving_shadow=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_SHADOW')=='1')
     serving_diag=bool(dynamic and not cfg.get('speculative_runtime') and
@@ -709,6 +711,13 @@ def install(runtime_config):
         m=state['m'];state['m']=0;ib=input_batch
         device_schedule=state.pop('device_schedule',0)
         if self is not state['runner'] or state.get('disabled') or torch.cuda.is_current_stream_capturing():return old_runner(self,hidden_states,ib,grammar_output)
+        if initialized_stock:
+            # Diagnostic: keep initialized LH resources, model graph and CPU policy,
+            # but run the original sampler on BOTH ranks for every inference step.
+            if not state.get('initialized_stock_reported'):
+                state['initialized_stock_reported']=True
+                print(f"[LightHead] TP2 initialized Stock rank={state['rank']} ready M={sorted(state.get('device_fallbacks',{}))}; Native sampler only",flush=True)
+            return old_runner(self,hidden_states,ib,grammar_output)
         if mode=='stock':
             if profile and m in ms:
                 from .profiling import profile_stock

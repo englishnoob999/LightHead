@@ -21,6 +21,8 @@ def parser():
     p.add_argument('--case',nargs='+',choices=[c.key for c in CASES],default=[c.key for c in DEFAULT_CASES])
     p.add_argument('--bf16-stock-precision',action='store_true',help='Preserve Stock BF16 reduction permission for the LightHead arm')
     p.add_argument('--model-graph-breakdown',action='store_true',help='Profile model CUDA Graph spans and host request-admission time (diagnostic only)')
+    p.add_argument('--initialized-stock-only',action='store_true',help='Allocate and qualify LH graphs, but use only Native sampling at runtime')
+    p.add_argument('--profile-concurrency',nargs='+',type=int,help='Measure a subset of --concurrency without changing graph capture shapes')
     p.add_argument('--every',type=int,default=8,help='Sample one out of every N pure decode steps')
     p.add_argument('--min-samples',type=int,default=5)
     return p
@@ -32,6 +34,14 @@ def case_args(a,c,out):
         c=replace(c,model=a.qwen4_model)
     cmd=matrix.command(a,c,out)
     return b.parser().parse_args(cmd[2:]+['--tp2-device-fallback']+(['--bf16-stock-precision'] if getattr(a,'bf16_stock_precision',False) else []))
+
+
+def measured_concurrency(a):
+    return a.profile_concurrency or a.concurrency
+
+
+def profile_modes(a):
+    return ('initialized_stock',) if a.initialized_stock_only else ('stock','lighthead')
 
 
 def paired_rows(folder,tp=2):
@@ -98,7 +108,7 @@ def summarize(a,records,states):
     def fmt(v):return '—' if v is None else f'{v:.1f}'
     lookup={(r['case'],r['mode'],r['c'],r['m']):r for r in records}
     for case in a.case:
-        for c in a.concurrency:
+        for c in measured_concurrency(a):
             s=lookup.get((case,'stock',c,c),{});l=lookup.get((case,'lighthead',c,c),{})
             sc=s.get('samples',0);lc=l.get('samples',0)
             # No Amdahl claim from a tiny sample. Raw data remain in CSV.
@@ -114,6 +124,8 @@ def summarize(a,records,states):
             'Model/other and inter-call gap are reported separately in decode_stages.csv. Span includes current-stream idle time and relevant waits; excludes HTTP queueing and cross-request overlap.',
             'Exact-M samples come from pure decode only; missing/too few samples are shown as —. Inspect per-case server.log for optional device replay evidence.',
             'Do not use diagnostic client throughput as a performance comparison.']
+    if a.initialized_stock_only:
+        lines+=['','Initialized Stock arm: LightHead initialized normally but all runtime sampling uses the original vLLM sampler. Compare the graph breakdown with ordinary Stock and LightHead profiles.']
     if getattr(a,'model_graph_breakdown',False):
         graph_keys=('model_graph_subset_other_us','model_graph_us','model_before_graph_us',
                     'model_outside_graph_after_us','model_graph_submit_cpu_us')
@@ -122,8 +134,8 @@ def summarize(a,records,states):
                 '| Case | C/M | Mode | Observed graph / total | Model other (graph subset) | Graph span | Before graph | After/between graphs | Graph submit CPU | Execute CPU* | Policy CPU* |',
                 '|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|']
         for case in a.case:
-            for c in a.concurrency:
-                for mode in ('stock','lighthead'):
+            for c in measured_concurrency(a):
+                for mode in profile_modes(a):
                     r=lookup.get((case,mode,c,c),{})
                     n=r.get('samples',0);g=r.get('model_graph_samples',0)
                     vals=[case,str(c),mode,f'{g}/{n}']
@@ -139,12 +151,16 @@ def summarize(a,records,states):
             n=ev.get('total_rows',0)
             rate=f"{100*ev.get('replayed_rows',0)/n:.2f}%" if n else "unobserved"
             lines.append(f"- {state['case']}: device replay {rate}; {state['error'] or 'profile collected'}")
+        elif state['mode']=='initialized_stock':
+            lines.append(f"- {state['case']}: initialized Stock; {state['error'] or 'Native-only runtime confirmed on all ranks'}")
     (a.out/'decode_stages.md').write_text('\n'.join(lines)+'\n')
 
 
 def main(argv=None):
     a=parser().parse_args(argv);matrix.validate(a)
     if a.every<1 or a.min_samples<1:raise ValueError('positive sampling interval and minimum samples required')
+    if not set(measured_concurrency(a))<=set(a.concurrency):raise ValueError('profile concurrency must be a subset of capture concurrency')
+    if a.initialized_stock_only:a.model_graph_breakdown=True
     a.out=a.out.resolve();a.input_dataset=a.input_dataset.resolve()
     if a.dry_run:
         for c in CASES:
@@ -161,15 +177,17 @@ def main(argv=None):
         checkpoint=b.checkpoint_metadata(args)  # both servers pinned to same revision
         (a.out/case.key).mkdir()
         write(a.out/case.key/'profile_manifest.json',dict(case=case.key,checkpoint=checkpoint,
-              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
-        for mode in ('stock','lighthead'):
+              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,profile_concurrency=measured_concurrency(a),initialized_stock_only=a.initialized_stock_only,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
+        for mode in profile_modes(a):
             folder=a.out/case.key/mode;folder.mkdir(parents=True)
             (folder/'phase.txt').write_text('idle')
             error=None
             try:
                 print(f'[decode profile] {case.key} {mode}',flush=True)
-                with b.server(args,mode,folder/'server.log',stage_profile_dir=folder,stage_profile_every=a.every,**({'stage_profile_model_graph':True} if a.model_graph_breakdown else {})):
-                    for c in a.concurrency:
+                options={'stage_profile_model_graph':True} if a.model_graph_breakdown else {}
+                if mode=='initialized_stock':options['stage_profile_initialized_stock']=True
+                with b.server(args,'lighthead' if mode=='initialized_stock' else mode,folder/'server.log',stage_profile_dir=folder,stage_profile_every=a.every,**options):
+                    for c in measured_concurrency(a):
                         (folder/'phase.txt').write_text(f'C{c}')
                         b.run_client(args,c,folder/f'c{c}.log')
                         (folder/'phase.txt').write_text('idle')
@@ -182,6 +200,12 @@ def main(argv=None):
             evidence=b.device_fallback_evidence(log.read_text(errors='replace')) if mode=='lighthead' and log.is_file() else None
             if mode=='lighthead' and not (evidence and evidence.get('ready_shapes') and evidence.get('replay')):
                 error=error or 'device replay not observed; see server.log'
+            if mode=='initialized_stock':
+                import re
+                log_text=log.read_text(errors='replace') if log.is_file() else ''
+                ranks={int(r) for r in re.findall(r'TP2 initialized Stock rank=(\d+) ready M=\[[0-9][^\]]*\]; Native sampler only',log_text)}
+                if ranks!=set(range(case.tp)) or 'TP2 device fallback replay M=' in log_text:
+                    error=error or 'initialized Stock route not established on all ranks; inspect server.log'
             states.append(dict(case=case.key,mode=mode,error=error,device_evidence=evidence))
             summarize(a,records,states)
     print((a.out/'decode_stages.md').read_text(),flush=True)

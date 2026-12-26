@@ -267,7 +267,7 @@ def attach_runner(runner,folder,every):
     cls.sample=sample_wrapped
     # Original Stock projection only. LH fused stages are intentionally
     # reported together; fallback-only native calls do not define its head.
-    if os.getenv('USE_LIGHTHEAD')=='0':
+    if os.getenv('USE_LIGHTHEAD')=='0' or os.getenv('LIGHTHEAD_TP2_INITIALIZED_STOCK')=='1':
         obj=runner.model_state
         state_cls=type(obj);head=state_cls.compute_sample_logits
         @functools.wraps(head)

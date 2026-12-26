@@ -431,7 +431,7 @@ def chat_preflight(a,log):
 
 
 @contextlib.contextmanager
-def server(a,mode,log,*,witness_dir=None,stage_profile_dir=None,stage_profile_every=8,stage_profile_model_graph=False):
+def server(a,mode,log,*,witness_dir=None,stage_profile_dir=None,stage_profile_every=8,stage_profile_model_graph=False,stage_profile_initialized_stock=False):
     with socket.socket() as s:
         s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         try:s.bind(("127.0.0.1",a.port))
@@ -442,6 +442,9 @@ def server(a,mode,log,*,witness_dir=None,stage_profile_dir=None,stage_profile_ev
             env.update(VLLM_PLUGINS="lighthead",LIGHTHEAD_DECODE_PROFILE_DIR=str(stage_profile_dir),
                        LIGHTHEAD_DECODE_PROFILE_EVERY=str(stage_profile_every))
             if stage_profile_model_graph:env["LIGHTHEAD_DECODE_MODEL_GRAPH"]="1"
+            if stage_profile_initialized_stock:
+                if mode!="lighthead" or a.tp!=2 or spec_enabled(a):raise ValueError("initialized Stock requires ordinary TP2 LightHead")
+                env["LIGHTHEAD_TP2_INITIALIZED_STOCK"]="1"
         proc=subprocess.Popen(server_command(a),env=env,
                               stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
         try:

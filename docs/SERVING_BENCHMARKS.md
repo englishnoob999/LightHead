@@ -374,3 +374,15 @@ replays, context lengths, and host times. Unobserved graph calls or other-stream
 replays are not zeros. Host times overlap GPU spans and are not additive;
 this is diagnostic, not a throughput measurement. It does not change serving
 routes or introduce CUDA synchronization.
+
+
+To distinguish initialization effects from runtime sampling effects, add
+`--initialized-stock-only` to the ordinary TP2 model graph profile. The worker
+allocates and qualifies the normal LightHead resources/graphs and runs the same
+CPU eligibility policy, but dispatches every runtime sample to the original
+vLLM sampler on both ranks. The profile verifies both ranks emitted the
+Native-only mode marker with nonempty device graphs and no device replay.
+This is never a throughput/accuracy result for accelerated LightHead.
+`--profile-concurrency 1` limits clients while leaving the capture sizes from
+`--concurrency 1 8 16 32` unchanged, which is important when comparing prior
+profiles. This is an opt-in diagnostic and changes no normal serving defaults.

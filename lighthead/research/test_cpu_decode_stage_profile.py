@@ -206,5 +206,36 @@ class DecodeStageTests(unittest.TestCase):
             self.assertEqual(calls[0][2],calls[1][2]);self.assertEqual(calls[2][2],calls[3][2])
             self.assertIn('20.0',(root/'out/decode_stages.md').read_text())
 
+    def test_initialized_stock_keeps_capture_geometry_and_checks_all_ranks(self):
+        for complete in (True,False):
+            with self.subTest(complete=complete),tempfile.TemporaryDirectory() as d:
+                root=Path(d);dataset=root/'data.jsonl';dataset.write_text('{}\n')
+                @contextlib.contextmanager
+                def server(a,mode,log,*,stage_profile_dir,stage_profile_every,stage_profile_model_graph,stage_profile_initialized_stock):
+                    self.assertEqual(mode,'lighthead')
+                    self.assertTrue(stage_profile_model_graph and stage_profile_initialized_stock)
+                    self.assertEqual(a.concurrency,[1,8,16,32])
+                    self.assertTrue(a.tp2_device_fallback and a.bf16_stock_precision)
+                    for rank in (0,1):
+                        r=dict(rank=rank,step=10,phase='C1',m=1,total_us=10,head_sample_us=2,
+                               model_other_us=8,inter_call_gap_us=0,stock_head_us=1,nested=True,
+                               model_graph_observed=True,model_graph_calls=1,model_graph_us=7,
+                               model_before_graph_us=1,model_outside_graph_after_us=0,
+                               model_graph_submit_cpu_us=2,model_execute_host_us=3,model_policy_cpu_us=1)
+                        (stage_profile_dir/f'rank{rank}.jsonl').write_text(json.dumps(r)+'\n')
+                    Path(log).write_text(''.join(f'TP2 initialized Stock rank={rank} ready M=[1, 32]; Native sampler only\n' for rank in range(2 if complete else 1)))
+                    yield
+                with patch.object(b,'server',server),patch.object(b,'run_client') as client,patch.object(b,'checkpoint_metadata',return_value={}),patch.object(b,'capture_command',return_value='fake'):
+                    result=bench.main(['--out',str(root/'out'),'--input-dataset',str(dataset),
+                                      '--case','qwen4_35b_plain_tp2','--bf16-stock-precision',
+                                      '--initialized-stock-only','--concurrency','1','8','16','32',
+                                      '--profile-concurrency','1','--min-samples','1'])
+                    self.assertEqual(client.call_count,1)
+                    self.assertEqual(client.call_args.args[1],1)
+                self.assertEqual(result,0 if complete else 1)
+                report=(root/'out/decode_stages.md').read_text()
+                self.assertIn('initialized_stock | 1/1 | 8.0 | 7.0',report)
+                self.assertIn('Native-only runtime confirmed' if complete else 'route not established',report)
+
 
 if __name__=='__main__':unittest.main()
