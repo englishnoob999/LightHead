@@ -98,6 +98,9 @@ def install(runtime_config):
         raise ValueError('TP1 requires public runtime configuration')
     mode=cfg['mode'];opt=cfg['sampler'];counts=plugin.COUNTS
     dynamic=bool(cfg.get('serving_dynamic'))
+    radix_cutoff=os.getenv('LIGHTHEAD_EXPERIMENTAL_TP1_RADIX_CUTOFF')=='1'
+    if radix_cutoff and (not dynamic or cfg.get('speculative_runtime') or mode!='speed'):
+        raise RuntimeError('TP1 radix cutoff requires ordinary dynamic performance serving')
     full_audit=bool(cfg.get('dev_full_audit'))
     profile=bool(cfg.get('profile'))
     candidate_oracle=os.getenv('LIGHTHEAD_DEV_TP1_CANDIDATE_ORACLE')=='1'
@@ -517,6 +520,15 @@ def install(runtime_config):
                 print(f'[LightHead] Stock only: BF16 metadata rejected: {e}',flush=True);return None
             raise
         h.sample_k=opt['k'];h.softcap=softcap;h.configure_initial_norms(not full_audit);del asset
+        if radix_cutoff:
+            from lighthead.bounds.storage import endpoint_dtype
+            from lighthead.native.lt_backend.radix_cutoff import qualify_radix_cutoff
+            if role is not None:raise RuntimeError('radix cutoff opt-in is ordinary TP1 only')
+            with torch.inference_mode():
+                if not qualify_radix_cutoff(h.n,endpoint_dtype(w.dtype),w.device):
+                    raise RuntimeError('TP1 Triton radix cutoff qualification failed')
+            h.lower_cutoff_triton=True
+            print(f'[LightHead] TP1 Triton radix cutoff qualified N={h.n} dtype={endpoint_dtype(w.dtype)}',flush=True)
         from lighthead.native.lt_backend.seed_policy import performance_seed_mode,resolve_seed_mode
         # The legacy explicit direct-fused rescore consumes point seed logits.
         # Native union and interval/compact speculative consumers do not.

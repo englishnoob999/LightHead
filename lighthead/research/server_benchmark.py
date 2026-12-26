@@ -34,6 +34,7 @@ def parser():
     p.add_argument("--tp", type=int, choices=(1,2), default=1)
     p.add_argument("--dtype", choices=("half","bfloat16","auto"), default="half")
     p.add_argument("--base-bits", type=int, choices=(5,6,7), default=5)
+    p.add_argument("--tp1-radix-cutoff",action="store_true",help="Experimental exact radix kth lower endpoint for ordinary TP1 large-K CUDA IF")
     p.add_argument("--tp2-dense-topk-triton",action="store_true",help="Experimental exact Triton dense rescue Top-k, avoiding ATen Top-k inside CUDA IF")
     p.add_argument("--tp2-explicit-dense-lt",action="store_true",help="Experimental BF16 TP2: qualified explicit-workspace full projection for local/device dense rescue")
     p.add_argument("--tp2-late-head-init",action="store_true",help="Experimental ordinary TP2: initialize LightHead after real model CUDA Graph capture")
@@ -164,6 +165,8 @@ def dense_topk_ranks(log,*,spec=False):
 
 
 def validate(a):
+    if getattr(a,"tp1_radix_cutoff",False) and (a.tp!=1 or spec_enabled(a) or a.stock_only or a.dtype not in ("half","bfloat16")):
+        raise ValueError("--tp1-radix-cutoff requires ordinary 16-bit TP1")
     if getattr(a,"tp2_dense_topk_triton",False) and (a.tp!=2 or a.stock_only or a.dtype not in ("half","bfloat16")
             or (spec_enabled(a) and (a.tp2_spec_legacy or max(64,2*a.top_k)+1>256 or not device_requested(a,speculative=True)))
             or (not spec_enabled(a) and not device_requested(a))):
@@ -311,6 +314,7 @@ def server_env(a, mode, witness_dir=None, base=None):
         if getattr(a,"tp2_late_head_init",False):env["LIGHTHEAD_EXPERIMENTAL_TP2_LATE_INIT"]="1"
         if getattr(a,"tp2_explicit_dense_lt",False):env["LIGHTHEAD_EXPERIMENTAL_TP2_EXPLICIT_DENSE_LT"]="1"
         if getattr(a,"tp2_dense_topk_triton",False):env["LIGHTHEAD_EXPERIMENTAL_TP2_DENSE_TOPK_TRITON"]="1"
+        if getattr(a,"tp1_radix_cutoff",False):env["LIGHTHEAD_EXPERIMENTAL_TP1_RADIX_CUTOFF"]="1"
         if a.fused_restore:env["LIGHTHEAD_FUSED_RESTORE"]="1"
         if a.coverage_audit:
             if a.tp==1:env["LIGHTHEAD_SERVING_DIAGNOSTICS_FILE"]=str(a.out.resolve()/"lighthead"/"route_diagnostics.json")
@@ -730,7 +734,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_EXPERIMENTAL_BF16_STOCK_PRECISION","LIGHTHEAD_EXPERIMENTAL_TP2_LATE_INIT","LIGHTHEAD_EXPERIMENTAL_TP2_EXPLICIT_DENSE_LT","LIGHTHEAD_EXPERIMENTAL_MTP_TARGET","LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_SPEC_TIMING_EVERY","LIGHTHEAD_SPEC_CANDIDATE_OVERLAP","LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE","LIGHTHEAD_SPEC_TILED_SEED","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
+          "LIGHTHEAD_EXPERIMENTAL_BF16_STOCK_PRECISION","LIGHTHEAD_EXPERIMENTAL_TP1_RADIX_CUTOFF","LIGHTHEAD_EXPERIMENTAL_TP2_DENSE_TOPK_TRITON","LIGHTHEAD_EXPERIMENTAL_TP2_LATE_INIT","LIGHTHEAD_EXPERIMENTAL_TP2_EXPLICIT_DENSE_LT","LIGHTHEAD_EXPERIMENTAL_MTP_TARGET","LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_SPEC_TIMING_EVERY","LIGHTHEAD_SPEC_CANDIDATE_OVERLAP","LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE","LIGHTHEAD_SPEC_TILED_SEED","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,
@@ -935,6 +939,8 @@ def run(a):
         with server(a,mode,folder/"server.log"):
             if mode=="lighthead":
                 log=(folder/"server.log").read_text(errors="replace")
+                if getattr(a,"tp1_radix_cutoff",False) and 'TP1 Triton radix cutoff qualified' not in log:
+                    raise RuntimeError("TP1 Triton radix cutoff qualification absent")
                 if getattr(a,"tp2_dense_topk_triton",False) and dense_topk_ranks(log,spec=spec_enabled(a))!=set(range(a.tp)):
                     raise RuntimeError("Triton dense Top-k qualification not established on all ranks")
                 if getattr(a,"tp2_late_head_init",False) and late_init_ranks(log)!=set(range(a.tp)):

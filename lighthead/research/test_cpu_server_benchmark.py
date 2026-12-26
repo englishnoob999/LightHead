@@ -271,6 +271,16 @@ class ServerBenchmarkTests(unittest.TestCase):
                 self.assertIn('350.00',(root/'profile_summary.md').read_text())
                 self.assertFalse((root/'summary.csv').exists())
 
+    def test_tp1_radix_cutoff_is_opt_in_and_stock_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.tp1_radix_cutoff=True
+            b.validate(a)
+            key='LIGHTHEAD_EXPERIMENTAL_TP1_RADIX_CUTOFF'
+            self.assertEqual(b.server_env(a,'lighthead',base={})[key],'1')
+            self.assertNotIn(key,b.server_env(a,'stock',base={key:'1'}))
+            a.draft_model='example/draft'
+            with self.assertRaisesRegex(ValueError,'ordinary 16-bit TP1'):b.validate(a)
+
     def test_spec_dense_topk_opt_in_and_evidence(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)

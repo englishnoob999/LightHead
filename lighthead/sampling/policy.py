@@ -20,8 +20,11 @@ def effective_parameters(k,p,temp,max_k=None):
         return k,p,t
     except (TypeError,ValueError,OverflowError):return None
 
-def lower_cutoff(lower,k,max_k):
+def lower_cutoff(lower,k,max_k,*,radix=False):
     """A kth lower endpoint is a certified lower bound on the true kth logit."""
+    if radix:
+        from lighthead.native.lt_backend.radix_cutoff import radix_lower_cutoff
+        return radix_lower_cutoff(lower,k,max_k)
     return lower.topk(max_k,dim=1,sorted=True).values.gather(1,(k.long()-1).clamp(0,max_k-1)[:,None]).flatten().float()
 
 def safe(p,k,top_p,temp,dynamic=False,*,max_k=None,positive_temp_only=False,temperature_range=None):

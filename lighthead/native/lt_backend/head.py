@@ -189,7 +189,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
                     n,self.ng,gb,self.acc,64,False,rowwise,mask,False,ActualM=actual_m,PAD_LO=True,SEED_MASK_ONLY=sparse,
                     num_warps=4,enable_fp_fusion=False)
                 is_large=runtime_k>seed_count
-                kth=lower_cutoff(lo,runtime_k,max_k)
+                kth=lower_cutoff(lo,runtime_k,max_k,radix=getattr(self,"lower_cutoff_triton",False))
                 if getattr(self,'softcap',None) is not None:kth=self.softcap.widen(kth)
                 t.copy_(torch.where(is_large,kth,t))
                 bad.bitwise_or_(((runtime_k<1)|(runtime_k>max_k)).any().to(bad.dtype))
@@ -380,7 +380,7 @@ class NativeRescoreHead(ProgressiveResidualHead):
                 # approximate top-k alone. All ties survive the >= comparison.
                 large=runtime_k>seed_count
                 from lighthead.sampling.policy import lower_cutoff
-                kth=lower_cutoff(lo,runtime_k,max_k)
+                kth=lower_cutoff(lo,runtime_k,max_k,radix=getattr(self,"lower_cutoff_triton",False))
                 if getattr(self,'softcap',None) is not None:kth=self.softcap.widen(kth)
                 t.copy_(torch.where(large,kth,t))
                 bad.bitwise_or_(((runtime_k<1)|(runtime_k>max_k)).any().to(bad.dtype))
