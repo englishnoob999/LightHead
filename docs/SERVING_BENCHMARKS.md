@@ -429,3 +429,15 @@ state-only allocator stack traces during head initialization and reports
 remaining new active allocation groups in per-rank JSON. The original model graph
 and sampler are kept, and accelerated dispatch is never enabled. This is a
 resource-lifetime diagnostic, not a production operating mode.
+
+
+Experimental `--explicit-dense-lt` on the ordinary TP2 stage profile (or
+`--tp2-explicit-dense-lt` on the server benchmark) requires BF16 Stock precision
+and device fallback. It uses the already qualified exact-M full cuBLASLt
+descriptor with explicit workspace in local dense rescue and both replicated
+device-fallback projections, avoiding ATen's per-conditional-stream workspace
+allocations. Each shape and actual weight must match the original native
+projection in eager and GPU conditional replay; peer copies and the actual
+sampler rescue graph are independently checked too. Unqualified buckets retain
+the old Torch projection. Logs identify each LT/Torch bucket and device shape.
+No default, sampling predicate, global BLAS setting, or Stock arithmetic changes.

@@ -26,6 +26,21 @@ class Native:
         if cap not in self.plans:raise RuntimeError(f'unqualified Lt capacity M={self.m} cap={cap}')
         dst,needed=self.plans[cap];y=torch.empty((self.m,cap),dtype=x.dtype,device=x.device)
         dst.run(self.full,self.index,w,x,y,self.workspace,needed);return y
+    def prepare_full_linear(self):
+        # AlgoCheck is a startup operation, never called inside capture.
+        status,needed=self.full.check(self.full,self.index)
+        if status:raise RuntimeError(f'unqualified full Lt M={self.m}: {status}')
+        self._full_checked=(self.index,needed)
+
+    def full_linear(self,x,w):
+        """Use the already qualified full descriptor and caller-owned workspace."""
+        import torch
+        cached=getattr(self,'_full_checked',None)
+        if cached is None or cached[0]!=self.index:raise RuntimeError('full Lt descriptor not prepared')
+        y=torch.empty((self.m,self.n),dtype=x.dtype,device=x.device)
+        self.full.run(self.full,self.index,w,x,y,self.workspace,cached[1])
+        return y
+
     def add(self,cap):
         p=self.lib.plan(self.m,cap,self.d,self.budget,0,self.dtype);status,needed=p.check(self.full,self.index)
         if status:p.close();return status,needed
@@ -64,6 +79,31 @@ def capture_conditional(fn,device,shape,dtype):
     if not bool((y==123.).all().item()):raise RuntimeError('conditional Lt false branch executed')
     flag.fill_(True)
     return g,y,flag
+
+
+def qualify_explicit_full(backend,w,xs):
+    """Fresh exact full-width eager + conditional replay check on this weight.
+
+    No torch F.linear is captured in the conditional graph. The native
+    Torch projection is evaluated outside capture as the reference.
+    """
+    import torch
+    import torch.nn.functional as F
+    from lighthead.native.qualification_tools.dispatch import bits_bad
+    if not xs or tuple(w.shape)!=(backend.n,backend.d) or w.dtype!=backend.dtype or not w.is_contiguous():
+        return False
+    if any(tuple(x.shape)!=(backend.m,backend.d) or x.dtype!=w.dtype or x.device!=w.device or not x.is_contiguous() for x in xs):
+        return False
+    backend.prepare_full_linear()
+    refs=tuple(F.linear(x,w) for x in xs)
+    if any(not bool(torch.isfinite(ref).all()) or bits_bad(backend.full_linear(x,w),ref) for x,ref in zip(xs,refs)):
+        return False
+    xx=xs[0].clone()
+    g,y,_flag=capture_conditional(lambda:backend.full_linear(xx,w),w.device,(backend.m,backend.n),w.dtype)
+    for x,ref in zip(xs,refs):
+        xx.copy_(x);g.replay()
+        if bits_bad(y,ref):return False
+    return True
 
 
 def probes(w,m,caps,count,stock_fn,seed):

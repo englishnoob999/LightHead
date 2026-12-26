@@ -34,6 +34,7 @@ def parser():
     p.add_argument("--tp", type=int, choices=(1,2), default=1)
     p.add_argument("--dtype", choices=("half","bfloat16","auto"), default="half")
     p.add_argument("--base-bits", type=int, choices=(5,6,7), default=5)
+    p.add_argument("--tp2-explicit-dense-lt",action="store_true",help="Experimental BF16 TP2: qualified explicit-workspace full projection for local/device dense rescue")
     p.add_argument("--tp2-late-head-init",action="store_true",help="Experimental ordinary TP2: initialize LightHead after real model CUDA Graph capture")
     p.add_argument("--bf16-stock-precision",action="store_true",help="Experimental: preserve Stock BF16 reduction permission; require strict Native qualification, exact M only")
     p.add_argument("--kv-cache-gib", type=float, default=8)
@@ -156,6 +157,8 @@ def late_init_ranks(log):
 
 
 def validate(a):
+    if getattr(a,"tp2_explicit_dense_lt",False) and (a.tp!=2 or spec_enabled(a) or a.stock_only or a.dtype!="bfloat16" or not a.bf16_stock_precision or not device_requested(a)):
+        raise ValueError("--tp2-explicit-dense-lt requires ordinary BF16 TP2 Stock precision and device fallback")
     if getattr(a,"tp2_late_head_init",False) and (a.tp!=2 or spec_enabled(a) or a.stock_only or not device_requested(a) or (a.dtype=="bfloat16" and not a.bf16_stock_precision)):
         raise ValueError("--tp2-late-head-init requires ordinary TP2 device fallback and BF16 Stock precision if BF16")
     if getattr(a,"stock_only",False) and (a.reuse_stock or a.stock_last or a.spec_shadow or a.spec_timing or a.coverage_audit or a.tp2_serving_shadow or a.tp2_serving_profile):
@@ -295,6 +298,7 @@ def server_env(a, mode, witness_dir=None, base=None):
                    LIGHTHEAD_TEMPERATURE=str(a.temperature))
         if getattr(a,"bf16_stock_precision",False):env["LIGHTHEAD_EXPERIMENTAL_BF16_STOCK_PRECISION"]="1"
         if getattr(a,"tp2_late_head_init",False):env["LIGHTHEAD_EXPERIMENTAL_TP2_LATE_INIT"]="1"
+        if getattr(a,"tp2_explicit_dense_lt",False):env["LIGHTHEAD_EXPERIMENTAL_TP2_EXPLICIT_DENSE_LT"]="1"
         if a.fused_restore:env["LIGHTHEAD_FUSED_RESTORE"]="1"
         if a.coverage_audit:
             if a.tp==1:env["LIGHTHEAD_SERVING_DIAGNOSTICS_FILE"]=str(a.out.resolve()/"lighthead"/"route_diagnostics.json")
@@ -711,7 +715,7 @@ def run(a):
           "VLLM_USE_FLASHINFER_SAMPLER","USE_LIGHTHEAD","VLLM_PLUGINS",
           "LIGHTHEAD_MAX_M","LIGHTHEAD_PROGRESSIVE_BASE_BITS","LIGHTHEAD_TOP_K",
           "LIGHTHEAD_TOP_P","LIGHTHEAD_TEMPERATURE","LIGHTHEAD_TP2_QUERY_FALLBACK",
-          "LIGHTHEAD_EXPERIMENTAL_BF16_STOCK_PRECISION","LIGHTHEAD_EXPERIMENTAL_TP2_LATE_INIT","LIGHTHEAD_EXPERIMENTAL_MTP_TARGET","LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_SPEC_TIMING_EVERY","LIGHTHEAD_SPEC_CANDIDATE_OVERLAP","LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE","LIGHTHEAD_SPEC_TILED_SEED","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
+          "LIGHTHEAD_EXPERIMENTAL_BF16_STOCK_PRECISION","LIGHTHEAD_EXPERIMENTAL_TP2_LATE_INIT","LIGHTHEAD_EXPERIMENTAL_TP2_EXPLICIT_DENSE_LT","LIGHTHEAD_EXPERIMENTAL_MTP_TARGET","LIGHTHEAD_TP2_QUERY_MODE","LIGHTHEAD_SPEC_DRAFT","LIGHTHEAD_TP2_SPEC_DRAFT_MODE","LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF","LIGHTHEAD_SPEC_TARGET_SAMPLING","LIGHTHEAD_SPEC_TARGET_TOP_K","LIGHTHEAD_SPEC_TARGET_SHADOW","LIGHTHEAD_TP2_SPEC_TIMING","LIGHTHEAD_TP2_SPEC_FAST","LIGHTHEAD_SPEC_TIMING","LIGHTHEAD_SPEC_TIMING_EVERY","LIGHTHEAD_SPEC_CANDIDATE_OVERLAP","LIGHTHEAD_SPEC_MULTI_DENSE_RESCUE","LIGHTHEAD_SPEC_TILED_SEED","LIGHTHEAD_FUSED_RESTORE","LIGHTHEAD_SPEC_SPARSE_UNION","LIGHTHEAD_TP2_SERVING_PROFILE","LIGHTHEAD_TP2_SERVING_SHADOW","LIGHTHEAD_TP2_SAMPLER_RESCUE","LIGHTHEAD_TP2_DECISION_READBACK","LIGHTHEAD_TP2_TOKEN_REPAIR","LIGHTHEAD_TP2_DEVICE_FALLBACK","LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK")
     envs={mode:{k:e[k] for k in keys if k in e}
           for mode in MODES for e in [server_env(a,mode)]}
     manifest=dict(complete=False,settings=settings,server_command=common,checkpoint=checkpoint,

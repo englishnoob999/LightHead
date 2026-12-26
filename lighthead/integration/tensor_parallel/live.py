@@ -95,6 +95,9 @@ def install(runtime_config):
         (serving_timing or serving_shadow or os.getenv('LIGHTHEAD_TP2_SERVING_DIAGNOSTICS')=='1'))
     profile=bool(cfg.get('profile',False)) or serving_timing
     query_fallback=bool(cfg.get('tp2_query_fallback',False))
+    explicit_dense_lt=os.getenv('LIGHTHEAD_EXPERIMENTAL_TP2_EXPLICIT_DENSE_LT')=='1'
+    if explicit_dense_lt and (not dynamic or mode!='speed' or cfg.get('speculative_runtime') or not query_fallback or not cfg.get('bf16_stock_precision')):
+        raise RuntimeError('explicit dense Lt requires ordinary TP2 BF16 Stock precision and query fallback')
     spec_global_requested=bool(dynamic and cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF','1')!='0')
     spec_device_requested=bool(dynamic and cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SPEC_TIMING')!='1' and os.getenv('LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK')=='1')
     device_fallback_requested=bool(dynamic and query_fallback and not cfg.get('speculative_runtime') and not serving_timing and os.getenv('LIGHTHEAD_TP2_DEVICE_FALLBACK')=='1')
@@ -344,6 +347,7 @@ def install(runtime_config):
         print(f'[LightHead] TP{tp} INT8 norm screening metadata ready={h.norm_int8_metadata is not None} FP32 sparse restore={h.norm_int8_recheck}',flush=True)
         grid=None if spec_target else capacity_grid(s,h.sample_k,cfg['seed_count'],max(shape_ms),limit=2048)
         paths={};shapes={};samplers={}
+        explicit_full_backends={} if explicit_dense_lt else None
         spec_verifiers={};spec_direct_shapes=[];spec_rescue_shapes={}
         if spec_k is not None:
             from lighthead.integration.vllm.spec_sampling import compact_enabled
@@ -547,9 +551,23 @@ def install(runtime_config):
                 path.stats.zero_();paths[m]=path
                 continue
             h.bind_native(b)
+            dense_backends=None
+            if explicit_dense_lt:
+                from lighthead.native.lt_backend.native import qualify_explicit_full
+                from .query_fallback import buckets
+                good=False
+                try:
+                    gen=torch.Generator(device=w.device).manual_seed(94517+m)
+                    dense_probes=(torch.randn((m,d),device=w.device,dtype=w.dtype,generator=gen)*.125,
+                                  torch.randn((m,d),device=w.device,dtype=w.dtype,generator=gen))
+                    good=qualify_explicit_full(b,h.w,dense_probes)
+                except (RuntimeError,ValueError):good=False
+                if agree(good,w.device)==tp:explicit_full_backends[m]=b
+                dense_backends={q:explicit_full_backends[q] for q in buckets(m) if q in explicit_full_backends}
+                print(f'[LightHead] TP2 explicit dense local rank={rank} M={m} lt={sorted(dense_backends)} torch={sorted(set(buckets(m))-set(dense_backends))}',flush=True)
             if query_fallback:
                 from .query_optimized import OptimizedQueryFallbackPath
-                path=OptimizedQueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile,query_mode=query_mode,seed_mode=seed_mode)
+                path=OptimizedQueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile,query_mode=query_mode,seed_mode=seed_mode,dense_backends=dense_backends)
             else:
                 path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,cfg['policy'],rank=rank,graph=False,dynamic=dynamic)
             sampler=DeferredSampler(m,n,path.packet_cap,w.device,opt['k'],opt['p'],opt['temperature'],self.sampler.use_fp64_gumbel,sync_rows=m,graph=False,sync_allow_pad=True,dynamic=dynamic,query_fallback=query_fallback,dtype=w.dtype,softcap=softcap)
@@ -639,7 +657,7 @@ def install(runtime_config):
             if agree(compatible_device,w.device)==tp and recovery_memory_ok(rows=max(paths),softcap=softcap is not None):
                 from .device_fallback import build_device_fallbacks
                 device_fallbacks=build_device_fallbacks(w,rank,get_tp_group().device_group,
-                    dispatch,state['collective_graphs'],self.model_state.compute_sample_logits,agree,softcap=softcap)
+                    dispatch,state['collective_graphs'],self.model_state.compute_sample_logits,agree,softcap=softcap,full_backends=explicit_full_backends)
             else:print(f'[LightHead] TP2 device fallback rank={rank} unavailable: compatibility or memory admission rejected (ordinary aligned native FP16/BF16 sampler required)',flush=True)
         torch.cuda.synchronize(w.device);extra=max(torch.cuda.memory_allocated(w.device)-before,torch.cuda.memory_reserved(w.device)-reserved)
         if isinstance(getattr(self,'model_memory_usage',None),(int,float)):self.model_memory_usage+=extra

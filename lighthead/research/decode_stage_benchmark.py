@@ -21,6 +21,7 @@ def parser():
     p.add_argument('--case',nargs='+',choices=[c.key for c in CASES],default=[c.key for c in DEFAULT_CASES])
     p.add_argument('--bf16-stock-precision',action='store_true',help='Preserve Stock BF16 reduction permission for the LightHead arm')
     p.add_argument('--model-graph-breakdown',action='store_true',help='Profile model CUDA Graph spans and host request-admission time (diagnostic only)')
+    p.add_argument('--explicit-dense-lt',action='store_true',help='Experimental BF16 TP2: use prequalified explicit workspace for dense rescue')
     p.add_argument('--late-head-init',action='store_true',help='Experimental: initialize LH after actual model Graph capture')
     p.add_argument('--nccl-graph-only',action='store_true',help='Stock with tiny retained NCCL and conditional CUDA Graphs, no LH head assets')
     p.add_argument('--nccl-group-only',action='store_true',help='Stock model with only the dedicated TP2 NCCL group created and eagerly warmed')
@@ -37,7 +38,7 @@ def case_args(a,c,out):
         from dataclasses import replace
         c=replace(c,model=a.qwen4_model)
     cmd=matrix.command(a,c,out)
-    return b.parser().parse_args(cmd[2:]+['--tp2-device-fallback']+(['--bf16-stock-precision'] if getattr(a,'bf16_stock_precision',False) else [])+(['--tp2-late-head-init'] if getattr(a,'late_head_init',False) else []))
+    return b.parser().parse_args(cmd[2:]+['--tp2-device-fallback']+(['--bf16-stock-precision'] if getattr(a,'bf16_stock_precision',False) else [])+(['--tp2-late-head-init'] if getattr(a,'late_head_init',False) else [])+(['--tp2-explicit-dense-lt'] if getattr(a,'explicit_dense_lt',False) else []))
 
 
 def measured_concurrency(a):
@@ -199,7 +200,7 @@ def main(argv=None):
         checkpoint=b.checkpoint_metadata(args)  # both servers pinned to same revision
         (a.out/case.key).mkdir()
         write(a.out/case.key/'profile_manifest.json',dict(case=case.key,checkpoint=checkpoint,
-              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,profile_concurrency=measured_concurrency(a),initialized_stock_only=a.initialized_stock_only,late_head_init=a.late_head_init,nccl_group_only=a.nccl_group_only,nccl_graph_only=a.nccl_graph_only,release_initialized_stock=a.release_initialized_stock,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
+              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,profile_concurrency=measured_concurrency(a),initialized_stock_only=a.initialized_stock_only,late_head_init=a.late_head_init,nccl_group_only=a.nccl_group_only,nccl_graph_only=a.nccl_graph_only,release_initialized_stock=a.release_initialized_stock,explicit_dense_lt=a.explicit_dense_lt,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
         for mode in profile_modes(a):
             folder=a.out/case.key/mode;folder.mkdir(parents=True)
             (folder/'phase.txt').write_text('idle')
@@ -250,6 +251,12 @@ def main(argv=None):
                 ranks={int(r) for r in re.findall(r'TP2 NCCL group control rank=(\d+) ready; Stock sampler only',log_text)}
                 if ranks!=set(range(case.tp)) or 'TP2 device fallback replay M=' in log_text:
                     error=error or 'NCCL group control not established on all ranks; inspect server.log'
+            if a.explicit_dense_lt and mode not in ('stock','nccl_graph_only','nccl_group_only'):
+                import re
+                log_text=log.read_text(errors='replace') if log.is_file() else ''
+                ranks={int(r) for r in re.findall(r'TP2 explicit dense device rank=(\d+) M=\d+ backend=lt',log_text)}
+                if ranks!=set(range(case.tp)):
+                    error=error or 'explicit dense Lt not established on all ranks; inspect server.log'
             if a.late_head_init and mode!='stock':
                 import re
                 log_text=log.read_text(errors='replace') if log.is_file() else ''

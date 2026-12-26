@@ -135,11 +135,13 @@ def _finish_query(Packet,Force,Count,Terminal,RowBad,Route,Stats, M:tl.constexpr
 
 
 class OptimizedQueryFallbackPath(LocalPath):
-    def __init__(self,head,x,native,cap,seed_count,stock,*,rank,dynamic,query_mode,profile=False,seed_mode='native'):
+    def __init__(self,head,x,native,cap,seed_count,stock,*,rank,dynamic,query_mode,profile=False,seed_mode='native',dense_backends=None):
         if query_mode not in TP2_QUERY_MODES:
             raise ValueError('unknown optimized query path')
         super().__init__(head,x,native,cap,seed_count,stock,rank=rank,
                          packet_width=seed_count,graph=False,dynamic=dynamic)
+        # Fixed at capture, never switch a graph's projection after admission.
+        self.dense_backends=dict(dense_backends or {})
         self.fixed_k=torch.full((self.m,),head.sample_k,device=x.device,dtype=torch.int32)
         self.rescue_cap=min(self.n,max(512,seed_count))
         self.row_fallback=True
@@ -229,7 +231,9 @@ class OptimizedQueryFallbackPath(LocalPath):
         for i,b in enumerate(bs):
             def dense(b=b):
                 rr=rows[:b]
-                z=F.linear(x.index_select(0,rr),h.w)
+                xx=x.index_select(0,rr)
+                backend=self.dense_backends.get(b)
+                z=backend.full_linear(xx,h.w) if backend is not None else F.linear(xx,h.w)
                 valid=torch.isfinite(z).all(dim=1)
                 vals,idx=z.topk(w,dim=1)
                 _dense_packet[(b,)](idx,vals,valid,rr,count,k,packet,n,w,self.rank,tr.next_power_of_2(w),DT=wire_dtype(x.dtype),num_warps=4)

@@ -39,28 +39,29 @@ class ReplicatedHead:
         raw=torch.cat(tuple(F.linear(x,w) for w in self.weights),dim=1)
         return self.softcap.transform(raw) if getattr(self,'softcap',None) is not None else raw
 
-    def fill(self,x,dense):
+    def fill(self,x,dense,backend=None):
         split=self.local.shape[0]
+        project=lambda w:backend.full_linear(x,w) if backend is not None else F.linear(x,w)
         if getattr(self,'softcap',None) is None:
             # Preserve the existing FP16 path; BF16 likewise rounds GEMM
             # output to its native dtype before copying to FP32 logits.
-            dense[:,:split].copy_(F.linear(x,self.weights[0]))
-            dense[:,split:].copy_(F.linear(x,self.weights[1]))
+            dense[:,:split].copy_(project(self.weights[0]))
+            dense[:,split:].copy_(project(self.weights[1]))
             return
         # One shared actual-M native-dtype scratch, reused stream-ordered.
         # Apply the same three native roundings as stock before FP32 sampling.
         # Do not apply softcap to already-promoted FP32 logits.
         raw=self.raw[:x.shape[0]]
-        raw[:,:split].copy_(F.linear(x,self.weights[0]))
-        raw[:,split:].copy_(F.linear(x,self.weights[1]))
+        raw[:,:split].copy_(project(self.weights[0]))
+        raw[:,split:].copy_(project(self.weights[1]))
         raw.div_(self.softcap.cap).tanh_().mul_(self.softcap.cap)
         dense.copy_(raw)
 
 
 class DeviceFallback:
     """One actual-M graph, even when the primary uses a padded bucket."""
-    def __init__(self,head,collective,rows):
-        self.head=head;self.collective=collective;self.rows=rows
+    def __init__(self,head,collective,rows,backend=None):
+        self.head=head;self.collective=collective;self.rows=rows;self.backend=backend
         self.s=collective.sampler
         self.spec_filter_buffers={}
         self.flag=torch.empty((),device=collective.path.x.device,dtype=torch.bool)
@@ -78,7 +79,7 @@ class DeviceFallback:
 
     def native(self):
         c=self.collective;s=self.s;m=self.rows
-        self.head.fill(c.path.x[:m],self.dense)
+        self.head.fill(c.path.x[:m],self.dense,backend=self.backend)
         # Use the local staged request RNG, not the values overwritten
         # by distributed wire decode. A malformed peer cannot alter it.
         temp=s.temperature[:m]
@@ -102,7 +103,7 @@ class DeviceFallback:
         if bits_bad(reference,self.head.project(x)):return 'replicated projection bits'
         # Compare the actual fill implementation as well (including
         # in-place native softcap and its intermediate rounding).
-        self.head.fill(c.path.x[:m],self.dense)
+        self.head.fill(c.path.x[:m],self.dense,backend=self.backend)
         if not torch.equal(self.dense.view(torch.int32),reference.float().view(torch.int32)):
             return 'actual-M fallback fill bits'
         logits=reference.float()
@@ -122,7 +123,7 @@ class DeviceFallback:
         return None
 
 
-def build_device_fallbacks(weight,rank,group,dispatch,collectives,full_projection,agree,*,softcap=None):
+def build_device_fallbacks(weight,rank,group,dispatch,collectives,full_projection,agree,*,softcap=None,full_backends=None):
     """All ranks vote on peer allocation and each actual-M graph qualification."""
     dev=weight.device
     before=torch.cuda.memory_allocated(dev);reserved_before=torch.cuda.memory_reserved(dev)
@@ -147,21 +148,48 @@ def build_device_fallbacks(weight,rank,group,dispatch,collectives,full_projectio
         # All ranks execute the original distributed projection in this same
         # loop before any rank-local qualification/capture can throw.
         refs=tuple(full_projection(x) for x in probes)
-        path=None;issue=None
+        issue=None
         try:
             for x,ref in zip(probes,refs):
                 if ref is None or ref.shape!=(m,2*weight.shape[0]) or ref.dtype!=weight.dtype or bits_bad(ref,head.project(x)):
                     issue='actual-M replicated projection bits';break
-            if issue is None:
-                path=DeviceFallback(head,collective,m)
+        except Exception as exc:issue=str(exc)
+        if agree(issue is None,dev)!=2:
+            print(f'[LightHead] TP2 device fallback rank={rank} M={m} Q={q} unavailable: {issue or "peer reference failed"}',flush=True)
+            continue
+        backend=(full_backends or {}).get(m)
+        if full_backends is not None:
+            # Both ranks must have an exact-M local descriptor, and the peer
+            # copy must independently pass the conditional full-width check.
+            good=False
+            if backend is not None:
+                try:
+                    from lighthead.native.lt_backend.native import qualify_explicit_full
+                    good=qualify_explicit_full(backend,head.peer,probes)
+                    if good:
+                        trial=torch.empty((m,2*weight.shape[0]),device=dev,dtype=torch.float32)
+                        for x,ref in zip(probes,refs):
+                            head.fill(x,trial,backend=backend)
+                            if not torch.equal(trial.view(torch.int32),ref.float().view(torch.int32)):
+                                good=False;break
+                        del trial
+                except (RuntimeError,ValueError):good=False
+            if agree(good,dev)!=2:backend=None
+        attempts=(backend,None) if backend is not None else (None,)
+        for candidate in attempts:
+            path=None;issue=None
+            try:
+                path=DeviceFallback(head,collective,m,backend=candidate)
                 for x,ref in zip(probes,refs):
                     issue=path.qualify(x,ref)
                     if issue is not None:break
-        except Exception as exc:issue=str(exc)
-        if agree(path is not None and issue is None,dev)==2:
-            paths[m]=path
-        else:
-            print(f'[LightHead] TP2 device fallback rank={rank} M={m} Q={q} unavailable: {issue or "peer failed qualification"}',flush=True)
+            except Exception as exc:issue=str(exc)
+            if agree(path is not None and issue is None,dev)==2:
+                paths[m]=path
+                if full_backends is not None:
+                    print(f'[LightHead] TP2 explicit dense device rank={rank} M={m} backend={"lt" if candidate is not None else "torch"}',flush=True)
+                break
+            print(f'[LightHead] TP2 device fallback rank={rank} M={m} Q={q} backend={"lt" if candidate is not None else "torch"} unavailable: {issue or "peer failed qualification"}',flush=True)
             del path
     torch.cuda.synchronize(dev)
     if not paths:
