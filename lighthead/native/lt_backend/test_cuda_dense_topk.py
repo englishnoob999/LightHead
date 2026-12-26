@@ -42,6 +42,10 @@ class DenseTopKGPU(unittest.TestCase):
                 with warmup_stream(z.device):child()
                 g=torch.cuda.CUDAGraph()
                 with capture_branches(g) as if_body:if_body(flag,child)
+                # The if_body closure retains the CUDAGraph. Rebinding that
+                # closure inside the next capture can destroy/reset the old
+                # graph while CUDA is capturing, invalidating the new graph.
+                del if_body
                 for phase in range(3):
                     z.copy_(torch.arange(m*n,device=z.device).reshape(m,n).remainder(101).to(dtype))
                     if phase==1:
@@ -65,6 +69,8 @@ class DenseTopKGPU(unittest.TestCase):
                     expected=torch.where(good,expected,n)
                     self.assertTrue(torch.equal(ids,expected))
                     self.assertTrue(torch.equal(out.view(torch.int16),ref_vals.view(torch.int16)))
+                torch.cuda.synchronize(z.device)
+                del g
 
 
 if __name__=='__main__':unittest.main()
