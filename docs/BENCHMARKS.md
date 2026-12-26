@@ -339,4 +339,11 @@ Results and logs are saved in `preset_results.json` and per-case directories.
 Use `--matrix-case qwen35_4b_spec_tp1 qwen38_27b_mtp_tp2 qwen4_35b_mtp_tp2`
 with the verifier for a smaller smoke test; by default all 20 cases run.
 A same-state correctness audit is a separate test from this deployment parity
-check. The user must run the GPU verifier in the matching CUDA/vLLM environment.
+check. The GPU verifier should be run in the matching CUDA/vLLM environment.
+
+On L40S, the selected route-parity cases `qwen35_4b_spec_tp1`,
+`qwen38_27b_mtp_tp2`, and `qwen4_35b_mtp_tp2` all reported PASS on
+2026-12-26 (`runs/verify_final_routes`). The two MTP cases passed after
+`f56227b` resolved the worker's draft default from the actual speculative
+method. This establishes the observed parity for those three cases,
+not a new 20-case GPU verification or throughput measurement.
