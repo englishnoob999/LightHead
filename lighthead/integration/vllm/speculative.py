@@ -17,11 +17,11 @@ def draft_enabled(spec, *, tp=1):
     )
 
 
-MTP_METHODS=("mtp","qwen3_5_mtp","qwen4_exp_mtp")
+from lighthead.integration.defaults import MTP_METHODS
 
 
 def experimental_mtp_target(spec):
-    """Explicit opt-in for a native greedy MTP proposer; never hook its draft."""
+    """Qualified native greedy MTP proposer; never hook its draft."""
     return bool(spec is not None and os.getenv("LIGHTHEAD_EXPERIMENTAL_MTP_TARGET")=="1"
                 and getattr(spec,"method",None) in MTP_METHODS
                 and getattr(spec,"draft_sample_method",None)=="greedy"

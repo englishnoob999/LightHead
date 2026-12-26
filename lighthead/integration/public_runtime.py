@@ -12,7 +12,7 @@ from lighthead.sampling.policy import f32
 from lighthead.integration.bootstrap import rn_assumptions_accepted
 from lighthead.integration.shape_policy import MAX_M,MAX_SEED_UNION,MAX_SPEC_M,MAX_TP_SPEC_M,MAX_SPEC_SEED_UNION,shapes,geometry_ok,execution_mode,padding_enabled
 
-from .defaults import BASE_BITS,REFINEMENTS,DEFAULT_MAX_M,SERVING_MAX_M,SERVING_FAST_DEFAULTS,serving_default_base_bits,serving_query_defaults
+from .defaults import BASE_BITS,REFINEMENTS,DEFAULT_MAX_M,SERVING_MAX_M,SERVING_FAST_DEFAULTS,serving_default_base_bits,serving_query_defaults,apply_measured_serving_defaults,MEASURED_ROUTE_ENV,serving_spec_max_m,serving_preset_snapshot
 from .tensor_parallel.strategies import STRATEGY
 
 _registered=False
@@ -366,6 +366,7 @@ def register():
     if os.getenv('VLLM_BATCH_INVARIANT') not in (None,'0') or os.getenv('VLLM_HUMMING_INPUT_QUANT_CONFIG'):
         from .runtime_compat import reject
         reject('unsupported batch-invariant or input-quant override');return
+    draft_defaulted="LIGHTHEAD_SPEC_DRAFT" not in os.environ
     setup_environment(developer)
     import vllm
     from .runtime_compat import version_issue,reject,install_stock_reference,runner_api_issue,prepare_serving_precision
@@ -407,6 +408,11 @@ def register():
         if (tp<1 or get_pp_group().world_size!=1
                 or (tp>2 and (spec is None or developer))):
             reject('unsupported TP/PP');return original(self,*a,**kw)
+        auto_flags=()
+        model_type=getattr(getattr(self.model_config,'hf_config',None),'model_type',None)
+        spec_method=getattr(spec,'method','') if spec is not None else None
+        if compatible and not developer:
+            auto_flags=apply_measured_serving_defaults(model_type,self.model_config.dtype,tp,spec_method=spec_method,draft_defaulted=draft_defaulted)
         from .vllm.speculative import bf16_mtp_target_enabled
         bf16_mtp=bf16_mtp_target_enabled(spec,self.model_config.dtype,tp=tp,performance=compatible and not developer)
         reason,c=eligible_runner(self,verification=developer,
@@ -440,7 +446,14 @@ def register():
             query_lens=getattr(getattr(self,'vllm_config',None),'get_decode_cudagraph_query_lens',None)
             widths=query_lens(width) if query_lens is not None else {width:c}
             # A speculative engine can still schedule ordinary sampling rows.
-            cfg=options(tp,decode_widths={**widths,1:c},**({"default_bits":7,"bf16_mtp":True} if bf16_mtp else {}))
+            spec_options={"default_bits":7,"bf16_mtp":True} if bf16_mtp else {}
+            # Ordinary serving already defaults to a 32-request capacity.
+            # Match the final speculative matrix's 32 * verification width
+            # when the user has not explicitly provided a LightHead cap.
+            if compatible and str(model_type).startswith(('qwen3','qwen4')) and os.getenv('LIGHTHEAD_MAX_M') is None:
+                spec_options['max_m']=serving_spec_max_m(width,c,int(os.getenv('LIGHTHEAD_SEED_COUNT','32')),
+                    max_rows=MAX_SPEC_M,seed_union=MAX_SPEC_SEED_UNION)
+            cfg=options(tp,decode_widths={**widths,1:c},**spec_options)
         else:
             max_env=os.getenv('LIGHTHEAD_MAX_M')
             default_max=SERVING_MAX_M if not developer and compatible else DEFAULT_MAX_M
@@ -448,7 +461,7 @@ def register():
             # must fit the existing total seed-union budget.
             maximum=int(max_env) if max_env is not None else min(default_max,MAX_SEED_UNION//max(1,int(os.getenv('LIGHTHEAD_SEED_COUNT','32'))))
             if not 1<=maximum<=MAX_M:raise ValueError(f'LIGHTHEAD_MAX_M must be 1..{MAX_M}')
-            bits=serving_default_base_bits(getattr(getattr(self.model_config,'hf_config',None),'model_type',None),self.model_config.dtype) if not developer and compatible else BASE_BITS
+            bits=serving_default_base_bits(model_type,self.model_config.dtype) if not developer and compatible else BASE_BITS
             cfg=options(tp,min(c,maximum),**({'default_bits':bits} if bits!=BASE_BITS else {}))
         # Both original live installers own their runner hook thereafter. No file
         # based runtime config, benchmark process, or worker extension required.
@@ -463,7 +476,26 @@ def register():
                 # in this initial experiment; no unqualified padded buckets.
                 cfg['pad_m']=False
                 print('[LightHead] BF16 stock precision preserved; strict Native qualification; exact M only',flush=True)
+        # If Stock itself has reduced-precision permission disabled, the
+        # strict reference already applies and the optional Lt experiment's
+        # stock-precision descriptor contract is unnecessary. Do not raise
+        # merely because the auto-selected option cannot be used.
+        lt_key=MEASURED_ROUTE_ENV['--tp2-explicit-dense-lt']
+        if lt_key in auto_flags and not cfg.get('bf16_stock_precision'):
+            os.environ[lt_key]='0'
+            auto_flags=tuple(k for k in auto_flags if k!=lt_key)
+            print('[LightHead] automatic explicit dense Lt unavailable: Stock precision contract inactive',flush=True)
+        if auto_flags:
+            cfg['serving_auto_flags']=list(auto_flags)
+            print(f'[LightHead] final serving defaults: {", ".join(auto_flags)}',flush=True)
         print(f'[LightHead] variant={cfg["variant"]}; TP={tp}; M={cfg["batch_sizes"]}; query={cfg.get("tp2_query_mode","off")}',flush=True)
+        if compatible and not developer:
+            rank=0
+            if tp>1:
+                from vllm.distributed import get_tensor_model_parallel_rank
+                rank=get_tensor_model_parallel_rank()
+            preset=serving_preset_snapshot(cfg,tp,spec_method=spec_method)
+            print(f'[LightHead] serving preset rank={rank} '+json.dumps(preset,sort_keys=True,separators=(',',':')),flush=True)
         GPUModelRunner.load_model=original
         if tp==1:
             from .bootstrap.plugin import install as base_install

@@ -111,8 +111,12 @@ permission (plus explicit cuBLASLt dense rescue for ordinary decode).
 Spec uses the existing TP2 device-only replay path and compact greedy EAGLE3
 draft. Unmeasured speculative Top-k, tile-max and fused restore experiments
 are off; sparse speculative union is on. The results measure this combined
-preset, not the individual contribution of each optimization. These explicit
-benchmark flags are not all on in bare `USE_LIGHTHEAD=1` serving.
+preset, not the individual contribution of each optimization. The measured
+Qwen preset is now also selected automatically in normal `USE_LIGHTHEAD=1`
+serving. Explicit benchmark flags retain their original on/off semantics
+for ablation. Actual startup qualification can still reject an optional
+route safely. Qwen4 MTP's device path is enabled by default for compatibility
+with this preset, not because it wins every concurrency.
 
 ## Reproduce
 
@@ -225,3 +229,28 @@ Draft coverage is reported separately as graph/shape evidence, not as a
 row percentage. Do not combine denominators. Forced shadow fallback is
 not natural coverage; missing evidence is not zero.
 
+
+## Verify default serving parity
+
+The final matrix uses explicit flags to make measurements reproducible.
+To check the public plugin's automatic selection against those flags:
+
+```bash
+python -m unittest -v lighthead.research.test_cpu_serving_defaults
+python scripts/verify_serving_defaults.py --out runs/verify_serving_defaults
+```
+
+The CPU tests compare the actual options and environment for all 20 cases,
+including explicit opt-outs and out-of-scope models. The GPU verifier starts
+two LightHead HTTP servers per case (explicit benchmark preset, then default
+selection with no LightHead optimization overrides). It makes short real
+requests at C=1/8/16/32, compares the per-rank effective configurations and
+qualified shapes, and requires the expected live replay. It fails on missing
+qualification or replay evidence rather than counting Stock-only inference
+as a match. The 4B TP1 target-only EAGLE3 baseline is explicitly supported.
+No Stock timing is performed and the short probes are not throughput data.
+Results and logs are saved in `preset_results.json` and per-case directories.
+Use `--matrix-case qwen35_9b_plain_tp1 qwen35_9b_plain_tp2 qwen4_35b_mtp_tp2`
+with the verifier for a smaller smoke test; by default all 20 cases run.
+A same-state correctness audit is a separate test from this deployment parity
+check. The user must run the GPU verifier in the matching CUDA/vLLM environment.

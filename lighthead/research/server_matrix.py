@@ -167,18 +167,8 @@ def validate(a):
 
 
 def final_flags(case):
-    flags=[]
-    if case.tp==2:
-        if case.decoding=="plain":
-            flags+=["--tp2-device-fallback","--tp2-dense-topk-triton"]
-            if case.dtype=="bfloat16":
-                flags+=["--bf16-stock-precision","--tp2-explicit-dense-lt"]
-        else:
-            flags+=["--tp2-spec-device-fallback"]
-            if case.dtype=="bfloat16":flags+=["--bf16-stock-precision"]
-    elif case.decoding=="plain" and case.dtype=="half":
-        flags+=["--tp1-radix-cutoff"]
-    return flags
+    from lighthead.integration.defaults import measured_route_flags
+    return measured_route_flags(case.tp,case.dtype,speculative=case.decoding!="plain")
 
 
 def separate_stock(a,case):

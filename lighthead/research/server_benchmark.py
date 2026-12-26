@@ -307,14 +307,20 @@ def server_env(a, mode, witness_dir=None, base=None):
                USE_LIGHTHEAD="1" if mode=="lighthead" else "0",
                VLLM_PLUGINS="lighthead" if mode=="lighthead" or witness_dir else "")
     if mode=="lighthead":
+        # Independent GPU preset verifier: no optimization override in the
+        # default arm, but retain the same vLLM server configuration.
+        if getattr(a,"verify_preset",False):
+            env["LIGHTHEAD_VERIFY_PRESET_REPLAY"]="1"
+        if getattr(a,"runtime_defaults",False):
+            return env
         env.update(LIGHTHEAD_MAX_M=str(max(a.concurrency)*(1+a.num_speculative_tokens if spec_enabled(a) else 1)),LIGHTHEAD_PROGRESSIVE_BASE_BITS=str(a.base_bits),
                    LIGHTHEAD_TOP_K=str(a.top_k),LIGHTHEAD_TOP_P=str(a.top_p),
                    LIGHTHEAD_TEMPERATURE=str(a.temperature))
-        if getattr(a,"bf16_stock_precision",False):env["LIGHTHEAD_EXPERIMENTAL_BF16_STOCK_PRECISION"]="1"
+        from lighthead.integration.defaults import MEASURED_ROUTE_ENV,MTP_TARGET_ENV
+        for flag,key in MEASURED_ROUTE_ENV.items():
+            env[key]="1" if getattr(a,flag[2:].replace("-","_"),False) else "0"
         if getattr(a,"tp2_late_head_init",False):env["LIGHTHEAD_EXPERIMENTAL_TP2_LATE_INIT"]="1"
-        if getattr(a,"tp2_explicit_dense_lt",False):env["LIGHTHEAD_EXPERIMENTAL_TP2_EXPLICIT_DENSE_LT"]="1"
-        if getattr(a,"tp2_dense_topk_triton",False):env["LIGHTHEAD_EXPERIMENTAL_TP2_DENSE_TOPK_TRITON"]="1"
-        if getattr(a,"tp1_radix_cutoff",False):env["LIGHTHEAD_EXPERIMENTAL_TP1_RADIX_CUTOFF"]="1"
+        env[MTP_TARGET_ENV]="1" if getattr(a,"mtp",False) else "0"
         if a.fused_restore:env["LIGHTHEAD_FUSED_RESTORE"]="1"
         if a.coverage_audit:
             if a.tp==1:env["LIGHTHEAD_SERVING_DIAGNOSTICS_FILE"]=str(a.out.resolve()/"lighthead"/"route_diagnostics.json")
@@ -327,7 +333,6 @@ def server_env(a, mode, witness_dir=None, base=None):
             env["LIGHTHEAD_SPEC_SPARSE_UNION"]="1" if a.spec_sparse_union else "0"
             env.update(LIGHTHEAD_SPEC_DRAFT="1" if a.draft_model and (a.tp==1 or tp2_draft_requested(a)) else "0",
                        LIGHTHEAD_SPEC_TARGET_SAMPLING="stochastic",LIGHTHEAD_SPEC_TARGET_TOP_K=str(a.top_k))
-            if getattr(a,"mtp",False):env["LIGHTHEAD_EXPERIMENTAL_MTP_TARGET"]="1"
             if a.spec_shadow:env["LIGHTHEAD_SPEC_TARGET_SHADOW"]="1"
             env["LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK"]="1" if device_requested(a,speculative=True) else "0"
             if a.tp2_spec_device_profile:env["LIGHTHEAD_TP2_SPEC_DEVICE_PROFILE"]="1"

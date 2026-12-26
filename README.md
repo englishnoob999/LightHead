@@ -30,8 +30,8 @@ top-k 20, top-p 0.95); drafts are greedy.
 
 See the [full results, settings and reproduction command](docs/BENCHMARKS.md)
 for all conditions, including regressions and limited acceleration coverage.
-The final matrix uses explicit experimental flags, not all enabled by
-a bare `USE_LIGHTHEAD=1`.
+The measured Qwen optimization preset is now selected automatically by
+`USE_LIGHTHEAD=1`; see the [deployment parity verification](docs/BENCHMARKS.md#verify-default-serving-parity).
 
 ### Correctness
 
@@ -70,9 +70,10 @@ LightHead is opt-in: plain `vllm serve` without `USE_LIGHTHEAD=1` uses
 Stock. FP16 and qualified BF16 heads support TP1 and TP2. Requests or
 shapes that cannot be safely accelerated retain the original vLLM path.
 The plugin uses additional GPU memory for head assets and recovery graphs.
-The default performance mode selects compatible accelerated routes;
-some newer benchmark optimizations remain explicitly opt-in, as listed
-in the [benchmark preset](docs/BENCHMARKS.md#model-specific-preset).
+The default performance mode selects the final measured optimization preset
+for the supported Qwen families and checks compatibility at startup.
+Explicit overrides remain possible. Other model families keep their existing
+qualified routes.
 The plugin does not change user-selected scheduler, CUDA Graph mode, KV
 cache, or sampling parameters.
 

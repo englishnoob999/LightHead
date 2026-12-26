@@ -24,11 +24,108 @@ def serving_recovery_min_bytes(peer_bytes,vocab,rows,*,speculative=False,softcap
     return peer_bytes+vocab*rows*bytes_per_logit+512*1024**2
 
 
-def serving_default_base_bits(model_type,dtype,*,speculative=False):
-    # Match the measured ordinary Gemma4 BF16 configuration. Other
-    # architectures and every speculative route retain progressive INT5.
-    return 7 if not speculative and model_type in ('gemma4','gemma4_text') and str(dtype) in ('bfloat16','torch.bfloat16') else BASE_BITS
+# The four measured route options and their existing explicit ablation CLI.
+# Keeping these in one place prevents the final matrix and public serving from
+# drifting. Only the final matrix opts into these through its explicit flags.
+MEASURED_ROUTE_ENV={
+    '--tp1-radix-cutoff':'LIGHTHEAD_EXPERIMENTAL_TP1_RADIX_CUTOFF',
+    '--tp2-dense-topk-triton':'LIGHTHEAD_EXPERIMENTAL_TP2_DENSE_TOPK_TRITON',
+    '--bf16-stock-precision':'LIGHTHEAD_EXPERIMENTAL_BF16_STOCK_PRECISION',
+    '--tp2-explicit-dense-lt':'LIGHTHEAD_EXPERIMENTAL_TP2_EXPLICIT_DENSE_LT',
+}
+MTP_TARGET_ENV='LIGHTHEAD_EXPERIMENTAL_MTP_TARGET'
+MTP_METHODS=('mtp','qwen3_5_mtp','qwen4_exp_mtp')
 
+
+def measured_route_flags(tp,dtype,*,speculative=False):
+    """Exact final Qwen matrix flag order (also stored in resume manifests)."""
+    dtype=str(dtype).removeprefix('torch.')
+    flags=[]
+    if tp==2:
+        if speculative:
+            flags.append('--tp2-spec-device-fallback')
+            if dtype=='bfloat16':flags.append('--bf16-stock-precision')
+        else:
+            flags.extend(('--tp2-device-fallback','--tp2-dense-topk-triton'))
+            if dtype=='bfloat16':
+                flags.extend(('--bf16-stock-precision','--tp2-explicit-dense-lt'))
+    elif tp==1 and not speculative and dtype in ('half','float16'):
+        flags.append('--tp1-radix-cutoff')
+    return flags
+
+
+def serving_spec_max_m(width,requests,seed_count,*,max_rows=128,seed_union=4096):
+    return min(max_rows,width*min(requests,SERVING_MAX_M),seed_union//max(1,seed_count))
+
+
+def serving_preset_snapshot(cfg,tp,*,spec_method=None,env=None):
+    """Normalize effective configuration across explicit and automatic sources."""
+    env=os.environ if env is None else env
+    on=lambda k,d='0':env.get(k,d)=='1'
+    result=dict(tp=tp,variant=cfg['variant'],shapes=list(cfg['batch_sizes']),
+        speculative_method=spec_method,mode=cfg.get('execution_mode'),
+        pad_m=bool(cfg.get('pad_m')),graph_memory=cfg.get('graph_memory'),
+        sampler=cfg.get('sampler'),seed_count=cfg.get('seed_count'),
+        bf16_stock_precision_active=bool(cfg.get('bf16_stock_precision')),
+        optimizations={flag:on(key) for flag,key in MEASURED_ROUTE_ENV.items()},
+        mtp_target=on(MTP_TARGET_ENV),flashinfer_sampler=on('VLLM_USE_FLASHINFER_SAMPLER'))
+    if spec_method is None:
+        result.update(query_mode=cfg.get('tp2_query_mode','off'),
+                      device_fallback=tp==2 and on('LIGHTHEAD_TP2_DEVICE_FALLBACK'))
+    else:
+        result.update(draft=on('LIGHTHEAD_SPEC_DRAFT','1'),
+            draft_mode=env.get('LIGHTHEAD_TP2_SPEC_DRAFT_MODE','native') if tp==2 else None,
+            target_sampling=env.get('LIGHTHEAD_SPEC_TARGET_SAMPLING','stochastic'),
+            target_k=int(env.get('LIGHTHEAD_SPEC_TARGET_TOP_K',str(min(20,cfg.get('seed_count',32))))),
+            sparse_union=on('LIGHTHEAD_SPEC_SPARSE_UNION','1'),
+            spec_device_fallback=tp==2 and on('LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK'),
+            spec_global_cutoff=tp==2 and on('LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF','1'))
+    return result
+
+
+def serving_default_base_bits(model_type,dtype,*,speculative=False):
+    # The final Qwen4 BF16 plain path, like ordinary Gemma4, uses INT7.
+    # BF16 MTP is handled by its own independently qualified path.
+    return 7 if not speculative and (
+        model_type in ('gemma4','gemma4_text') or str(model_type).startswith('qwen4')
+    ) and str(dtype) in ('bfloat16','torch.bfloat16') else BASE_BITS
+
+
+def apply_measured_serving_defaults(model_type,dtype,tp,*,spec_method=None,env=None,draft_defaulted=False):
+    """Apply final-matrix choices to the measured Qwen families only.
+
+    Return the automatically selected flags, distinct from explicit overrides,
+    for fail-closed optional startup qualification. Caller restricts this to
+    normal performance serving; never use it for developer reference audits.
+    The actual worker dtype and speculative method, not a checkpoint name,
+    determine the route. Unknown models retain the existing legacy defaults.
+    """
+    env=os.environ if env is None else env
+    is_qwen=str(model_type).startswith(('qwen3','qwen4'))
+    dtype=str(dtype).removeprefix('torch.')
+    bf16_qwen4=dtype=='bfloat16' and str(model_type).startswith('qwen4')
+    if not is_qwen or tp not in (1,2) or not (dtype in ('half','float16') or bf16_qwen4):
+        return ()
+    if env.get('LIGHTHEAD_SPLIT_INT8_HIGH_BITS') is not None:return ()
+    speculative=spec_method is not None
+    if bf16_qwen4 and speculative and spec_method not in MTP_METHODS:return ()
+    auto=[]
+    for flag in measured_route_flags(tp,dtype,speculative=speculative):
+        key=MEASURED_ROUTE_ENV.get(flag)
+        if key is None or key in env:continue
+        if flag in ('--tp2-dense-topk-triton','--tp2-explicit-dense-lt') and (
+                env.get('LIGHTHEAD_TP2_QUERY_FALLBACK')=='0'
+                or env.get('LIGHTHEAD_TP2_DEVICE_FALLBACK')=='0'
+                or env.get('LIGHTHEAD_TP2_SERVING_PROFILE')=='1'):
+            continue
+        if flag=='--tp2-explicit-dense-lt' and env.get(MEASURED_ROUTE_ENV['--bf16-stock-precision'])!='1':
+            continue
+        env[key]='1';auto.append(key)
+    if spec_method in MTP_METHODS:
+        if draft_defaulted:env['LIGHTHEAD_SPEC_DRAFT']='0'
+        if MTP_TARGET_ENV not in env:
+            env[MTP_TARGET_ENV]='1';auto.append(MTP_TARGET_ENV)
+    return tuple(auto)
 
 
 BENCHMARK_MP_ENV='VLLM_ENABLE_V1_MULTIPROCESSING'

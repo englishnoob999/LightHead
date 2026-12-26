@@ -174,11 +174,12 @@ def install(runtime_config):
         state['meta']=dict(ready=False,rank=rank,tp=tp,mode=mode,reference='pytorch_native',variant=cfg['variant'],mixed_prefill_enabled=mixed_prefill,padding_enabled=pad_m,skip_padding_rows_enabled=skip_padding_rows)
         snapshot('model_loaded')
         if mode=='stock':state['meta']['ready']=True;save();return result
+        use_dense_topk=dense_topk_triton
         spec=getattr(self,'speculative_config',None)
         has_spec=spec is not None or getattr(self,'speculator',None) is not None
         spec_target=dynamic and target_supported(self,spec,RejectionSampler)
         spec_k=(target_sampling_k(cfg['seed_count']) if spec_target and tp==2 and target_sampling_enabled() else None)
-        if dense_topk_triton and has_spec and (spec_k is None or max(64,2*spec_k)+1>256):
+        if use_dense_topk and has_spec and (spec_k is None or max(64,2*spec_k)+1>256):
             raise RuntimeError('Triton speculative dense Top-k requires a supported stochastic target and W+1<=256')
         from lighthead.integration.vllm.speculative import experimental_mtp_target
         mtp_target=bool(spec_target and spec_k is not None and tp==2 and experimental_mtp_target(spec))
@@ -377,12 +378,20 @@ def install(runtime_config):
             except Exception as exc:
                 good=False;problem=str(exc)
             if agree(bool(good),w.device)!=tp:
+                # Auto-selection is optional; a clean value/ID mismatch can
+                # safely retain Native on every rank before capturing graphs.
+                # Actual execution/compiler errors are not silently ignored.
+                automatic='LIGHTHEAD_EXPERIMENTAL_TP2_DENSE_TOPK_TRITON' in cfg.get('serving_auto_flags',())
+                if automatic and not spec_target and agree(problem is None,w.device)==tp:
+                    print(f'[LightHead] automatic TP2 Triton dense Top-k rank={rank} qualification failed; retaining Native cutoff',flush=True)
+                    return False
                 raise RuntimeError(f'TP2 Triton dense Top-k qualification failed rank={rank}: {problem or "value/ID mismatch"}')
             if fresh:
                 dense_topk_qualified.add(width)
                 print(f'[LightHead] TP2 Triton dense Top-k rank={rank} qualified N={h.n} K={width}',flush=True)
-        if dense_topk_triton and not spec_target:
-            qualify_topk_width(cfg['seed_count'])
+            return True
+        if use_dense_topk and not spec_target:
+            use_dense_topk=qualify_topk_width(cfg['seed_count'])
         grid=None if spec_target else capacity_grid(s,h.sample_k,cfg['seed_count'],max(shape_ms),limit=2048)
         paths={};shapes={};samplers={}
         explicit_full_backends={} if explicit_dense_lt else None
@@ -481,14 +490,14 @@ def install(runtime_config):
                             rescue=tuple(q for q in rescue if q>=4) or rescue
                             return StochasticLocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],
                                 stock,policy,rank=rank,seed_rows=seed_rows,spec_vocab_start=start,
-                                spec_vocab=n,rescue_sizes=rescue,direct=optimized!='union' and w.dtype==torch.float16,global_threshold=shared,dense_topk_triton=dense_topk_triton)
+                                spec_vocab=n,rescue_sizes=rescue,direct=optimized!='union' and w.dtype==torch.float16,global_threshold=shared,dense_topk_triton=use_dense_topk)
                         return LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
                             policy,rank=rank,dynamic=True,seed_rows=seed_rows,
                             spec_vocab_start=start,spec_vocab=n)
                     probe=torch.randn(x.shape,device=w.device,dtype=w.dtype,generator=gen)
                     ref2=self.model_state.compute_sample_logits(probe)
                     optimized=spec_fast and m>=16
-                    if dense_topk_triton and optimized:
+                    if use_dense_topk and optimized:
                         qualify_topk_width(min(cap,max(64,2*spec_k))+1)
                     # Global direct and union use the same fixed-K packet
                     # certificate and unconditional MAX. Keep the original
@@ -611,7 +620,7 @@ def install(runtime_config):
                 continue
             if query_fallback:
                 from .query_optimized import OptimizedQueryFallbackPath
-                path=OptimizedQueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile,query_mode=query_mode,seed_mode=seed_mode,dense_backends=dense_backends,dense_topk_triton=dense_topk_triton)
+                path=OptimizedQueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile,query_mode=query_mode,seed_mode=seed_mode,dense_backends=dense_backends,dense_topk_triton=use_dense_topk)
             else:
                 path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,cfg['policy'],rank=rank,graph=False,dynamic=dynamic)
             sampler=DeferredSampler(m,n,path.packet_cap,w.device,opt['k'],opt['p'],opt['temperature'],self.sampler.use_fp64_gumbel,sync_rows=m,graph=False,sync_allow_pad=True,dynamic=dynamic,query_fallback=query_fallback,dtype=w.dtype,softcap=softcap)
@@ -658,7 +667,7 @@ def install(runtime_config):
                     verifiers=spec_verifiers,compact_dispatch=compact_dispatch)
                 compact_dispatch={m for m in compact_dispatch if spec_dispatch.get(m) in spec_verifiers}
                 global_q=sorted(q for q,path in paths.items() if getattr(path,'global_threshold',False))
-                if dense_topk_triton:
+                if use_dense_topk:
                     selected=sorted(q for q,path in paths.items() if q in spec_dispatch.values() and getattr(path,'dense_topk_triton',False) and path.n>path.spec_wire_cap)
                     common=agree(bool(selected),w.device)==tp
                     if not common:raise RuntimeError('TP2 spec Triton dense Top-k did not qualify any optimized local path')

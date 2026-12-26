@@ -20,7 +20,7 @@ COMMANDS = {
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help"):
-        print("LightHead\nServing: enable the plugin in ordinary vllm serve (see docs/PLUGIN.md).\nUsage: lighthead COMMAND [OPTIONS]\n\nDevelopment and research commands (not required for serving):")
+        print("LightHead\nServing: enable the plugin in ordinary vllm serve (see README.md).\nUsage: lighthead COMMAND [OPTIONS]\n\nDevelopment and research commands (not required for serving):")
         for name, (_, desc) in COMMANDS.items():
             print(f"  {name:16s} {desc}")
         print("\nUse lighthead COMMAND --help for command options.")

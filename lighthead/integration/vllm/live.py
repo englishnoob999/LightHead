@@ -29,7 +29,7 @@ def fingerprint(w,weight_hash,config,old_sample,old_runner):
     for x in (old_sample,old_runner,inspect.unwrap(old_sample),inspect.unwrap(old_runner),topk_topp_sampler,gumbel):
         src=inspect.getsourcefile(x);files['installed/'+str(Path(src).resolve())]=sha(src)
     props=torch.cuda.get_device_properties(w.device)
-    return dict(weight=weight_hash,asset=sha(config['asset']),settings={k:v for k,v in config.items() if k not in ('mode','audit_file','root')},gpu=dict(name=props.name,uuid=str(getattr(props,'uuid','unknown')),sm=list(torch.cuda.get_device_capability(w.device))),torch=str(torch.__version__),torch_git=str(torch.version.git_version),cuda=str(torch.version.cuda),vllm=str(vllm.__version__),triton=str(triton.__version__),humming=str(getattr(humming,'__version__','unknown')),libs=loaded_cuda_libs(),sources=files)
+    return dict(weight=weight_hash,asset=sha(config['asset']),settings={k:v for k,v in config.items() if k not in ('mode','audit_file','root','serving_auto_flags')},gpu=dict(name=props.name,uuid=str(getattr(props,'uuid','unknown')),sm=list(torch.cuda.get_device_capability(w.device))),torch=str(torch.__version__),torch_git=str(torch.version.git_version),cuda=str(torch.version.cuda),vllm=str(vllm.__version__),triton=str(triton.__version__),humming=str(getattr(humming,'__version__','unknown')),libs=loaded_cuda_libs(),sources=files)
 
 def stats_views(p,m):
     if hasattr(p,'stats_views'):return p.stats_views(m)
@@ -99,6 +99,7 @@ def install(runtime_config):
     mode=cfg['mode'];opt=cfg['sampler'];counts=plugin.COUNTS
     dynamic=bool(cfg.get('serving_dynamic'))
     radix_cutoff=os.getenv('LIGHTHEAD_EXPERIMENTAL_TP1_RADIX_CUTOFF')=='1'
+    verify_preset_replay=os.getenv('LIGHTHEAD_VERIFY_PRESET_REPLAY')=='1'
     if radix_cutoff and (not dynamic or cfg.get('speculative_runtime') or mode!='speed'):
         raise RuntimeError('TP1 radix cutoff requires ordinary dynamic performance serving')
     full_audit=bool(cfg.get('dev_full_audit'))
@@ -525,10 +526,14 @@ def install(runtime_config):
             from lighthead.native.lt_backend.radix_cutoff import qualify_radix_cutoff
             if role is not None:raise RuntimeError('radix cutoff opt-in is ordinary TP1 only')
             with torch.inference_mode():
-                if not qualify_radix_cutoff(h.n,endpoint_dtype(w.dtype),w.device):
-                    raise RuntimeError('TP1 Triton radix cutoff qualification failed')
-            h.lower_cutoff_triton=True
-            print(f'[LightHead] TP1 Triton radix cutoff qualified N={h.n} dtype={endpoint_dtype(w.dtype)}',flush=True)
+                qualified=qualify_radix_cutoff(h.n,endpoint_dtype(w.dtype),w.device)
+            if qualified:
+                h.lower_cutoff_triton=True
+                print(f'[LightHead] TP1 Triton radix cutoff qualified N={h.n} dtype={endpoint_dtype(w.dtype)}',flush=True)
+            elif 'LIGHTHEAD_EXPERIMENTAL_TP1_RADIX_CUTOFF' in cfg.get('serving_auto_flags',()):
+                print('[LightHead] automatic TP1 radix cutoff qualification failed; retaining Native cutoff',flush=True)
+            else:
+                raise RuntimeError('TP1 Triton radix cutoff qualification failed')
         from lighthead.native.lt_backend.seed_policy import performance_seed_mode,resolve_seed_mode
         # The legacy explicit direct-fused rescore consumes point seed logits.
         # Native union and interval/compact speculative consumers do not.
@@ -1142,6 +1147,9 @@ def install(runtime_config):
         else:stage_inputs[(bucket,)](h,inds,seeds,mapping,positions,p.x,p.sampler.seeds,p.sampler.pos,p.d,tr.next_power_of_2(p.d),m,stats_m,num_warps=4)
         if profile:p.profile_timer.staged()
         p.graph.replay()
+        if verify_preset_replay and not state.get('preset_replay_observed'):
+            state['preset_replay_observed']=True
+            print(f'[LightHead] TP1 ordinary preset replay M={m} Q={bucket}',flush=True)
         if ordinary_profiler is not None:
             ordinary_profiler.observe(p,m)
         counts[f'lighthead_runtime_m{m}_attempted']+=1
