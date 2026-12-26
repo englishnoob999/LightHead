@@ -354,7 +354,7 @@ def register():
     incompatible=('HS090_CONFIG','HS096_CONFIG','HS098_CONFIG','HS099_CONFIG','HS100_CONFIG','HS101_CONFIG','HS103_CONFIG','HS104_CONFIG','HS120_CONFIG','HS122_CONFIG','HS074_MODE','HS076_CAPTURE','HS088_PREFILL')
     if any(os.getenv(k) for k in incompatible):raise RuntimeError('LightHead cannot be combined with historical Head hooks')
     if not rn_assumptions_accepted():
-        raise RuntimeError('LightHead: set USE_LIGHTHEAD=1 to accept the arithmetic assumptions; see docs/PLUGIN.md')
+        raise RuntimeError('LightHead: set USE_LIGHTHEAD=1 to accept the arithmetic assumptions; see README.md')
     developer=bool(os.getenv('LIGHTHEAD_DEV_DIAGNOSTICS_DIR'))
     serving_diag=os.getenv('LIGHTHEAD_SERVING_DIAGNOSTICS_FILE') if not developer else None
     if not developer:

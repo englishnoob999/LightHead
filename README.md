@@ -40,7 +40,7 @@ rows/tokens and 63,256 draft rows matched the Native reference.
 Gemma4-26B BF16 TP2 also passed 24,155 checked rows. These tests are
 empirical, not a universal floating-point proof, and do not establish
 bitwise agreement for every configuration in the new throughput matrix.
-See [audit results, coverage and known limitations](docs/SERVING_RESULTS.md).
+See [audit results, coverage and known limitations](docs/BENCHMARKS.md#correctness-checks-separate-from-throughput).
 
 ## How it works
 
@@ -56,81 +56,43 @@ for the algorithm and [error bounds](docs/bounds_directed_proof.md).
 
 ## Quick start
 
-Install into a matching CUDA environment with vLLM 0.34.0, PyTorch with
-conditional CUDA graphs, Triton, FlashInfer, and Humming Native.
+Install in a CUDA environment with a compatible vLLM **Model Runner V2**,
+PyTorch with conditional CUDA graphs, Triton, FlashInfer and Humming Native.
 
 ```bash
-python3 -m pip install --no-deps -e .
+python -m pip install --no-deps -e .
 
-USE_LIGHTHEAD=1 \
-  vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --max-num-seqs 16
+USE_LIGHTHEAD=1 vllm serve InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
+  --dtype half --max-num-seqs 32
 ```
 
-FP16 and qualified ordinary BF16 acceleration support TP=1 and TP=2.
-In performance mode, ordinary serving captures up to 32 logits rows by default
-(bounded by the engine's configured maximum). Qualified TP2 device recovery
-and greedy draft acceleration are attempted automatically with
-`USE_LIGHTHEAD=1`. Memory/layout/qualification failures retain the existing
-host or Stock paths. Explicit vLLM settings are respected; see the
-[serving guide](docs/PLUGIN.md) for opt-outs and compatibility.
+LightHead is opt-in: plain `vllm serve` without `USE_LIGHTHEAD=1` uses
+Stock. FP16 and qualified BF16 heads support TP1 and TP2. Requests or
+shapes that cannot be safely accelerated retain the original vLLM path.
+The plugin uses additional GPU memory for head assets and recovery graphs.
+The default performance mode selects compatible accelerated routes;
+some newer benchmark optimizations remain explicitly opt-in, as listed
+in the [benchmark preset](docs/BENCHMARKS.md#model-specific-preset).
+The plugin does not change user-selected scheduler, CUDA Graph mode, KV
+cache, or sampling parameters.
 
 ### Speculative decoding with EAGLE-3
 
-This example enables LightHead on the target and draft heads at TP=1.
-Use stochastic target requests (e.g., temperature 0.6, top-k 20, top-p 0.95); only the draft is greedy.
-The example sets vLLM's context limit to 2048 tokens. Adjust `--max-model-len`
-for your workload.
-
 ```bash
-CUDA_VISIBLE_DEVICES=0 USE_LIGHTHEAD=1 \
-vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --tensor-parallel-size 1 \
-  --max-model-len 2048 --max-num-seqs 1 \
+USE_LIGHTHEAD=1 vllm serve InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 \
+  --dtype half --max-model-len 8192 --max-num-seqs 32 \
   --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
-  --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3,"draft_sample_method":"greedy","rejection_sample_method":"standard"}'
+  --speculative-config '{"method":"eagle3","model":"BLR2/Eagle3-Qwen3.5-9B","num_speculative_tokens":3,"draft_sample_method":"greedy","rejection_sample_method":"standard"}'
 ```
 
-## Experimental split INT8 (branch only)
+Use a stochastic target request (for example temperature 0.6, top-k 20,
+top-p 0.95); the draft is greedy. Startup qualification and actual
+target/draft replay determine acceleration eligibility.
 
-Opt in to a single low-bit refinement instead of the default three sign planes:
+## Documentation
 
-```bash
-USE_LIGHTHEAD=1 LIGHTHEAD_SPLIT_INT8_HIGH_BITS=5 \
-  vllm serve JunHowie/Qwen3-8B-GPTQ-Int4 --dtype half --tensor-parallel-size 1 --max-num-seqs 16
-```
-
-High bits can be 3–7; the remainder of the 8-bit code is refined in one
-packed CUDA kernel. This is an unmeasured TP1 FP16 experiment, not the
-backend used for the results above. See [experiment details](docs/SPLIT_INT8.md).
-
-## Demo
-
-Run the terminal demo to see stock vLLM and LightHead generate from the same
-prompt and compare their token IDs.
-
-```bash
-CUDA_VISIBLE_DEVICES=0 python3 scripts/demo_match.py \
-  --model JunHowie/Qwen3-8B-GPTQ-Int4 --assume-rn --tp 1 --out runs/demo_tp1
-```
-
-```bash
---- Prompt 1 ---
-Explain in English how GPU memory bandwidth affects large language model inference speed, with concrete numerical examples. /no_think
---- Stock ---
-GPU memory bandwidth is a critical factor that determines how fast data can be transferred between the GPU's memory ...
---- LightHead ---
-GPU memory bandwidth is a critical factor that determines how fast data can be transferred between the GPU's memory ...
-
-============================================================
-RESULT: EXACT MATCH (PASS)
-Generated text : 1/1 responses identical (100.00%)
-Token IDs      : 512/512 positions identical (100.00%)
-LightHead acceleration: ACTIVE (511 accelerated tokens; separate from match count)
-============================================================
-Generation time (reference only; normal vLLM + streaming; excludes load/warmup):
-  Stock     : 12.95 s | 39.53 tok/s
-  LightHead : 10.38 s | 49.30 tok/s
-  Relative throughput: 1.247x
-```
-
-See the [developer guide](docs/DEVELOPMENT.md) for Docker setup, benchmark
-commands, and diagnostics.
+- [Benchmarks, reproducibility and correctness checks](docs/BENCHMARKS.md)
+- [Technical report](docs/TECHNICAL_REPORT.md)
+- [Directed error-bound proof](docs/bounds_directed_proof.md)
+- [Residual metadata proof](docs/core_metadata_proof.md)
+- [Tensor parallel correctness contract](lighthead/integration/tensor_parallel/PROOF.md)

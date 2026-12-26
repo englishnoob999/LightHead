@@ -1,11 +1,11 @@
 # LightHead: Certified Progressive Residual Refinement for LLM Output Projection
 
 **Technical report — December 2026**  
-Target environment: vLLM 0.34.0.
+Target environment: vLLM Model Runner V2; see the benchmark page for the measured build.
 
 ## Abstract
 
-LightHead accelerates the language model output projection using a full-vocabulary INT5 projection followed by three selective one-bit residual refinements. Conservative error bounds identify candidates that can be safely excluded from finite top-$k$ sampling. The remaining candidates are recomputed using the original 16-bit weights, with a reference-compatible fallback when a certificate is inconclusive. No training, calibration data or checkpoint modification is required. On Qwen3-8B-GPTQ-Int4 with one NVIDIA L40S, LightHead improves end-to-end throughput by 12.46–13.86% over vLLM with Qrita and 14.20–17.39% over vLLM without Qrita. All 110,592 compared output tokens and 372 sequences match the Qrita-disabled reference. Candidate containment is mathematically established under explicit arithmetic assumptions; native-logit bit equality is empirically qualified.
+LightHead accelerates the language model output projection using a full-vocabulary INT5 projection followed by three selective one-bit residual refinements. Conservative error bounds identify candidates that can be safely excluded from finite top-$k$ sampling. The remaining candidates are recomputed using the original 16-bit weights, with a reference-compatible fallback when a certificate is inconclusive. No training, calibration data or checkpoint modification is required. In a five-model Qwen HTTP serving matrix on NVIDIA L40S, LightHead improves 74 of 80 measured configurations (geometric mean +5.12%, peak +20.11%) against Stock vLLM with native Triton top-k/top-p. Earlier Qwen3.5-9B same-state audits observed zero mismatches across 124,743 target rows/tokens and 63,256 draft rows. Candidate containment is mathematically established under explicit arithmetic assumptions; native-logit bit equality is empirically qualified.
 
 ## 1. Method
 
@@ -105,11 +105,11 @@ The result is a **conditional candidate-containment theorem**. It does not by it
 
 The surviving candidates are recomputed from the original 16-bit weights. Partial and full GEMMs are mathematically equivalent for each retained row, but their floating-point implementations need not be bit-identical. LightHead qualifies the native-precision recomputation against the original vLLM head before enabling an accelerated shape. This qualification is empirical rather than a proof for all possible inputs.
 
-The compact sampler applies finite top-$k$ and top-$p$ filtering to the recomputed logits, using the original token IDs, request seeds, token positions and native vLLM random-number helper. Candidate containment alone is not sufficient to prove a top-$p$ decision: the compact filtering certificate also checks that numerical uncertainty does not change the remove/keep boundary. The sampling reference is vLLM without Qrita (PyTorch top-k/top-p), not Qrita's implementation-specific filtering behavior.
+The compact sampler applies finite top-$k$ and top-$p$ filtering to the recomputed logits, using the original token IDs, request seeds, token positions and native vLLM random-number helper. Candidate containment alone is not sufficient to prove a top-$p$ decision: the compact filtering certificate also checks that numerical uncertainty does not change the remove/keep boundary. The sampling reference for the serving path is the installed native vLLM sampler; compact filtering is qualified against it, with Native fallback for inconclusive cases. Earlier PyTorch-reference audits are distinct.
 
 **Fallback is part of the correctness design.** If screening is invalid, the candidate set exceeds a qualified capacity, or a sampling decision cannot be certified, LightHead takes a reference-compatible fallback rather than truncating the candidate set or accepting an uncertified result. Depending on the path, this can use dense filtering of retained candidates or require full original-precision recomputation and reference sampling. Unsupported requests bypass acceleration. In particular, stochastic top-p-only sampling without finite top-$k$ is not accelerated; greedy decoding uses the effective top-1 contract.
 
-The plugin does not globally disable Qrita during ordinary serving. Eligible batches use LightHead's sampler; bypassed batches keep the original vLLM path. The reported sampling equivalence refers to the Qrita-disabled reference.
+Eligible batches use the qualified LightHead sampler; bypassed batches retain the original native path. Agreement is conditional on the actual sampler and projection qualification.
 
 ## 4. Evaluation
 
@@ -131,19 +131,16 @@ Source: archived per-step experiment records, using the `graph_stage0_count_sum`
 
 ### 4.2 End-to-end benchmark
 
-Qwen3-8B-GPTQ-Int4; NVIDIA L40S (one GPU); vLLM 0.34.0; FP16 head; Marlin; TP1; input/output lengths up to 128/512 tokens; four waves with staggered generation lengths; temperature 0.6, top-k 20, top-p 0.95; explicit request seeds. Three timed repeats per configuration. Multiprocessing, Batch Invariance, async scheduling, prefix caching, batch-sharded sampling and FlashInfer sampling are disabled; KV cache is fixed at 4 GiB. All configurations use the same controlled settings. Qrita is the standard Qrita sampler baseline, not a claim of unrestricted default-server settings.
-
-| C | vLLM w/o Qrita (tok/s) | vLLM w/ Qrita (tok/s) | LightHead (tok/s) | Gain vs. w/ Qrita | Gain vs. w/o Qrita | E2E token agreement¹ |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 123.69 | 124.31 | 141.25 | +13.62% | +14.20% | 6,144 / 6,144 |
-| 2 | 181.41 | 184.86 | 210.49 | +13.86% | +16.03% | 9,216 / 9,216 |
-| 4 | 296.27 | 304.48 | 345.83 | +13.58% | +16.73% | 15,360 / 15,360 |
-| 8 | 518.93 | 539.09 | 609.10 | +12.99% | +17.37% | 27,648 / 27,648 |
-| 16 | 932.07 | 972.93 | 1094.17 | +12.46% | +17.39% | 52,224 / 52,224 |
-
-¹ Token agreement is evaluated against vLLM w/o Qrita; throughput and gains use the arithmetic mean of the three timed repeats. Each output comparison uses the first Qrita-disabled reference run for that concurrency.
-
-LightHead improves throughput at every evaluated concurrency. All 15 LightHead repeat comparisons match all token positions (110,592/110,592) and complete token sequences and decoded texts (372/372). The two additional Qrita-disabled reference repeats at each concurrency also match the first reference (73,728/73,728 token positions; 248/248 sequences). Counts include repeated workloads, rather than unique prompts or independent statistical trials.
+The final server-mode experiment compares Stock native Triton top-k/top-p
+against LightHead, using Spec-Bench HTTP requests with stochastic target
+sampling (temperature 0.6, top-k 20, top-p 0.95). Five Qwen checkpoints,
+TP1/TP2, plain/speculative and concurrency 1/8/16/32 form 80 paired
+conditions. LightHead improves 74/80 conditions, with a geometric mean
+throughput gain of 5.12%; plain decoding alone improves 39/40 conditions
+(geometric mean +7.03%). The peak is +20.11% on Qwen3.5-4B TP1 at C1.
+Qwen4 TP2 MTP regresses at low concurrency. These are single-repeat
+measurements, not confidence intervals. For all values, experimental
+flags and reproducibility, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### 4.3 Same-state verification
 
@@ -151,6 +148,6 @@ In an earlier TP1 reference-profile experiment, the full original vLLM head and 
 
 ## 5. Conclusion
 
-LightHead uses low-bit arithmetic to search, not to approximate the final sampling logits. The INT5 projection and three one-bit residual refinements progressively eliminate irrelevant candidates, while original-precision recomputation and fallback preserve reference-compatible sampling under the stated numerical conditions. The reported E2E results show a 12.46–13.86% improvement over vLLM with Qrita and full observed token agreement against vLLM without Qrita. The analytical guarantee concerns candidate containment; bitwise GEMM equivalence and E2E reproducibility remain empirically evaluated properties.
+LightHead uses low-bit arithmetic to search, not to approximate the final sampling logits. The INT5 projection and three one-bit residual refinements progressively eliminate irrelevant candidates, while original-precision recomputation and fallback preserve reference-compatible sampling under the stated numerical conditions. The five-model HTTP benchmark demonstrates benefits across most measured conditions, particularly small/mid-sized models and ordinary decoding. Earlier same-state agreement tests are separate from the throughput matrix. The analytical guarantee concerns candidate containment; bitwise GEMM equivalence and E2E reproducibility remain empirically evaluated properties.
 
-For the full numerical contracts, see [Directed error-bound proof](bounds_directed_proof.md) and [Residual metadata and threshold proof](core_metadata_proof.md). Reproduction commands and implementation details are available in the [README](../README.md), [plugin guide](PLUGIN.md) and [development notes](DEVELOPMENT.md).
+For the full numerical contracts, see [Directed error-bound proof](bounds_directed_proof.md) and [Residual metadata and threshold proof](core_metadata_proof.md). See [README](../README.md), [benchmarks and audit evidence](BENCHMARKS.md), and the [tensor parallel correctness contract](../lighthead/integration/tensor_parallel/PROOF.md).

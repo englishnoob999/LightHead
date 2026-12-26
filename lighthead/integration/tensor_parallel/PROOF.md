@@ -3,8 +3,8 @@
 This document records historical communication strategy contracts. Ordinary TP2
 now uses full-gather collective graphs; the alternate communication strategies
 and old E2E evaluation harness have been retired.
-See [current TP2 runtime defaults and experiments](../../../docs/research/TP2.md)
-for the ordinary query-local paths and relaxed packet policy. The sections
+See [current benchmark settings](../../../docs/BENCHMARKS.md) for measured
+TP2 serving configurations. The sections
 below retain their original numerical assumptions and strategy names.
 
 Inherits LightHead directed bounds and compact sampler assumptions. Native cuBLASLt descriptor transfer and identical kernel qualification are finite empirical evidence in `qualified` mode, not a proof of opaque vendor arithmetic. `interval` additionally applies existing rounding-cell verification to retained candidates. No new empirical numerical margin is introduced. TP2 stock (same local weight shape, actual gathered logits, original runner sampler) is the reference. Model contract permits untied Qwen3 Dense, Qwen3 MoE, and Llama, FP16, TP2 PP1, unpadded real shard geometry; only approximate Humming weights may be padded. No TP1 asset, tuning or audit cache is reused.

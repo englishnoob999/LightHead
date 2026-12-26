@@ -45,7 +45,7 @@ draft replay was not established. EAGLE3 on the other tested configurations
 observed target and draft replay. Native MTP uses an unchanged greedy draft;
 its separate same-state audits were skipped for this throughput-only matrix.
 Startup qualification and replay evidence are not correctness proofs.
-See [same-state audits and route coverage](SERVING_RESULTS.md).
+See [same-state audits and route coverage](#earlier-same-state-audits).
 
 ## Measurement method
 
@@ -172,11 +172,56 @@ cat runs/qwen_final/matrix_summary.md
 
 The command above intentionally skips the separate MTP same-state audit.
 Remove `--skip-mtp-shadow` to require it before MTP timing; use a fresh
-output directory for independent audit-gated measurements. For ordinary
-and EAGLE3 serving audits, see the [diagnostic instructions](SERVING_BENCHMARKS.md).
+output directory for independent audit-gated measurements. For ordinary TP2 and speculative same-state audits, run a separate untimed
+comparison with `--tp2-serving-shadow` or `--spec-shadow`.
 Compare the same hidden states, actual sampling parameters, native reference
 and random state. Independent Stock runs can themselves diverge; identical
 hidden-state tests isolate head and sampler differences. Neither a sampled
 PASS nor startup qualification is a universal floating-point equivalence proof.
 Historical unsupported or mismatched cases remain documented separately.
+
+
+The following evidence was collected on 2026-12-25 on earlier revisions
+(Qwen3.5 audit `runs/final_audit`, Gemma BF16 `runs/gemma26_bf16_shadow`).
+It is not a new audit of the final throughput preset.
+
+### Earlier same-state audits
+
+| Model | TP | Decoding | Target checked rows/tokens | Draft checked rows | Observed mismatches |
+|---|---:|---|---:|---:|---:|
+| Qwen3.5-9B | 1 | Plain | 24,576 | — | 0 |
+| Qwen3.5-9B | 1 | EAGLE3 | 33,853 | 31,827 | 0 |
+| Qwen3.5-9B | 2 | Plain | 25,355 | — | 0 |
+| Qwen3.5-9B | 2 | EAGLE3 | 40,959 | 31,429 | 0 |
+| Gemma4-26B | 2 | Plain BF16 | 24,155 | — | 0 |
+
+For the Qwen3.5 ordinary TP1 check, the offline dynamic sampler was used
+with HTTP route coverage measured separately. The Spec shadows validate
+filtered logits, acceptance/rejection counts and sampled tokens; the draft
+checks compare greedy proposals. The Gemma check confirms both-rank
+agreement, all actual M=1..32 qualified, 74 deliberately forced fallback
+steps and 24,064 of 24,131 rows on the device-only path. Extra allocated
+memory was 1,112,653,824 bytes (about 1.04 GiB) per GPU.
+
+These are same-state tests, not independent E2E repeatability or
+unconditional exactness proofs. Native descriptor and point-rescore
+compatibility are tested empirically. The historical Gemma4-26B-A4B AWQ INT4 G32 TP2/C64 same-state check had
+2 mismatches out of 8,192 tokens. A separate query-shadow retest found
+17 of 520,192 retained logits differing from Native (maximum absolute
+error 0.0625) despite no audited candidate omissions. These older correctness
+findings are not resolved by the C<=32 measurements.
+
+### Natural route coverage (different sampling scopes)
+
+| Case | Scope | Compact / observed rows | Native rescue / fallback | Device replay |
+|---|---|---:|---|---:|
+| Qwen3.5 TP1 plain | Same-state offline | 24,432 / 24,576 (99.41%) | — | — |
+| Qwen3.5 TP1 plain | Sampled HTTP batch-route rows | 24,916 / 25,166 (99.01%) | 250 Stock-route rows | — |
+| Qwen3.5 TP1 Spec target | Sampled capture rows | 145,441 / 145,768 (99.78%) | 327 rescue; 0 full fallback | — |
+| Qwen3.5 TP2 plain | Sampled natural device rows | 0 / 1,589 | 1,589 sparse rescue; 0 Stock (100% fast) | 99.73% |
+| Qwen3.5 TP2 Spec target | Sampled device graph rows | 157,330 / 157,853 (99.67%) | 523 sampler rescue; 0 full head | 99.83% |
+
+Draft coverage is reported separately as graph/shape evidence, not as a
+row percentage. Do not combine denominators. Forced shadow fallback is
+not natural coverage; missing evidence is not zero.
 
