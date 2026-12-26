@@ -564,14 +564,14 @@ def install(runtime_config):
                         b.close();missing.append(m);continue
                     if spec_compact and (sparse is not None or sparse2 is not None):
                         from .speculative_compact import PacketVerifier
-                        # BF16 MTP has many more cutoff/top-p ties. A fully
+                        # MTP startup probes can legitimately have cutoff/top-p ties. A fully
                         # validated packet can legitimately require the device
                         # Native sampler during a startup probe. Do not
                         # abandon GPU-only replay merely because that probe
                         # did not execute a compact draw. Independently exercise
                         # compact direct+rescue on deterministic logits.
-                        recover_bf16=bool(w.dtype==torch.bfloat16 and mtp_target and spec_device_requested)
-                        modes=('compact','compact_recovery','conservative_ties','native_packet') if recover_bf16 else ('compact',)
+                        recover_mtp=bool(mtp_target and spec_device_requested)
+                        modes=('compact','compact_recovery','conservative_ties','native_packet') if recover_mtp else ('compact',)
                         for verifier_mode in modes:
                             problem=None;verifier=None
                             try:
@@ -596,8 +596,8 @@ def install(runtime_config):
                                 except Exception as exc:problem=str(exc);qualified=False
                                 if agree(qualified,w.device)==tp:
                                     spec_verifiers[m]=verifier
-                                    if recover_bf16:
-                                        print(f'[LightHead] TP2 BF16 MTP verifier rank={rank} M={m} route={verifier_mode} qualified',flush=True)
+                                    if recover_mtp:
+                                        print(f'[LightHead] TP2 {"BF16" if w.dtype==torch.bfloat16 else "FP16"} MTP verifier rank={rank} M={m} route={verifier_mode} qualified',flush=True)
                                     break
                             print(f'[LightHead] TP2 speculative M={m} compact verifier {verifier_mode} unavailable: {problem or "qualification failed on peer"}',flush=True)
                             del verifier
@@ -736,6 +736,16 @@ def install(runtime_config):
             state['meta'].update(ready=True,additional_bytes=extra,speculative_target_shapes=sorted(paths),speculative_target_dispatch_m={str(m):q for m,q in spec_dispatch.items()},speculative_target_sampling_k=spec_k)
             print(f'[LightHead] TP{tp} speculative {role} rank={rank} padding qualified={[(m,q) for m,q in spec_dispatch.items() if m!=q]}',flush=True)
             print(f'[LightHead] TP{tp} speculative {role} rank={rank} ready M={sorted(paths)}',flush=True)
+            from lighthead.integration.vllm.speculative import draft_enabled
+            requested=set(startup_shapes)
+            dev_shapes=set(verification.device_fallbacks) if spec_k is not None else set()
+            missing=sorted(requested-(dev_shapes if spec_device_requested else set(spec_dispatch)))
+            dp=state.get('draft_projection')
+            draft_requested=draft_enabled(spec,tp=tp)
+            draft_shapes=sorted(dp.native) if dp is not None else []
+            degraded=bool(missing) or (draft_requested and not draft_shapes)
+            if rank==0:
+                print(f'[LightHead] {"WARNING: degraded" if degraded else "ready"} speculative startup summary TP{tp}: target={sorted(paths)} device M={sorted(dev_shapes)} missing requested M={missing}; draft={draft_shapes if draft_requested else "Native by design"}',flush=True)
             return result
         if startup_cut in ('warmup','captured','single_replay','single_replay_local','single_replay_no_if','single_replay_empty_if','single_replay_keep_tiled','single_replay_keep_dense','single_replay_keep_sampler','single_replay_keep_dense_gemm','single_replay_keep_dense_post','single_replay_keep_dense_no_topk','single_replay_side','bypass_replayed','forced_replayed','replayed'):
             return finish_cut(startup_cut,paths,head=h,lib=lib,paths=paths,samplers=samplers,stock=stock)
@@ -908,6 +918,9 @@ def install(runtime_config):
                     and getattr(self.speculator,'draft_logits',None) is None)
                 if spec_device and reason is not None:
                     raise RuntimeError('TP2 spec device fallback: replicated sampler contract violated: '+reason)
+                if spec_device_requested and not cfg.get('bf16_mtp_target'):
+                    from .speculative import record_spec_device_route
+                    record_spec_device_route(state['counts'],m,spec_device,state['rank'])
                 if spec_device_requested and cfg.get('bf16_mtp_target'):
                     # Include *all* actual verification rows, even unsupported
                     # M. Do not make the device replay denominator look better

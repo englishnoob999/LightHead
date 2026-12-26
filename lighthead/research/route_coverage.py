@@ -47,7 +47,13 @@ def ordinary_tp1(diag):
 
 def spec_tp1(log,role):
     rows=_latest_by_shape(rf'TP1 speculative {role} M=(\d+): graph steps [^\n]*?host rows replay=(\d+) bypass=(\d+); graph rows ([^\n]*)',log)
-    if not rows:return _record('no_row_snapshot',role)
+    if not rows:
+        if role=='draft':
+            mapped=re.findall(r'TP1 speculative draft mapped stats steps=(\d+) rows=(\d+) bypass=(\d+)',log)
+            if mapped:
+                steps,replayed,bypassed=map(int,mapped[-1])
+                return _record('mapped_draft_host_rows',role,host_replay_rows=replayed,bypass=bypassed,sampled_steps=steps)
+        return _record('no_row_snapshot',role)
     per=[];host_replay=host_bypass=0
     for m,(replayed,bypassed,description) in sorted(rows.items()):
         host_replay=max(host_replay,int(replayed));host_bypass=max(host_bypass,int(bypassed))
@@ -109,6 +115,11 @@ def report(log,tp,spec,diag=None):
         return [spec_tp1(log,'target_sampling'),spec_tp1(log,'draft')] if spec else [ordinary_tp1(diag)]
     outcome=[tp2_device(log,spec)]
     if spec:
+        all_rows=re.findall(r'TP2 (?:BF16 MTP coverage M=\d+ route=\w+|spec all coverage) device_steps=(\d+)/(\d+) device_rows=(\d+)/(\d+)',log)
+        if all_rows:
+            ds,ts,dr,tr=map(int,all_rows[-1])
+            outcome.append(_record('all_verification_host_rows','target_sampling',rows=tr,
+                device_rows=dr,device_total=tr,device_steps=ds,total_steps=ts))
         # Both-rank observed shapes, not a measured per-row ratio.
         shapes={}
         for m,mode,rank in re.findall(r'TP2 speculative draft replay M=(\d+) Q=\d+ mode=(certified|native_compact) rank=(\d+)',log):
@@ -116,3 +127,23 @@ def report(log,tp,spec,diag=None):
         by_mode={mode:sorted(set.intersection(*r.values())) if len(r)==2 else [] for mode,r in shapes.items()}
         outcome.append(_record('draft_replay_shapes_only','draft',replay_shapes=by_mode))
     return outcome
+
+
+def warnings_for_run(coverage,spec_evidence,*,draft_requested=False,device_requested=False):
+    warnings=[]
+    if spec_evidence:
+        if not spec_evidence.get('target_replay'):
+            warnings.append('target acceleration not observed')
+        if draft_requested and not spec_evidence.get('draft_replay'):
+            warnings.append('EAGLE3 draft acceleration not observed; Native draft')
+    if device_requested:
+        # Prefer the full verification denominator over graph-local snapshots.
+        full=[r for r in coverage if r.get('scope')=='all_verification_host_rows']
+        measured=full or [r for r in coverage if r.get('device_pct') is not None]
+        if not measured:
+            warnings.append('device replay coverage not available')
+        else:
+            pct=measured[-1].get('device_pct')
+            if pct is not None and pct<99.:
+                warnings.append(f'device replay {pct:.2f}% of {measured[-1]["scope"]}; inspect fallback coverage')
+    return warnings

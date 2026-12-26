@@ -21,10 +21,10 @@ top-k/top-p sampler (output token throughput).
 | Qwen3.5-9B GPTQ INT4 | 2 | EAGLE3 | +5.70% | +8.28% | +10.32% | **+10.64%** |
 
 Across the full five-model Qwen matrix (TP1/TP2, plain/speculative,
-C=1/8/16/32), LightHead improved **74 of 80** measured conditions,
-with a geometric mean speedup of **5.12%**. Gains are smaller for
-larger models and not universal: Qwen4 TP2 MTP regressed at low
-concurrency. These are single-repeat measurements, not confidence
+C=1/8/16/32), LightHead improved **76 of 80** measured conditions,
+with a geometric mean speedup of **5.56%**. Gains are smaller for
+larger models and not universal. Qwen4 TP2 MTP was remeasured after
+correcting device-route qualification. These are single-repeat measurements, not confidence
 intervals. The target uses stochastic sampling (temperature 0.6,
 top-k 20, top-p 0.95); drafts are greedy.
 

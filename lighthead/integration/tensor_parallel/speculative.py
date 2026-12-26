@@ -151,3 +151,15 @@ def record_bf16_mtp_route(counts,rows,device,rank):
         print(f'[LightHead] TP2 BF16 MTP coverage M={rows} route={route} '
               f'device_steps={counts.get("bf16_mtp_device_steps",0)}/{counts["bf16_mtp_steps"]} '
               f'device_rows={counts.get("bf16_mtp_device_rows",0)}/{counts["bf16_mtp_rows"]}',flush=True)
+
+def record_spec_device_route(counts,rows,device,rank):
+    # Replicated host scheduling geometry, no device readback. A non-device
+    # step may use an accelerated host route, so do not label it Stock.
+    if rank!=0:return
+    for name,value in (('spec_all_steps',1),('spec_all_rows',rows),
+                       ('spec_all_device_steps',int(device)),('spec_all_device_rows',rows if device else 0)):
+        counts[name]=counts.get(name,0)+value
+    step=counts['spec_all_steps']
+    if step==1 or step%128==0:
+        print(f'[LightHead] TP2 spec all coverage device_steps={counts["spec_all_device_steps"]}/{step} '
+              f'device_rows={counts["spec_all_device_rows"]}/{counts["spec_all_rows"]}',flush=True)

@@ -8,6 +8,33 @@ except ImportError:
 
 @unittest.skipUnless(torch is not None and torch.cuda.is_available(),'CUDA required')
 class DraftPacketsGPU(unittest.TestCase):
+    def test_tp1_physical_padding_never_wins(self):
+        from .speculative_draft import DraftNative
+        from lighthead.integration.vllm.mapped_draft import LocalMappedDraft
+        # Match the real checkpoint: 50000 mapped tokens, 48 physical pad
+        # rows. Padding deliberately has higher scores than every real row.
+        dev='cuda';n=50000;physical=50048;m=3
+        targets=torch.arange(1,n+1,device=dev,dtype=torch.int32).flip(0).contiguous()
+        x=torch.zeros((m,2),device=dev,dtype=torch.float16)
+        raw=torch.full((m,physical),-2.,device=dev,dtype=torch.float16)
+        raw[:,n:]=100.
+        raw[0,0]=3.;raw[0,n-1]=3.
+        raw[1,:n]=torch.nan
+        raw[2,4]=torch.inf;raw[2,8]=torch.inf
+        packet=torch.full((m,),-1,device=dev,dtype=torch.int64)
+        def stock(z):return raw[:len(z),:n]
+        native={m:DraftNative(x,packet,targets,stock,conditional=False)}
+        projection=LocalMappedDraft(x,packet,{}, {},native)
+        def ref():
+            logits=raw.new_full((m,n+1),-torch.inf)
+            logits[:,targets.long()]=raw[:,:n]
+            return logits.masked_fill(logits.isnan(),-torch.inf).argmax(dim=1)
+        for _ in range(2):
+            self.assertTrue(torch.equal(projection.project(x,force=True),ref()))
+            raw[:,n:]*=-1
+            raw[0,0]-=1
+        native[m].graph.reset()
+
     def test_native_ties_nans_and_conditional_graph(self):
         from .draft_kernels import dense_winners,merge_packets
         from lighthead.integration.graph_runtime.conditional import capture_if

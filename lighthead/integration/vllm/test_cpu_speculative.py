@@ -34,6 +34,24 @@ class Flags(list):
 
 
 class SpeculativeTests(unittest.TestCase):
+    def test_mapped_draft_padding_contract(self):
+        from lighthead.integration.vllm.mapped_draft import mapped_draft_layout_issue
+        physical=50048;logical=50000;hidden=2560
+        lm=NS(weight=NS(shape=(physical,hidden)),tp_size=1,
+              num_added_embeddings=0,org_vocab_size_padded=physical,
+              num_embeddings_per_partition=physical,
+              shard_indices=NS(org_vocab_start_index=0,org_vocab_end_index=logical,
+                               num_org_vocab_padding=physical-logical))
+        self.assertIsNone(mapped_draft_layout_issue(lm,logical,hidden))
+        for name,value in (('org_vocab_start_index',1),('org_vocab_end_index',logical+1),
+                           ('num_org_vocab_padding',0)):
+            with patch.object(lm.shard_indices,name,value):
+                self.assertIsNotNone(mapped_draft_layout_issue(lm,logical,hidden))
+        with patch.object(lm,'num_added_embeddings',1):
+            self.assertIsNotNone(mapped_draft_layout_issue(lm,logical,hidden))
+        with patch.object(lm.weight,'shape',(logical-1,hidden)):
+            self.assertIsNotNone(mapped_draft_layout_issue(lm,logical,hidden))
+
     def test_mtp_target_opt_in_requires_one_hot_native_contract(self):
         from lighthead.integration.vllm.speculative import experimental_mtp_target,target_configuration_issue
         class Reject:pass

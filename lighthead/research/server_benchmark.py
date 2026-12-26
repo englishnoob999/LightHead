@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 from lighthead.utils.common import csvwrite, read, sha, write
-from .route_coverage import report as route_coverage_report
+from .route_coverage import report as route_coverage_report, warnings_for_run
 
 MODES = ("stock", "lighthead")
 CANDIDATE_GRAPHS = (1,2,3,4,5,6,7,8,16,24,32,40,48,56,64)
@@ -959,6 +959,8 @@ def run(a):
                 if spec_enabled(a):
                     spec_evidence=speculative_evidence(log,a.tp)
                     shapes=spec_evidence["target_shapes"]
+                    if a.draft_model and not spec_evidence["draft_shapes"]:
+                        print("[serving] WARNING: EAGLE3 draft did not qualify; this run uses Native draft",flush=True)
                 else:shapes=ready_shapes(log,a.tp)
                 if not shapes and not (spec_evidence and spec_evidence["draft_shapes"]):
                     print("[serving] WARNING: no LightHead ready shapes found; check server.log",flush=True)
@@ -976,6 +978,10 @@ def run(a):
             coverage=route_coverage_report((folder/"server.log").read_text(errors="replace"),a.tp,spec_enabled(a))
             write(root/"route_coverage.json",coverage)
             manifest["route_coverage"]=coverage
+            route_warnings=warnings_for_run(coverage,spec_evidence,draft_requested=bool(a.draft_model),
+                device_requested=bool(a.tp2_device_fallback or a.tp2_spec_device_fallback))
+            manifest["route_warnings"]=route_warnings
+            for warning in route_warnings:print("[serving] WARNING: "+warning,flush=True)
         if mode=="lighthead" and a.tp2_device_fallback:
             device_evidence=device_fallback_evidence((folder/"server.log").read_text(errors="replace"))
             manifest["device_fallback_evidence"]=device_evidence

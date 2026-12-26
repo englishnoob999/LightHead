@@ -47,3 +47,17 @@ class CoverageTests(unittest.TestCase):
         self.assertAlmostEqual(target['compact_pct'],100*850/900)
         self.assertEqual(draft['replay_shapes'],{'native_compact':[32]})
         self.assertIsNone(draft['compact_pct'])
+
+
+class RouteWarningTests(unittest.TestCase):
+    def test_use_full_denominator_and_warn_missing_draft(self):
+        from .route_coverage import report,warnings_for_run
+        log = ("[LightHead] TP2 spec device fallback replay M=3 Q=3; no CPU decision readback steps=99/100 rows=999/1000\n"
+               "[LightHead] TP2 BF16 MTP coverage M=64 route=stock device_steps=99/100 device_rows=999/1500\n")
+        data=report(log,2,True)
+        self.assertEqual(next(r for r in data if r['scope']=='all_verification_host_rows')['device_pct'],66.6)
+        warnings=warnings_for_run(data,{'target_replay':True,'draft_replay':False},draft_requested=True,device_requested=True)
+        self.assertTrue(any('66.60%' in w for w in warnings))
+        self.assertTrue(any('draft acceleration not observed' in w for w in warnings))
+        data=report("[LightHead] TP1 speculative draft mapped stats steps=128 rows=512 bypass=2",1,True)
+        self.assertEqual(data[1]['host_replay_rows'],512)

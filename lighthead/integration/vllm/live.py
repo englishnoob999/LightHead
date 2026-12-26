@@ -219,6 +219,13 @@ def install(runtime_config):
             if profile:raise ValueError('TP1 profiling does not support speculative sampling')
             if dynamic and spec is not None:
                 prepare_speculative(self, spec)
+                meta=plugin.LOADED['lighthead_runtime']
+                target=meta.get('speculative_target_sampling_shapes',meta.get('speculative_target_shapes',[]))
+                draft=meta.get('speculative_draft_shapes',[])
+                missing=meta.get('speculative_target_sampling_missing_shapes',meta.get('speculative_target_missing_shapes',[]))
+                draft_requested=draft_enabled(spec)
+                degraded=not target or bool(missing) or (draft_requested and (not draft or bool(meta.get('speculative_draft_missing_shapes'))))
+                print(f'[LightHead] {"WARNING: degraded" if degraded else "ready"} speculative startup summary TP1: target={target} missing={missing}; draft={draft if draft_requested else "Native by design"} missing={meta.get("speculative_draft_missing_shapes",[])}; rejections={ {k:v for k,v in meta.items() if k.endswith("_rejection")} }',flush=True)
             return out
         if (model_state_ok(self.model_state,self.model_config.hf_config,performance=relaxed) and type(self.sampler) is mod.Sampler
                 and (dynamic or getattr(self, 'batch_sharder', None) is None)):
@@ -323,11 +330,28 @@ def install(runtime_config):
         draft_direct=speculative_greedy_mode('draft',compatible=compatible and mode=='speed',
             fp16=getattr(getattr(getattr(model,'lm_head',None),'weight',None),'dtype',None)==torch.float16,mapped_draft=eagle)=='direct'
         draft_seed_count=speculative_draft_seed_count(cfg['seed_count'],direct=draft_direct)
-        projection = prepare(
-            runner, dict(cfg, batch_sizes=draft_shapes,seed_count=draft_seed_count), model,
-            drafter.draft_model_config, stock_projection, False, role='draft',
-            draft_targets=targets, stock_draft_tokens=stock_draft_tokens,
-        )
+        draft_cfg=dict(cfg,batch_sizes=draft_shapes,seed_count=draft_seed_count)
+        padded_mapped=eagle and (draft_vocab%128!=0 or model.lm_head.weight.shape[0]!=draft_vocab)
+        if padded_mapped:
+            from .mapped_draft import prepare_mapped_draft
+            try:
+                projection=prepare_mapped_draft(runner,draft_cfg,model,drafter.draft_model_config,
+                    stock_projection,stock_draft_tokens,targets,compatible=compatible)
+            except (ValueError,RuntimeError) as exc:
+                spec_reject('draft',str(exc));return
+            meta=plugin.LOADED['lighthead_runtime']
+            meta['speculative_draft_shapes']=sorted(projection.native)
+            meta['speculative_draft_dispatch_m']={str(m):q for m,q in projection.dispatch.items()}
+            meta['speculative_draft_missing_shapes']=sorted(set(range(1,max(draft_shapes)+1))-set(projection.native))
+            meta['speculative_draft_native_compact_shapes']=sorted(set(projection.native)-set(projection.dispatch))
+            meta['ready']=True
+            flush()
+        else:
+            projection = prepare(
+                runner, draft_cfg, model,
+                drafter.draft_model_config, stock_projection, False, role='draft',
+                draft_targets=targets, stock_draft_tokens=stock_draft_tokens,
+            )
         if projection is None:
             spec_reject('draft',plugin.LOADED['lighthead_runtime'].get('startup_rejection','Native qualification did not produce a draft path'));return
         if projection is not None:
@@ -353,7 +377,7 @@ def install(runtime_config):
                 if (projection.in_sample.get() and draft_logits is None
                         and drafter.acceptance_estimator is None):
                     probe=None
-                    if spec_profiler is not None:
+                    if spec_profiler is not None and getattr(projection,'profile_compatible',True):
                         rows=hidden_states.shape[0]
                         capture=projection.paths.get(projection.dispatch.get(rows))
                         probe=spec_profiler.maybe('draft',rows,capture)

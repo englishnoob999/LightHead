@@ -28,15 +28,19 @@ All five checkpoints are listed by their actual model identifier.
 | Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 1 | Plain | 116.04 → **124.22** (+7.05%) | 491.51 → **506.36** (+3.02%) | 697.27 → **703.19** (+0.85%) | 929.99 → **925.04** (-0.53%) |
 | Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 1 | MTP (2 tokens, Native draft) | 164.91 → **170.57** (+3.43%) | 701.08 → **709.76** (+1.24%) | 866.58 → **853.30** (-1.53%) | 869.43 → **860.48** (-1.03%) |
 | Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 2 | Plain | 147.27 → **151.48** (+2.86%) | 637.75 → **651.18** (+2.11%) | 885.58 → **921.67** (+4.08%) | 1148.50 → **1155.99** (+0.65%) |
-| Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 2 | MTP (2 tokens, Native draft) | 158.77 → **146.70** (-7.60%) | 874.54 → **748.39** (-14.42%) | 1276.93 → **1295.32** (+1.44%) | 1467.58 → **1479.76** (+0.83%) |
+| Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 2 | MTP (2 tokens, Native draft) | 158.77 → **166.59** (+4.93%) | 874.54 → **888.11** (+1.55%) | 1276.93 → **1311.84** (+2.73%) | 1467.58 → **1515.15** (+3.24%) |
 
-Across 80 measurements, LightHead improved **74/80**, with a geometric
-mean throughput gain of **5.12%**. Plain: 39/40, +7.03%; speculative:
-35/40, +3.25%. Comparing all eight configurations at each model and
-concurrency, LightHead was fastest in 19/20 cases.
+Across 80 measurements, LightHead improved **76/80**, with a geometric
+mean throughput gain of **5.56%**. Plain: 39/40, +7.03%; speculative:
+37/40, +4.11%. Comparing all eight configurations at each model and
+concurrency, LightHead was fastest in 20/20 cases.
 
 The strongest gains are in small and mid-sized models, especially
-ordinary Qwen3.5-4B/9B. Qwen4 TP2 MTP regresses at C1/C8.
+ordinary Qwen3.5-4B/9B. Qwen4 TP2 MTP was remeasured on
+commit `94b0a96` after correcting invalid device-route qualification.
+It reuses the original Stock measurements and now improves all four C.
+The other 19 rows remain from the original matrix. The rerun is
+throughput-only; no new same-state audit is claimed.
 All results use one timed repetition per condition, so small gains and
 losses may be measurement noise.
 
@@ -116,7 +120,7 @@ Qwen preset is now also selected automatically in normal `USE_LIGHTHEAD=1`
 serving. Explicit benchmark flags retain their original on/off semantics
 for ablation. Actual startup qualification can still reject an optional
 route safely. Qwen4 MTP's device path is enabled by default for compatibility
-with this preset, not because it wins every concurrency.
+with this preset; supported shapes still require Native qualification.
 
 ## Reproduce
 

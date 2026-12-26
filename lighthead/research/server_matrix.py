@@ -292,7 +292,7 @@ def mtp_audit_status(root,entry,path):
 
 
 def report(root, manifest, a):
-    rows=[]
+    rows=[];route_warnings=[]
     head="| Model | TP | Decoding | Status | Stock sampler | "+" | ".join(f"C{c}" for c in a.concurrency)+" |"
     lines=[head,"|---|---:|---|---|---|"+"---:|"*len(a.concurrency)]
     for case in cases(a):
@@ -301,6 +301,12 @@ def report(root, manifest, a):
         result=read_completed(root/path,case,a) if path else None
         if result:
             child, rr=result
+            from .route_coverage import warnings_for_run
+            warnings=child.get("route_warnings")
+            if warnings is None:
+                warnings=warnings_for_run(child.get("route_coverage",[]),child.get("speculative_evidence"),
+                    draft_requested=bool(case.draft),device_requested=case.tp==2 and bool(child.get("device_fallback_evidence") or child.get("spec_device_evidence")))
+            route_warnings.extend(f"- {case.key}: {warning}" for warning in warnings)
             by_c={int(r["c"]):r for r in rr}
             labels={r["stock_sampler"] for r in rr}
             sampler=next(iter(labels)) if len(labels)==1 else "mixed"
@@ -311,8 +317,7 @@ def report(root, manifest, a):
                 r=by_c[c]
                 s,l=float(r["stock_tok_s"]),float(r["lighthead_tok_s"])
                 mark="\\*" if r["stock_sampler"]=="stock_unverified" else ""
-                if status not in (("target_replay_only",) if case.mtp else ("target_replay_only","target_and_draft_replay") if case.tp==2 and case.draft else
-                                  ("target_and_draft_replay",) if case.draft else ("qualified",)):
+                if status not in (("target_replay_only",) if case.mtp else ("target_and_draft_replay",) if case.draft else ("qualified",)):
                     mark+="†"
                 cells.append(f"{s:.2f} → **{l:.2f}** ({100*(l/s-1):+.2f}%){mark}")
                 rows.append(dict(case=case.key,run_path=path,git_revision=child.get("git_revision"),same_state_audit=audit_status,**r))
@@ -337,6 +342,7 @@ def report(root, manifest, a):
               "TP2 EAGLE3 requests Native compact greedy draft and stochastic target acceleration. The status reports observed replay."]
     if a.final_qwen:lines.append("Final preset: FP16 plain TP1 radix; plain TP2 Triton dense Top-k; Qwen4 TP2 BF16 Stock precision and explicit Lt (plain). Spec uses established device replay; no unmeasured speculative Top-k or tile-max changes. 4B EAGLE3 draft is a candidate, not previously GPU-qualified. Completed cases may have different git revisions after resume; see CSV.")
     if any(c.mtp for c in cases(a)):lines.append("MTP measures Stock first. A separate same-state audit is required by default; explicitly skipped audits provide throughput-only evidence, not exactness. Stock-only rows are not qualified comparisons.")
+    if route_warnings:lines += ["","## Route warnings",*route_warnings]
     if rows:csvwrite(root/"matrix_summary.csv",rows)
     (root/"matrix_summary.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
     return lines
