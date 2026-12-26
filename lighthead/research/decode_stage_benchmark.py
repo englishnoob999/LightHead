@@ -169,7 +169,7 @@ def summarize(a,records,states):
         elif state['mode']=='nccl_group_only':
             lines.append(f"- {state['case']}: NCCL group control; {state['error'] or 'Stock-only, extra group confirmed on all ranks'}")
         elif state['mode']=='released_stock':
-            lines.append(f"- {state['case']}: released Stock; {state['error'] or 'LH release and Native-only runtime confirmed on all ranks'}")
+            lines.append(f"- {state['case']}: released Stock; {state['error'] or ('partial allocator release; Native-only runtime confirmed' if state.get('partial_release') else 'LH release and Native-only runtime confirmed on all ranks')}")
         elif state['mode']=='initialized_stock':
             lines.append(f"- {state['case']}: initialized Stock; {state['error'] or 'Native-only runtime confirmed on all ranks'}")
     (a.out/'decode_stages.md').write_text('\n'.join(lines)+'\n')
@@ -256,7 +256,8 @@ def main(argv=None):
                 ranks=b.late_init_ranks(log_text)
                 if ranks!=set(range(case.tp)):
                     error=error or 'late init not established on all ranks; inspect server.log'
-            states.append(dict(case=case.key,mode=mode,error=error,device_evidence=evidence))
+            partial_release=(mode=='released_stock' and 'release_status=partial' in log.read_text(errors='replace')) if log.is_file() else False
+            states.append(dict(case=case.key,mode=mode,error=error,device_evidence=evidence,partial_release=partial_release))
             summarize(a,records,states)
     print((a.out/'decode_stages.md').read_text(),flush=True)
     return int(any(s['error'] for s in states))

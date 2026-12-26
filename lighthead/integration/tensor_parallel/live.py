@@ -683,12 +683,19 @@ def install(runtime_config):
             return result
         return initialize_loaded(self,result)
     def initialize_after_capture(self):
-        base=torch.cuda.memory_allocated(self.device) if release_initialized else 0
-        initialize_loaded(self,None)
-        if release_initialized:
-            from .late_init import release_initialized_head
-            return release_initialized_head(state,torch,self.device,base)
-        return tuple(state.get('device_fallbacks',{}))
+        if not release_initialized:
+            initialize_loaded(self,None)
+            return tuple(state.get('device_fallbacks',{}))
+        from .late_init import release_initialized_head
+        from . import memory_audit
+        base=torch.cuda.memory_allocated(self.device)
+        baseline=memory_audit.begin(torch,self.device)
+        try:
+            initialize_loaded(self,None)
+            shapes=release_initialized_head(state,torch,self.device,base)
+            memory_audit.finish(torch,self.device,baseline,os.environ['LIGHTHEAD_DECODE_PROFILE_DIR'],state['rank'])
+            return shapes
+        finally:memory_audit.stop(torch,self.device)
     @functools.wraps(old_execute)
     def execute(self,*a,**kw):
         if startup_diag is not None and self is state['runner']:

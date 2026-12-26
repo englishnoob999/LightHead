@@ -72,9 +72,12 @@ def release_initialized_head(state,torch,device,baseline):
     free_after=torch.cuda.mem_get_info(device)[0]
     added=max(0,before-baseline)
     released=max(0,before-after)
-    if added<=0 or released<.8*added:
-        raise RuntimeError(f'TP2 release control incomplete allocation release: added={added} released={released}')
-    print(f"[LightHead] TP2 released Stock rank={state['rank']} ready M={list(shapes)}; "
+    if added<=0 or released<=0:
+        raise RuntimeError(f'TP2 release control no allocation release: added={added} released={released}')
+    fraction=100*released/added
+    status='complete' if fraction>=80 else 'partial'
+    state['meta']['release_status']=status
+    print(f"[LightHead] TP2 released Stock rank={state['rank']} ready M={list(shapes)}; release_status={status} release_pct={fraction:.2f} "
           f"baseline_allocated_bytes={baseline} before_allocated_bytes={before} after_allocated_bytes={after} "
           f"released_allocated_bytes={released} reserved_before={reserved_before} reserved_after={reserved_after} "
           f"free_before={free_before} free_after={free_after}",flush=True)

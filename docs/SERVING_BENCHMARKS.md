@@ -423,8 +423,9 @@ nonzero retained graph counts; it is a Stock-only diagnostic.
 `--release-initialized-stock` combines late initialization with the
 initialized-Stock control, but after qualification drops LightHead-owned
 head tensors, captures, samplers and workspaces, retains the CPU policy and
-dedicated NCCL group, and collects unused allocator memory. It verifies that
-at least 80% of the added Torch-allocated bytes were released and logs
-allocated/reserved/free memory before and after. The original model graph
+dedicated NCCL group, and collects unused allocator memory. It labels releases below 80% as partial (not full resource release) and logs
+allocated/reserved/free memory before and after. The diagnostic also records
+state-only allocator stack traces during head initialization and reports
+remaining new active allocation groups in per-rank JSON. The original model graph
 and sampler are kept, and accelerated dispatch is never enabled. This is a
 resource-lifetime diagnostic, not a production operating mode.

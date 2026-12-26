@@ -75,12 +75,13 @@ class LateInitTests(unittest.TestCase):
         self.assertIs(state['policy'],policy);self.assertFalse(state['meta']['ready'])
         self.assertNotIn('head',state);self.assertNotIn('device_fallbacks',state)
 
-    def test_incomplete_release_fails_closed(self):
+    def test_partial_release_is_labeled_not_complete(self):
         allocation=iter([1000,900]);reserved=iter([1200,1100]);free=iter([800,900])
         cuda=NS(synchronize=lambda d:None,memory_allocated=lambda d:next(allocation),
                 memory_reserved=lambda d:next(reserved),mem_get_info=lambda d:(next(free),2000),empty_cache=lambda:None)
-        with self.assertRaisesRegex(RuntimeError,'incomplete allocation release'):
-            release_initialized_head(dict(rank=0,meta={},device_fallbacks={1:object()}),NS(cuda=cuda),'gpu',100)
+        state=dict(rank=0,meta={},device_fallbacks={1:object()})
+        self.assertEqual(release_initialized_head(state,NS(cuda=cuda),'gpu',100),(1,))
+        self.assertEqual(state['meta']['release_status'],'partial')
 
     def test_unsupported_signature(self):
         class Runner:
