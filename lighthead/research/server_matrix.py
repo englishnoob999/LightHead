@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 
 from lighthead.utils.common import csvwrite, read, sha, write
 
+QWEN35_4B = "lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128"
+DRAFT_4B = "yuyijiong/Qwen3.5-4B-Eagle3"
 QWEN35 = "InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128"
 DRAFT = "BLR2/Eagle3-Qwen3.5-9B"
 QWEN36 = "QuantTrio/Qwen3.6-35B-A3B-AWQ"
@@ -72,7 +74,23 @@ def cases(a=None):
         Case("gemma4_26b_plain_tp2", GEMMA, 2, "bfloat16", 7, 8, .9),
     ]
     if a is not None:
-        if getattr(a,"modern_qwen",False):
+        if getattr(a,"final_qwen",False):
+            if a.modern_qwen or a.include_gemma_e4b:
+                raise ValueError("--final-qwen is a separate five-model matrix")
+            draft36=str((a.qwen36_draft or REPO/"drafts/qwen36_eagle3_vllm").resolve())
+            result=[]
+            for name,model,kvs,utils,dtype,bits,draft,mtp in (
+                ("qwen35_4b",QWEN35_4B,(4,4),(.9,.9),"half",5,a.qwen35_4b_draft,False),
+                ("qwen35_9b",QWEN35,(8,8),(.9,.9),"half",5,DRAFT,False),
+                ("qwen36_35b",QWEN36,(8,4),(.9,.6),"half",5,draft36,False),
+                ("qwen38_27b",QWEN38,(8,4),(.9,.6),"half",5,None,True),
+                ("qwen4_35b",a.qwen4_model,(4,4),(.9,.9),"bfloat16",7,None,True)):
+                for tp in (1,2):
+                    opts=(model,tp,dtype,bits,kvs[tp-1],utils[tp-1])
+                    result.append(Case(f"{name}_plain_tp{tp}",*opts))
+                    result.append(Case(f"{name}_{'mtp' if mtp else 'spec'}_tp{tp}",*opts,
+                        draft=draft,mtp=mtp,mtp_index_share=name=="qwen4_35b"))
+        elif getattr(a,"modern_qwen",False):
             result=[]
             for name,model,kvs,utils in (
                 ("qwen38_27b",QWEN38,(8,4),(.9,.6)),
@@ -84,7 +102,7 @@ def cases(a=None):
                     result.append(Case(f"{name}_mtp_tp{tp}",*opts,mtp=True,mtp_index_share=name=="qwen4_35b"))
             if getattr(a,"qwen36_draft",None) or getattr(a,"include_gemma_e4b",False):
                 raise ValueError("--modern-qwen is a separate eight-pair matrix")
-        if getattr(a,"qwen36_draft",None):
+        if getattr(a,"qwen36_draft",None) and not a.final_qwen:
             draft=str(a.qwen36_draft.resolve())
             result.extend([
                 Case("qwen36_35b_spec_tp1", QWEN36, 1, "half", 5, 8, .9, draft),
@@ -107,6 +125,8 @@ def cases(a=None):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, default=Path("runs/server_night"))
+    p.add_argument("--final-qwen",action="store_true",help="Five-model Qwen matrix TP1/2 Plain and Spec; resumable separate Stock arms")
+    p.add_argument("--qwen35-4b-draft",default=DRAFT_4B,help="4B EAGLE3 candidate checkpoint (not yet GPU-qualified)")
     p.add_argument("--modern-qwen",action="store_true",help="Only Qwen3.8-27B and Qwen4-35B; plain and native MTP, TP1/TP2; require same-state MTP audit")
     p.add_argument("--qwen4-model",default=QWEN4,help="Override Qwen4 checkpoint in the modern matrix (must include native MTP)")
     p.add_argument("--skip-mtp-shadow",action="store_true",help="Throughput-only MTP comparison: skip the separate same-state audit, retain startup qualification and target replay checks")
@@ -146,7 +166,26 @@ def validate(a):
         raise ValueError("positive finite timeouts required")
 
 
-def command(a, case, out):
+def final_flags(case):
+    flags=[]
+    if case.tp==2:
+        if case.decoding=="plain":
+            flags+=["--tp2-device-fallback","--tp2-dense-topk-triton"]
+            if case.dtype=="bfloat16":
+                flags+=["--bf16-stock-precision","--tp2-explicit-dense-lt"]
+        else:
+            flags+=["--tp2-spec-device-fallback"]
+            if case.dtype=="bfloat16":flags+=["--bf16-stock-precision"]
+    elif case.decoding=="plain" and case.dtype=="half":
+        flags+=["--tp1-radix-cutoff"]
+    return flags
+
+
+def separate_stock(a,case):
+    return case.mtp or a.final_qwen
+
+
+def command(a, case, out, *, stock_only=False):
     dev = a.devices.split(",")
     cmd = [sys.executable, str(REPO/"scripts/benchmark_serving.py"),
            "--model", case.model, "--devices", ",".join(dev[:case.tp]),
@@ -171,6 +210,8 @@ def command(a, case, out):
             cmd += ["--tp2-spec-draft", "--tp2-spec-draft-mode", "native"]
     if a.skip_witness:
         cmd += ["--skip-witness"]
+    if getattr(a,"final_qwen",False) and not stock_only:cmd += final_flags(case)
+    if stock_only:cmd += ["--stock-only"]
     return cmd
 
 
@@ -198,6 +239,12 @@ def read_completed(out, case, a):
             or settings.get("mtp",False)!=case.mtp
             or settings.get("concurrency")!=a.concurrency or settings.get("repeats")!=a.repeats):
             return None
+        if a.final_qwen:
+            if not manifest.get("lighthead_qualified_shapes"):return None
+            if case.draft and not (manifest.get("speculative_evidence") or {}).get("target_replay"):return None
+            if case.tp==2:
+                evidence=manifest.get("spec_device_evidence" if case.decoding!="plain" else "device_fallback_evidence") or {}
+                if not evidence.get("replay"):return None
         if case.mtp:
             if not (manifest.get("speculative_evidence") or {}).get("target_replay"):
                 return None
@@ -290,7 +337,7 @@ def report(root, manifest, a):
                 by_c={int(r["c"]):r for r in rr}
                 labels={r["stock_sampler"] for r in rr}
                 sampler=next(iter(labels)) if len(labels)==1 else "mixed"
-                status="stock_only (BF16 MTP target unsupported)" if case.mtp_stock_only else "stock_only (MTP audit unresolved)"
+                status="stock_only (BF16 MTP target unsupported)" if case.mtp_stock_only else "stock_only (LightHead pending or failed)"
                 cell=" | ".join(f"{float(by_c[c]['stock_tok_s']):.2f} → —" for c in a.concurrency)
                 rows.extend(dict(case=case.key,run_path=stock_path,git_revision=child.get("git_revision"),same_state_audit="not_run",**r) for r in rr)
         decoding=f"MTP ({a.mtp_tokens} tokens, Native draft)" if case.mtp else "EAGLE3 (3 tokens)" if case.draft else "Plain"
@@ -298,6 +345,7 @@ def report(root, manifest, a):
     lines += ["","\\* Stock native Triton dispatch was not established for this concurrency.",
               "† LightHead qualification or expected replay evidence was not established. Inspect server logs.",
               "TP2 EAGLE3 requests Native compact greedy draft and stochastic target acceleration. The status reports observed replay."]
+    if a.final_qwen:lines.append("Final preset: FP16 plain TP1 radix; plain TP2 Triton dense Top-k; Qwen4 TP2 BF16 Stock precision and explicit Lt (plain). Spec uses established device replay; no unmeasured speculative Top-k or tile-max changes. 4B EAGLE3 draft is a candidate, not previously GPU-qualified. Completed cases may have different git revisions after resume; see CSV.")
     if any(c.mtp for c in cases(a)):lines.append("MTP measures Stock first. A separate same-state audit is required by default; explicitly skipped audits provide throughput-only evidence, not exactness. Stock-only rows are not qualified comparisons.")
     if rows:csvwrite(root/"matrix_summary.csv",rows)
     (root/"matrix_summary.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
@@ -311,6 +359,7 @@ def settings(a):
                 spec_sparse_union=a.spec_sparse_union,tp2_spec_draft_mode="native",fast_defaults_version=2,
                 cases=[c.manifest() for c in cases(a)])
     if any(c.mtp for c in cases(a)):result.update(mtp_tokens=a.mtp_tokens,mtp_shadow_required=True)
+    if a.final_qwen:result.update(final_qwen=True,final_flags={c.key:final_flags(c) for c in cases(a)})
     return result
 
 
@@ -320,16 +369,16 @@ def execute(a, *, runner=subprocess.run):
     if a.dry_run:
         for case in cases(a):
             path=root/case.key/"attempt-001"
-            if case.mtp:
+            if separate_stock(a,case):
                 stock_path=path.with_name(path.name+"-stock")
-                print(shlex.join(command(a,case,stock_path)+["--stock-only"]))
+                print(shlex.join(command(a,case,stock_path,stock_only=True)))
                 if not case.mtp_stock_only:
-                    if not a.skip_mtp_shadow:print(shlex.join(mtp_shadow_command(a,case,path)))
+                    if case.mtp and not a.skip_mtp_shadow:print(shlex.join(mtp_shadow_command(a,case,path)))
                     print(shlex.join(command(a,case,path)+["--reuse-stock",str(stock_path)]))
             else:print(shlex.join(command(a,case,path)))
         return 0
     for case in cases(a):
-        if case.model==QWEN36 and case.draft and not (Path(case.draft)/"config.json").is_file():
+        if not a.final_qwen and case.model==QWEN36 and case.draft and not (Path(case.draft)/"config.json").is_file():
             raise ValueError(f"converted Qwen3.6 EAGLE3 checkpoint missing config.json: {case.draft}")
     if not a.input_dataset.is_file():
         raise ValueError(f"dataset missing: {a.input_dataset}; run scripts/prepare_bench.py")
@@ -405,11 +454,12 @@ def run_locked(a,root,runner):
             try:
                 with log.open("w",encoding="utf-8") as f:
                     can_measure=True
-                    if case.mtp:
+                    if separate_stock(a,case):
                         if not entry.get("stock_path"):
                             stock_path=path.with_name(path.name+"-stock")
-                            stock_cmd=command(a,case,stock_path)+["--stock-only"]
+                            stock_cmd=command(a,case,stock_path,stock_only=True)
                             attempt["stock_path"]=str(stock_path.relative_to(root))
+                            write(mp,manifest)  # recover Stock after interrupted controller
                             f.write(shlex.join(stock_cmd)+"\n");f.flush()
                             stock_result=runner(stock_cmd,stdout=f,stderr=subprocess.STDOUT,cwd=REPO,
                                                 env={**os.environ,"PYTHONUNBUFFERED":"1"})
@@ -418,10 +468,10 @@ def run_locked(a,root,runner):
                                 entry["stock_path"]=attempt["stock_path"]
                                 write(mp,manifest);report(root,manifest,a)
                         can_measure=bool(entry.get("stock_path")) and not case.mtp_stock_only
-                        if can_measure and a.skip_mtp_shadow:
+                        if can_measure and case.mtp and a.skip_mtp_shadow:
                             attempt["shadow_skipped"]=True
                             f.write("MTP shadow explicitly skipped; throughput only.\n")
-                        elif can_measure:
+                        elif can_measure and case.mtp:
                             shadow_cmd=mtp_shadow_command(a,case,path)
                             attempt["shadow_command"]=shadow_cmd
                             attempt["shadow_path"]=str(path.with_name(path.name+"-shadow").relative_to(root))
@@ -437,7 +487,7 @@ def run_locked(a,root,runner):
                             f.write("BF16 MTP target unsupported; Stock only.\n" if case.mtp_stock_only else "MTP Stock or shadow failed; skipping LightHead timing.\n")
                             attempt["returncode"]=1
                     if can_measure:
-                        if case.mtp and entry.get("stock_path"):
+                        if separate_stock(a,case) and entry.get("stock_path"):
                             cmd += ["--reuse-stock",str(root/entry["stock_path"])]
                         f.write(shlex.join(cmd)+"\n");f.flush()
                         result=runner(cmd,stdout=f,stderr=subprocess.STDOUT,cwd=REPO,

@@ -151,6 +151,54 @@ class ServerMatrixTests(unittest.TestCase):
                 self.assertEqual(m.execute(a,runner=fake),0)
                 self.assertEqual(calls,[])
 
+    def test_final_qwen_commands_and_resume(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.final_qwen=True;a.skip_mtp_shadow=True
+            cs=m.cases(a)
+            self.assertEqual(len(cs),20)
+            self.assertEqual(len({c.key for c in cs}),20)
+            for model in {c.model for c in cs}:
+                self.assertEqual({(c.tp,c.decoding=="plain") for c in cs if c.model==model},
+                                 {(1,True),(1,False),(2,True),(2,False)})
+            for c in cs:
+                for stock in (True,False):
+                    args=b.parser().parse_args(m.command(a,c,Path(d)/c.key,stock_only=stock)[2:])
+                    b.validate(args)
+                    self.assertEqual(args.stock_only,stock)
+                    self.assertEqual(args.tp1_radix_cutoff,not stock and c.tp==1 and c.decoding=="plain" and c.dtype=="half")
+                    self.assertEqual(args.tp2_dense_topk_triton,not stock and c.tp==2 and c.decoding=="plain")
+                    self.assertEqual(args.tp2_explicit_dense_lt,not stock and c.tp==2 and c.decoding=="plain" and c.dtype=="bfloat16")
+                    self.assertEqual(b.server_env(args,"stock",base={}),
+                        b.server_env(b.parser().parse_args(m.command(a,c,Path(d)/c.key,stock_only=not stock)[2:]),"stock",base={}))
+            # Fail after Stock completed, then simulate crash after second Stock
+            # completed but before the controller processed the result.
+            a.matrix_case=['qwen35_4b_plain_tp1','qwen35_9b_plain_tp2']
+            calls=[];fail=True;interrupt=True
+            def fake(cmd,**kwargs):
+                args=b.parser().parse_args(cmd[2:]);b.validate(args)
+                out=args.out;out.mkdir()
+                key=out.parent.name;calls.append((key,args.stock_only,bool(args.reuse_stock)))
+                if fail and not args.stock_only:
+                    return SimpleNamespace(returncode=1)
+                st={k:getattr(args,k) for k in ('model','tp','dtype','draft_model','mtp','concurrency','repeats','stock_only')}
+                write(out/'manifest.json',dict(complete=True,git_revision='revision',
+                    lighthead_qualified_shapes=[1],device_fallback_evidence={'replay':True},settings=st))
+                csvwrite(out/'summary.csv',[dict(model=args.model,tp=args.tp,c=c,decoding='plain',
+                    stock_repeats=args.repeats,lighthead_repeats=0 if args.stock_only else args.repeats,
+                    stock_tok_s=100,lighthead_tok_s=None if args.stock_only else 110,
+                    stock_sampler='native_triton_top_k_top_p',acceleration_status='stock_only' if args.stock_only else 'qualified') for c in args.concurrency])
+                if interrupt and key=='qwen35_9b_plain_tp2' and args.stock_only:raise KeyboardInterrupt()
+                return SimpleNamespace(returncode=0)
+            with patch.object(m.shutil,'which',return_value='/fake/vllm'):
+                with self.assertRaises(KeyboardInterrupt):m.execute(a,runner=fake)
+                self.assertEqual(len(calls),3)
+                fail=False;interrupt=False;calls.clear()
+                self.assertEqual(m.execute(a,runner=fake),0)
+                self.assertEqual(calls,[('qwen35_4b_plain_tp1',False,True),('qwen35_9b_plain_tp2',False,True)])
+                calls.clear()
+                self.assertEqual(m.execute(a,runner=fake),0)
+                self.assertEqual(calls,[])
+
     def test_continue_resume_and_summary(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)

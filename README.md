@@ -199,3 +199,44 @@ Generation time (reference only; normal vLLM + streaming; excludes load/warmup):
 
 See the [developer guide](docs/DEVELOPMENT.md) for Docker setup, benchmark
 commands, and diagnostics.
+
+### Resumable five-model Qwen serving matrix (L40S)
+
+Run the final preset from the installed checkout:
+
+```bash
+python scripts/benchmark_matrix.py --final-qwen --skip-mtp-shadow --repeats 1 --out runs/qwen_final
+```
+
+This schedules 20 Stock/LightHead pairs (40 timed arms): Qwen3.5-4B GPTQ,
+Qwen3.5-9B GPTQ, Qwen3.6-35B-A3B AWQ, Qwen3.8-27B INT4 and Qwen4-35B-A3B
+AWQ, each TP1/TP2 and Plain/Spec; concurrency 1/8/16/32, 128 prompts,
+256 output tokens, temperature 0.6, top-k 20, top-p 0.95.
+EAGLE3 uses three draft tokens for 4B/9B/35B-A3B; native MTP uses two
+for Qwen3.8 and Qwen4. The 35B EAGLE3 checkpoint is the previously converted
+`drafts/qwen36_eagle3_vllm` (override via `--qwen36-draft`).
+The new 4B EAGLE3 candidate `yuyijiong/Qwen3.5-4B-Eagle3` has not yet been
+qualified in vLLM; if needed, provide a compatible draft with
+`--qwen35-4b-draft` when starting a fresh matrix.
+
+The preset keeps INT5/FP16 for the Qwen3.x models, INT7/BF16 for Qwen4,
+ordinary FP16 TP1 radix cutoff, ordinary TP2 exact Triton dense Top-k
+and device-only replay, and Qwen4 TP2 Stock BF16 reduction permission
+plus explicit Lt for ordinary fallback. Spec uses the established device-only
+TP2 route and Native compact EAGLE3 draft; experimental speculative Top-k,
+tile-max, and fused restore remain off. Cross-model applicability of the
+new ordinary Top-k/cutoff options is being measured here, not assumed.
+
+Re-run exactly the same command (and output directory) after an interruption
+or code fix. Completed Stock arms and complete qualified pairs are reused;
+failed pairs receive new numbered attempts, and remaining cases continue.
+The manifest pins workload and preset flags, not the Git revision:
+`matrix_summary.csv` records each completed comparison's revision.
+Stock compatibility is checked again before reuse. A changed workload,
+checkpoint or preset requires a fresh output directory so unlike measurements
+are not mixed. Failed and interrupted attempts retain logs.
+Use `--dry-run` to see commands without loading models.
+The Markdown and CSV summaries are refreshed after each case.
+The command above intentionally skips the separate MTP same-state audit;
+these are throughput results, not new correctness proofs. A missing
+qualification or target replay is not accepted as a successful pair.
