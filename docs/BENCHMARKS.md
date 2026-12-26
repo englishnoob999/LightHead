@@ -89,11 +89,12 @@ See [same-state audits and route coverage](#earlier-same-state-audits).
 | Draft / rejection | greedy draft, standard stochastic target rejection |
 | Metric | successfully generated output tokens per second |
 
-For faster exploratory runs, `--num-prompts-c1 16` with either serving
-benchmark script changes only C1 to 16 timed requests in both arms
-(the published table above retains 128). With `--reuse-stock`, C1 is
-remeasured if its request count differs; unchanged Stock results are reused.
-Use a new matrix output directory when the workload changes.
+Both serving benchmark scripts now default to 16 timed requests at C1
+and 128 at the other concurrency levels. The published table above used
+128 at every C; pass `--num-prompts-c1 128` to reproduce it or resume an
+existing 128-request matrix. With `--reuse-stock`, C1 is remeasured if its
+request count differs; unchanged Stock results are reused. Use a new
+matrix output directory when the workload changes.
 
 Each pair has independent Stock and LightHead server lifetimes. Both arms
 receive identical client and serving settings; startup, graph capture,
@@ -139,7 +140,7 @@ python -m pip install -e . --no-deps
 python scripts/prepare_bench.py
 
 python scripts/benchmark_matrix.py \
-  --final-qwen --skip-mtp-shadow --repeats 1 \
+  --final-qwen --skip-mtp-shadow --repeats 1 --num-prompts-c1 128 \
   --out runs/qwen_final
 ```
 
@@ -153,7 +154,7 @@ To inspect the exact generated commands without loading models:
 
 ```bash
 python scripts/benchmark_matrix.py \
-  --final-qwen --skip-mtp-shadow --repeats 1 \
+  --final-qwen --skip-mtp-shadow --repeats 1 --num-prompts-c1 128 \
   --out runs/qwen_final --dry-run
 ```
 
@@ -175,7 +176,7 @@ python3 scripts/prepare_bench.py
 python3 scripts/benchmark_matrix.py \
   --final-qwen --tp1-only --devices 0 \
   --matrix-case qwen35_4b_plain_tp1 qwen35_9b_plain_tp1 \
-  --num-prompts-c1 16 --repeats 1 --out runs/qwen_gb10_plain
+  --repeats 1 --out runs/qwen_gb10_plain
 ```
 
 Omit `--matrix-case` to select all 10 TP1 pairs. The original per-case

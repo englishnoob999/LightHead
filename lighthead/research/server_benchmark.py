@@ -102,7 +102,7 @@ def parser():
                    help="Untimed ordinary TP2 dynamic serving same-state Native token comparison")
     p.add_argument("--tp2-spec-legacy", action="store_true", help="Ablate TP2 row-local head and compact verifier (use Native union/packet sampler)")
     p.add_argument("--num-prompts", type=int, default=128)
-    p.add_argument("--num-prompts-c1", type=int, help="Override the timed request count only at C=1 (both arms)")
+    p.add_argument("--num-prompts-c1", type=int, default=16, help="Timed request count at C=1 (default 16, both arms)")
     p.add_argument("--output-len", type=int, default=256)
     p.add_argument("--input-dataset", type=Path, default=Path("spec_bench.jsonl"))
     p.add_argument("--max-model-len", type=int, default=8192)

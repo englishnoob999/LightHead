@@ -16,7 +16,7 @@ class ServerMatrixTests(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
         return m.parser().parse_args(["--out",str(root/"runs"),"--input-dataset",str(dataset),
-                                      "--port",str(port),"--platform","L40S","--concurrency","1","8","16","32"])
+                                      "--port",str(port),"--platform","L40S","--concurrency","1","8","16","32","--num-prompts-c1","128"])
 
     def test_auto_platform_resolves_selected_devices_once(self):
         with tempfile.TemporaryDirectory() as d:
@@ -97,6 +97,21 @@ class ServerMatrixTests(unittest.TestCase):
             self.assertEqual(m.resume_settings(old,new,{}),new)
             old["devices"]="1,0"
             self.assertNotEqual(m.resume_settings(old,new,{}),new)
+
+    def test_default_c1_and_legacy_resume_counts(self):
+        self.assertEqual(m.parser().parse_args([]).num_prompts_c1,16)
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d)
+            old=m.settings(a)
+            self.assertNotIn("num_prompts_c1",old)
+            a.num_prompts_c1=16
+            new=m.settings(a)
+            self.assertNotEqual(m.resume_settings(old,new,{}),new)
+            self.assertFalse(m.same_c1_count(old,a))
+            a.num_prompts_c1=128
+            legacy=dict(old,num_prompts_c1=128)
+            self.assertEqual(m.resume_settings(legacy,m.settings(a),{}),m.settings(a))
+            self.assertTrue(m.same_c1_count(old,a))
 
     def test_short_c1_flag_is_part_of_matrix_workload(self):
         with tempfile.TemporaryDirectory() as d:

@@ -30,7 +30,12 @@ class ServerBenchmarkTests(unittest.TestCase):
     def args(self,d):
         p=Path(d)/'dataset.jsonl';p.write_text('{}\n')
         return b.parser().parse_args(['--model','example/model','--out',d+'/out',
-            '--input-dataset',str(p),'--concurrency','1','32','--repeats','3'])
+            '--input-dataset',str(p),'--concurrency','1','32','--repeats','3','--num-prompts-c1','128'])
+
+    def test_default_c1_request_count(self):
+        args=b.parser().parse_args(["--model","example/model","--out","runs/test"])
+        self.assertEqual(b.prompt_count(args,1),16)
+        self.assertEqual(b.prompt_count(args,8),128)
 
     def test_short_c1_reuses_only_unchanged_stock(self):
         import csv

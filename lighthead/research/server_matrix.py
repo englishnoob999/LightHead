@@ -149,7 +149,7 @@ def parser():
     p.add_argument("--concurrency", nargs="+", type=int, default=[1,8,16,32])
     p.add_argument("--repeats", type=int, default=1)
     p.add_argument("--num-prompts", type=int, default=128)
-    p.add_argument("--num-prompts-c1", type=int, help="Override timed request count only at C=1")
+    p.add_argument("--num-prompts-c1", type=int, default=16, help="Timed request count at C=1 (default 16)")
     p.add_argument("--output-len", type=int, default=256)
     p.add_argument("--warmups", type=int, default=8)
     p.add_argument("--input-dataset", type=Path, default=Path("spec_bench.jsonl"))
@@ -254,11 +254,21 @@ def mtp_shadow_command(a,case,path):
     trial=copy.copy(a)
     trial.repeats=1
     trial.num_prompts=min(a.num_prompts,max(64,max(a.concurrency)))
+    # Keep the separate correctness audit's prior sample budget.
+    trial.num_prompts_c1=trial.num_prompts
     return command(trial,case,path.with_name(path.name+"-shadow"))+["--spec-shadow"]
 
 
 def utcnow():
     return datetime.now(timezone.utc).isoformat()
+
+
+def same_c1_count(saved,a):
+    if 1 not in a.concurrency:return True
+    prior=saved.get("num_prompts_c1")
+    if prior is None:prior=saved.get("num_prompts",a.num_prompts)
+    requested=getattr(a,"num_prompts_c1",None)
+    return prior==(a.num_prompts if requested is None else requested)
 
 
 def read_completed(out, case, a):
@@ -273,7 +283,7 @@ def read_completed(out, case, a):
             or settings.get("platform","L40S")!=case_platform(a,case)
             or settings.get("mtp",False)!=case.mtp
             or settings.get("concurrency")!=a.concurrency or settings.get("repeats")!=a.repeats
-            or settings.get("num_prompts_c1")!=getattr(a,"num_prompts_c1",None)):
+            or not same_c1_count(settings,a)):
             return None
         if a.final_qwen:
             if not manifest.get("lighthead_qualified_shapes"):return None
@@ -308,8 +318,8 @@ def read_stock_only(out,case,a):
         child=read(out/"manifest.json");st=child["settings"]
         if not child.get("complete") or not st.get("stock_only"):return None
         if any(st.get(k)!=v for k,v in dict(model=case.model,tp=case.tp,dtype=case.dtype,
-                   mtp=case.mtp,concurrency=a.concurrency,repeats=a.repeats,
-                   num_prompts_c1=getattr(a,"num_prompts_c1",None)).items()):return None
+                   mtp=case.mtp,concurrency=a.concurrency,repeats=a.repeats).items()):return None
+        if not same_c1_count(st,a):return None
         if st.get("platform","L40S")!=case_platform(a,case):return None
         with (out/"summary.csv").open(newline="",encoding="utf-8") as f:
             rows=list(csv.DictReader(f))
@@ -390,7 +400,7 @@ def report(root, manifest, a):
               "TP2 EAGLE3 requests Native compact greedy draft and stochastic target acceleration. The status reports observed replay."]
     if a.final_qwen:lines.append("Final preset: FP16 plain TP1 radix; plain TP2 Triton dense Top-k; Qwen4 TP2 BF16 Stock precision and explicit Lt (plain). Spec uses established device replay; no unmeasured speculative Top-k or tile-max changes. 4B EAGLE3 draft is a candidate, not previously GPU-qualified. Completed cases may have different git revisions after resume; see CSV.")
     if any(c.mtp for c in cases(a)):lines.append("MTP measures Stock first. A separate same-state audit is required by default; explicitly skipped audits provide throughput-only evidence, not exactness. Stock-only rows are not qualified comparisons.")
-    if getattr(a,"num_prompts_c1",None) is not None:lines += ["",f"Timed requests: C1={a.num_prompts_c1}; other C={a.num_prompts} (both arms)."]
+    if 1 in a.concurrency and getattr(a,"num_prompts_c1",None) is not None:lines += ["",f"Timed requests: C1={a.num_prompts_c1}; other C={a.num_prompts} (both arms)."]
     if route_warnings:lines += ["","## Route warnings",*route_warnings]
     if rows:csvwrite(root/"matrix_summary.csv",rows)
     (root/"matrix_summary.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
@@ -404,7 +414,8 @@ def settings(a):
                 dataset_sha256=sha(a.input_dataset),skip_witness=a.skip_witness,
                 spec_sparse_union=a.spec_sparse_union,tp2_spec_draft_mode="native",fast_defaults_version=2,
                 cases=[c.manifest() for c in cases(a)])
-    if getattr(a,"num_prompts_c1",None) is not None:result["num_prompts_c1"]=a.num_prompts_c1
+    if 1 in a.concurrency and getattr(a,"num_prompts_c1",None) not in (None,a.num_prompts):
+        result["num_prompts_c1"]=a.num_prompts_c1
     by_case={c.key:case_platform(a,c) for c in cases(a)}
     if len(set(by_case.values()))>1:result["platform_by_case"]=by_case
     if any(c.mtp for c in cases(a)):result.update(mtp_tokens=a.mtp_tokens,mtp_shadow_required=True)
@@ -449,6 +460,10 @@ def resume_settings(old, spec, results):
     shorten an unused device suffix (0,1 -> 0) without changing its workload.
     """
     previous=dict(old)
+    # Old matrices stored no override (or None) for the original 128
+    # requests. Explicitly requesting the same base count is equivalent.
+    if 1 not in spec["concurrency"] or previous.get("num_prompts_c1") in (None,previous.get("num_prompts")):
+        previous.pop("num_prompts_c1",None)
     if "platform" not in previous:
         labels=set()
         for entry in results.values():
