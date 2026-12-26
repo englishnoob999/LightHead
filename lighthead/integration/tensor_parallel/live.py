@@ -90,7 +90,7 @@ def install(runtime_config):
     if release_initialized and not (initialized_stock and late_init):
         raise RuntimeError('TP2 release requires initialized Stock and late init diagnostics')
     startup_cut=os.getenv('LIGHTHEAD_TP2_STARTUP_CUT')
-    if startup_cut and (startup_cut not in ('metadata','native','warmup','captured','single_replay','single_replay_local','single_replay_no_if','single_replay_empty_if','single_replay_keep_tiled','single_replay_keep_dense','single_replay_keep_sampler','single_replay_side','bypass_replayed','forced_replayed','replayed','collective') or not initialized_stock or not late_init or release_initialized):
+    if startup_cut and (startup_cut not in ('metadata','native','warmup','captured','single_replay','single_replay_local','single_replay_no_if','single_replay_empty_if','single_replay_keep_tiled','single_replay_keep_dense','single_replay_keep_sampler','single_replay_keep_dense_gemm','single_replay_keep_dense_post','single_replay_keep_dense_no_topk','single_replay_side','bypass_replayed','forced_replayed','replayed','collective') or not initialized_stock or not late_init or release_initialized):
         raise RuntimeError('TP2 startup cut requires late initialized Stock diagnostic')
     serving_timing=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_PROFILE')=='1')
     serving_shadow=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_SHADOW')=='1')
@@ -605,11 +605,11 @@ def install(runtime_config):
             samplers[m]=sampler
             can_pad=pad_m and m>1 and m-1 not in paths
             collective=CollectiveHeadGraph(path,sampler,state['graph_group'],profile=profile,padding=can_pad,skip_padding_rows=skip_padding_rows and can_pad,capture=startup_cut!='warmup',
-                diagnostic_no_collectives=startup_cut in ('single_replay_local','single_replay_no_if','single_replay_empty_if','single_replay_keep_tiled','single_replay_keep_dense','single_replay_keep_sampler') and not paths,
-                diagnostic_conditional=({'single_replay_no_if':'omit','single_replay_empty_if':'empty','single_replay_keep_tiled':'keep_tiled','single_replay_keep_dense':'keep_dense','single_replay_keep_sampler':'keep_sampler'}.get(startup_cut,'real') if not paths else 'real'))
+                diagnostic_no_collectives=startup_cut in ('single_replay_local','single_replay_no_if','single_replay_empty_if','single_replay_keep_tiled','single_replay_keep_dense','single_replay_keep_sampler','single_replay_keep_dense_gemm','single_replay_keep_dense_post','single_replay_keep_dense_no_topk') and not paths,
+                diagnostic_conditional=({'single_replay_no_if':'omit','single_replay_empty_if':'empty','single_replay_keep_tiled':'keep_tiled','single_replay_keep_dense':'keep_dense','single_replay_keep_sampler':'keep_sampler','single_replay_keep_dense_gemm':'keep_dense_gemm','single_replay_keep_dense_post':'keep_dense_post','single_replay_keep_dense_no_topk':'keep_dense_no_topk'}.get(startup_cut,'real') if not paths else 'real'))
             # Partial replay controls are Stock-only; both ranks follow the
             # same qualified shape order and retain all captured graphs.
-            if startup_cut in ('single_replay','single_replay_local','single_replay_no_if','single_replay_empty_if','single_replay_keep_tiled','single_replay_keep_dense','single_replay_keep_sampler','single_replay_side'):
+            if startup_cut in ('single_replay','single_replay_local','single_replay_no_if','single_replay_empty_if','single_replay_keep_tiled','single_replay_keep_dense','single_replay_keep_sampler','single_replay_keep_dense_gemm','single_replay_keep_dense_post','single_replay_keep_dense_no_topk','single_replay_side'):
                 if not paths:
                     if startup_cut=='single_replay_side':
                         from lighthead.integration.graph_runtime.lifecycle import warmup_stream
@@ -680,7 +680,7 @@ def install(runtime_config):
             print(f'[LightHead] TP{tp} speculative {role} rank={rank} padding qualified={[(m,q) for m,q in spec_dispatch.items() if m!=q]}',flush=True)
             print(f'[LightHead] TP{tp} speculative {role} rank={rank} ready M={sorted(paths)}',flush=True)
             return result
-        if startup_cut in ('warmup','captured','single_replay','single_replay_local','single_replay_no_if','single_replay_empty_if','single_replay_keep_tiled','single_replay_keep_dense','single_replay_keep_sampler','single_replay_side','bypass_replayed','forced_replayed','replayed'):
+        if startup_cut in ('warmup','captured','single_replay','single_replay_local','single_replay_no_if','single_replay_empty_if','single_replay_keep_tiled','single_replay_keep_dense','single_replay_keep_sampler','single_replay_keep_dense_gemm','single_replay_keep_dense_post','single_replay_keep_dense_no_topk','single_replay_side','bypass_replayed','forced_replayed','replayed'):
             return finish_cut(startup_cut,paths,head=h,lib=lib,paths=paths,samplers=samplers,stock=stock)
         # Exhaustive binary16 order check on the full global sampler width.
         temp_cases=qualify_temperature(opt['temperature'],n,w.device,dtype=w.dtype)

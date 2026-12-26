@@ -26,12 +26,12 @@ def new_graph_group(rank):
 class CollectiveHeadGraph:
     def __init__(self,path,sampler,group,profile=False,*,padding=False,skip_padding_rows=False,capture=True,diagnostic_no_collectives=False,diagnostic_conditional="real"):
         cut=os.getenv('LIGHTHEAD_TP2_STARTUP_CUT')
-        if diagnostic_conditional not in ("real","omit","empty","keep_tiled","keep_dense","keep_sampler"):
+        if diagnostic_conditional not in ("real","omit","empty","keep_tiled","keep_dense","keep_sampler","keep_dense_gemm","keep_dense_post","keep_dense_no_topk"):
             raise ValueError('invalid conditional replay control')
         if diagnostic_conditional!="real" and (not diagnostic_no_collectives or
-                cut!={"omit":"single_replay_no_if","empty":"single_replay_empty_if","keep_tiled":"single_replay_keep_tiled","keep_dense":"single_replay_keep_dense","keep_sampler":"single_replay_keep_sampler"}[diagnostic_conditional]):
+                cut!={"omit":"single_replay_no_if","empty":"single_replay_empty_if","keep_tiled":"single_replay_keep_tiled","keep_dense":"single_replay_keep_dense","keep_sampler":"single_replay_keep_sampler","keep_dense_gemm":"single_replay_keep_dense_gemm","keep_dense_post":"single_replay_keep_dense_post","keep_dense_no_topk":"single_replay_keep_dense_no_topk"}[diagnostic_conditional]):
             raise ValueError('conditional replay control requires local Stock-only graph')
-        if diagnostic_no_collectives and (cut not in ('single_replay_local','single_replay_no_if','single_replay_empty_if','single_replay_keep_tiled','single_replay_keep_dense','single_replay_keep_sampler') or
+        if diagnostic_no_collectives and (cut not in ('single_replay_local','single_replay_no_if','single_replay_empty_if','single_replay_keep_tiled','single_replay_keep_dense','single_replay_keep_sampler','single_replay_keep_dense_gemm','single_replay_keep_dense_post','single_replay_keep_dense_no_topk') or
                 os.getenv('LIGHTHEAD_TP2_INITIALIZED_STOCK')!='1' or not capture):
             raise ValueError('local-only replay graph is a Stock-only diagnostic')
         self.diagnostic_no_collectives=diagnostic_no_collectives
@@ -85,6 +85,8 @@ class CollectiveHeadGraph:
                 # Keep identical eager NCCL warmup. Remove only captured
                 # collectives from this first (disabled-only) diagnostic graph.
                 path.diagnostic_local_threshold=True
+                if diagnostic_conditional.startswith("keep_dense_"):
+                    path.diagnostic_dense_component=diagnostic_conditional.removeprefix("keep_dense_")
             if diagnostic_conditional not in ("real","omit"):
                 self.diagnostic_dummy=torch.zeros((),device=dev,dtype=torch.int32)
             with capture_branches(self.graph) as if_body:
@@ -96,7 +98,7 @@ class CollectiveHeadGraph:
                             # Retain actual predicates and preserve IF topology.
                             self.diagnostic_predicates.append(pred.reshape(()))
                             kind="sampler" if region=="sampler" else body.__name__
-                            if diagnostic_conditional=="keep_"+kind:
+                            if diagnostic_conditional=="keep_"+kind or (kind=="dense" and diagnostic_conditional.startswith("keep_dense_")):
                                 self.diagnostic_retained+=1
                                 if_body(pred,body)
                             elif diagnostic_conditional!="omit":

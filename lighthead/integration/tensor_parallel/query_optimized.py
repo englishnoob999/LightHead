@@ -234,9 +234,20 @@ class OptimizedQueryFallbackPath(LocalPath):
                 rr=rows[:b]
                 xx=x.index_select(0,rr)
                 backend=self.dense_backends.get(b)
-                z=backend.full_linear(xx,h.w) if backend is not None else F.linear(xx,h.w)
+                component=getattr(self,'diagnostic_dense_component',None)
+                # Stock-only, first disabled replay: changes child topology,
+                # not inference. Every recorded IF predicate must be false.
+                if component=='post':
+                    z=torch.zeros((b,h.w.shape[0]),device=x.device,dtype=x.dtype)
+                else:
+                    z=backend.full_linear(xx,h.w) if backend is not None else F.linear(xx,h.w)
+                if component=='gemm':return
                 valid=torch.isfinite(z).all(dim=1)
-                vals,idx=z.topk(w,dim=1)
+                if component=='no_topk':
+                    vals=z[:,:w].contiguous()
+                    idx=torch.arange(w,device=x.device,dtype=torch.int64).expand(b,-1).contiguous()
+                else:
+                    vals,idx=z.topk(w,dim=1)
                 _dense_packet[(b,)](idx,vals,valid,rr,count,k,packet,n,w,self.rank,tr.next_power_of_2(w),DT=wire_dtype(x.dtype),num_warps=4)
             if_body(flags[i],dense)
         if self.query_events:self.query_events[3].record()
