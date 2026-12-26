@@ -77,7 +77,7 @@ $$
 \begin{aligned}
 a^\star
 &=\arg\min_{a\ge 0}\sum_{t\in G}|\gamma_t|^2
-       (x_t-a\,\operatorname{sign}(x_t))^2\\
+       (x_t-a\,\mathrm{sign}(x_t))^2\\
 &=\frac{\sum_{t\in G}|\gamma_t|^2|x_t|}
         {\sum_{t\in G}|\gamma_t|^2}.
 \end{aligned}
