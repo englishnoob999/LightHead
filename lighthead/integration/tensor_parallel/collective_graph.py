@@ -24,7 +24,7 @@ def new_graph_group(rank):
 
 
 class CollectiveHeadGraph:
-    def __init__(self,path,sampler,group,profile=False,*,padding=False,skip_padding_rows=False):
+    def __init__(self,path,sampler,group,profile=False,*,padding=False,skip_padding_rows=False,capture=True):
         self.path=path;self.sampler=sampler;self.group=group
         m=path.m;k=path.packet_cap;dev=path.x.device
         if path.graph is not None or sampler.graph is not None:
@@ -57,7 +57,7 @@ class CollectiveHeadGraph:
         self.host_readback=(torch.empty(self.readback.shape,device='cpu',dtype=torch.int32,pin_memory=True)
                             if self.readback_mode=='pinned_event' else None)
         self.readback_event=torch.cuda.Event() if self.host_readback is not None else None
-        self.graph=torch.cuda.CUDAGraph()
+        self.graph=torch.cuda.CUDAGraph() if capture else None
         self.events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(6)] if profile else None
         self.profile_start=torch.cuda.Event(enable_timing=True) if profile else None
         self.last_profile={}
@@ -66,8 +66,9 @@ class CollectiveHeadGraph:
         with warmup_stream(dev) as side:
             for _ in range(3):self.execute(eager_branch,warm=True)
         # All ranks construct this graph exactly once and in the same order.
-        with capture_branches(self.graph) as if_body:
-            self.execute(if_body)
+        if capture:
+            with capture_branches(self.graph) as if_body:
+                self.execute(if_body)
         self.path.stats.zero_()
 
     def execute(self,if_body,warm=False):

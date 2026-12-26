@@ -455,3 +455,12 @@ use the original sampler. No unqualified accelerated path is exposed.
 Both rank launch-stage and runtime-stock witnesses are required. Running the
 collective phase first allows subsequent Native/metadata phases to reuse the
 descriptor cache. The mode is fixed-KV and diagnostic-only.
+
+
+Further startup cut phases `warmup`, `captured`, and `replayed` bisect the
+actual CollectiveHeadGraph construction: all existing real eager warmups
+without any composite graph capture; the normal conditional/NCCL capture
+without replay verification; and normal capture plus forced startup replays,
+respectively. These stop before the exhaustive temperature check and peer
+device-fallback construction. Only the original Stock sampler runs, so
+unverified captures are never used for any user request.
