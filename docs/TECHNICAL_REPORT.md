@@ -5,7 +5,7 @@ Target environment: vLLM Model Runner V2; see the benchmark page for the measure
 
 ## Abstract
 
-LightHead accelerates the language model output projection using a full-vocabulary INT5 projection followed by three selective one-bit residual refinements. Conservative error bounds identify candidates that can be safely excluded from finite top-$k$ sampling. The remaining candidates are recomputed using the original 16-bit weights, with a reference-compatible fallback when a certificate is inconclusive. No training, calibration data or checkpoint modification is required. In a five-model Qwen HTTP serving matrix on NVIDIA L40S, LightHead improves 76 of 80 measured configurations (geometric mean +5.65%, peak +20.11%) against Stock vLLM with native Triton top-k/top-p. Earlier Qwen3.5-9B same-state audits observed zero mismatches across 124,743 target rows/tokens and 63,256 draft rows. Candidate containment is mathematically established under explicit arithmetic assumptions; native-logit bit equality is empirically qualified.
+LightHead accelerates the language model output projection using a full-vocabulary INT5 projection followed by three selective one-bit residual refinements. Conservative error bounds identify candidates that can be safely excluded from finite top-$k$ sampling. The remaining candidates are recomputed using the original 16-bit weights, with a reference-compatible fallback when a certificate is inconclusive. The base scales are fitted by a data-free, final-normalization-scale-aware weighted L3 objective. No training, calibration data or checkpoint modification is required. In a five-model Qwen HTTP serving matrix on NVIDIA L40S, LightHead improves 76 of 80 measured configurations (geometric mean +5.65%, peak +20.11%) against Stock vLLM with native Triton top-k/top-p. On DGX Spark (GB10), the two smaller Qwen models improve all 16 reported configurations, with a peak of +47.3%. Earlier Qwen3.5-9B same-state audits observed zero mismatches across 124,743 target rows/tokens and 63,256 draft rows. Candidate containment is mathematically established under explicit arithmetic assumptions; native-logit bit equality is empirically qualified.
 
 ## 1. Method
 
@@ -35,7 +35,71 @@ $$
 
 Unlike a uniform eight-bit projection, only the five-bit base is evaluated across the full vocabulary. Each subsequent plane is evaluated on the remaining non-seed candidates. The three refinements progressively narrow conservative intervals for the native logits, allowing candidates to be discarded without reading their remaining planes.
 
-The auxiliary representation requires five base bits and three residual bits per weight, excluding scales and error-bound metadata. It is stored alongside the original head, which remains available for recomputation and fallback. The quantization and residual scales are derived from weights alone; the certificate uses error metadata computed from the actual stored representation, not an assumption about quantization quality.
+The auxiliary representation requires five base bits and three residual bits per weight, excluding scales and error-bound metadata. It is stored alongside the original head, which remains available for recomputation and fallback. The quantization and residual scales are derived from the model's parameters alone; the certificate uses error metadata computed from the actual stored representation, not an assumption about quantization quality.
+
+### 1.2 Norm-scale-aware weighted $L_p$ quantization
+
+LightHead uses the learned scale of the final normalization layer as a data-free proxy for the relative importance of hidden channels. Write the post-normalization hidden state as
+
+$$
+h_t=\gamma_t \widehat h_t,
+$$
+
+where $\gamma_t$ is the effective learned scale and $\widehat h_t$ is the normalized activation before the scale is applied. The magnitude $|\gamma_t|$ provides a heuristic for channel importance without collecting calibration activations. It is not an upper bound on the activation. For zero-centered RMSNorm, the effective scale is $1+\gamma_t^{\mathrm{stored}}$. If the model has no compatible single final scale vector, uniform channel weights are used instead.
+
+For each quantization group $G$, define the normalized importance
+
+$$
+\alpha_t=\frac{|\gamma_t|}{\max_{u\in G}|\gamma_u|},\qquad t\in G,
+$$
+
+with $\alpha_t=1$ throughout an all-zero group. Channels are ordered by their scale magnitudes before constructing quantization groups.
+
+For the FP16 base representation, let $s$ be a stored group scale, $c_t$ a signed integer code, and $q_t=s c_t$ the exact reconstruction. The scale fitter evaluates
+
+$$
+e_t(s,c)=\max\bigl(|w_t-q_t|,\;|w_t-\mathrm{RN}_{16}(q_t)|\bigr).
+$$
+
+Instead of minimizing unweighted squared weight error, the default progressive head selects scales using a weighted $L_3$ objective:
+
+$$
+\mathcal L_p(s,c)=\sum_{t\in G}(\alpha_t e_t(s,c))^p,\qquad p=3.
+$$
+
+For INT5, the signed code range is $[-16,15]$. The fitter searches scale candidates and uses iteratively reweighted least-squares proposals, retaining a proposal only if the actual envelope objective improves. This is a practical scale search, not a claim of global optimality. Compared with $p=2$, $p=3$ penalizes large weighted errors more strongly. The intent is to reduce screening uncertainty on important channels and avoid large residual outliers. The objective is independent of the proof; its empirical value must be evaluated through candidate counts and performance.
+
+### 1.3 Norm-scale-aware residual fitting and bound geometry
+
+For a one-bit plane, let $x_t$ be the weight residual remaining before that plane. Its signs follow the residual (with either one-bit sign allowed at zero), and the default scale is fitted by weighted squared error. Before the stored-scale rounding, for a nonzero total channel weight the scale is
+
+$$
+\begin{aligned}
+a^\star
+&=\arg\min_{a\ge 0}\sum_{t\in G}|\gamma_t|^2
+       (x_t-a\,\operatorname{sign}(x_t))^2\\
+&=\frac{\sum_{t\in G}|\gamma_t|^2|x_t|}
+        {\sum_{t\in G}|\gamma_t|^2}.
+\end{aligned}
+$$
+
+The scale is clipped to the supported finite range and stored in FP16; an all-zero weighting group uses the unweighted mean absolute residual. The next residual plane is fitted after subtracting this reconstruction. Unlike the base scale search, the default one-bit fitter uses a weighted $L_2$ objective.
+
+The certificate independently balances the hidden and residual norms. Let $\sigma_t$ be the root mean square of the actual initial residual envelope across vocabulary rows. Its diagonal scaling is chosen proportional to
+
+$$
+d_t\propto\sqrt{|\gamma_t|/\sigma_t},
+$$
+
+with positive floors, geometric-mean normalization, clipping to $[1/16,16]$, and rounding to powers of two. This is a data-free balancing heuristic, not a learned transformation of the model. The bound uses the identity
+
+$$
+h^\top r=(h/d)^\top(d\odot r).
+$$
+
+Thus the weighted $L_3$ base objective and norm-aware grouping help tighten the intervals, while the actual runtime guarantee still follows from group-wise $L_2$ Cauchy–Schwarz with the true hidden state and stored weights (Section 2.3). No calibration data or assumption about the distribution of hidden states is required for that guarantee.
+
+The normalization proxy, objective and diagonal apply to the progressive quantized path. Native compact head paths do not require this quantization.
 
 ## 2. Conditional candidate-containment certificate
 
@@ -202,6 +266,12 @@ remain from the original matrix. These are single-repeat measurements,
 not confidence intervals; MTP reruns are throughput-only. For all values, experimental
 flags and reproducibility, see [BENCHMARKS.md](BENCHMARKS.md).
 
+On DGX Spark (GB10), a separate single-GPU measurement on commit `f56227b`
+shows gains in all 16 reported Qwen3.5-4B/9B plain and EAGLE3 conditions,
+from +1.0% to +47.3%. See the [GB10 results](BENCHMARKS.md#results-nvidia-dgx-spark-gb10)
+for the full table. This is a throughput measurement, not an additional
+same-state correctness audit.
+
 ### 4.3 Same-state verification
 
 In an earlier TP1 reference-profile experiment, the full original vLLM head and LightHead were evaluated using identical hidden states and sampling inputs. All 36,864 sampled tokens matched, with zero observed detailed head audit errors and 99.00% fast-path coverage (36,497/36,864). The audit includes candidate containment, retained native-logit bit equality and filtered-logit equality. It does not compare irrelevant logits that are intentionally not recomputed. This experiment is separate from the timed E2E benchmark.
@@ -213,7 +283,7 @@ reference and does not establish universal bitwise equivalence.
 
 ## 5. Conclusion
 
-LightHead uses low-bit arithmetic to search, not to approximate the final sampling logits. The INT5 projection and three one-bit residual refinements progressively eliminate irrelevant candidates, while original-precision recomputation and fallback preserve reference-compatible sampling under the stated numerical conditions. The five-model HTTP benchmark demonstrates benefits across most measured conditions, particularly small/mid-sized models and ordinary decoding. Earlier same-state agreement tests are separate from the throughput matrix. The analytical guarantee concerns candidate containment; bitwise GEMM equivalence and E2E reproducibility remain empirically evaluated properties.
+LightHead uses low-bit arithmetic to search, not to approximate the final sampling logits. The INT5 projection and three one-bit residual refinements progressively eliminate irrelevant candidates, while original-precision recomputation and fallback preserve reference-compatible sampling under the stated numerical conditions. The five-model L40S HTTP benchmark demonstrates benefits across most measured conditions, particularly small/mid-sized models and ordinary decoding. The DGX Spark measurements further demonstrate gains on a single-GPU platform. Earlier same-state agreement tests are separate from the throughput matrix. The analytical guarantee concerns candidate containment; bitwise GEMM equivalence and E2E reproducibility remain empirically evaluated properties.
 
 See [README](../README.md), [benchmarks and correctness checks](BENCHMARKS.md), and the [tensor parallel correctness contract](../lighthead/integration/tensor_parallel/PROOF.md).
 

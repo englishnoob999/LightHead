@@ -48,7 +48,30 @@ rows are unchanged. The later automatic draft selection policy may
 change the route for other TP1 EAGLE3 configurations; those measurements
 have not yet been repeated with that policy.
 
-## Measurement method
+## Results: NVIDIA DGX Spark (GB10)
+
+Single GPU (TP1), measured December 26, 2026, LightHead commit `f56227b`.
+Output tokens/s: Stock → **LightHead** (relative gain).
+
+| Model | TP | Decoding | C1 | C8 | C16 | C32 |
+|---|---:|---|---:|---:|---:|---:|
+| lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128 | 1 | Plain | 57.31 → **84.43** (+47.3%) | 371.74 → **446.08** (+20.0%) | 565.53 → **656.24** (+16.0%) | 742.73 → **827.20** (+11.4%) |
+| lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128 | 1 | EAGLE3 (3 tokens) | 93.85 → **109.37** (+16.5%) | 460.53 → **499.52** (+8.5%) | 608.63 → **643.60** (+5.8%) | 626.83 → **665.89** (+6.2%) |
+| InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 | 1 | Plain | 22.76 → **28.31** (+24.4%) | 177.99 → **204.67** (+15.0%) | 293.21 → **332.43** (+13.4%) | 416.19 → **459.04** (+10.3%) |
+| InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 | 1 | EAGLE3 (3 tokens) | 46.93 → **57.22** (+21.9%) | 257.14 → **283.44** (+10.2%) | 379.42 → **394.72** (+4.0%) | 450.56 → **455.16** (+1.0%) |
+
+All 16 reported conditions improve, with a geometric mean gain of
+**14.1%** (calculated from the displayed throughput values) and a peak of **+47.3%** (Qwen3.5-4B plain, C1).
+
+The reported workload uses Spec-Bench, output length 256, temperature 0.6,
+top-k 20, top-p 0.95, seed 1270000 and max model length 8192.
+The EAGLE3 drafts are the same 4B/9B checkpoints listed below, with three
+greedy draft tokens. The benchmark script defaults to 16 requests at C1
+and 128 at C8/16/32; the exact request counts, memory budget and vLLM build
+were not included with the reported GB10 results. These are separate GB10 throughput measurements;
+the L40S aggregate does not include them.
+
+## Measurement method (L40S)
 
 - Hardware: NVIDIA L40S, 48 GB per GPU (one or two GPUs).
 - Software: vLLM `0.1.dev26393+gf247de72b`, Model Runner V2.

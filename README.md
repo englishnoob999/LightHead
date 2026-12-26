@@ -28,6 +28,10 @@ larger models and not universal. Three speculative rows were remeasured after ro
 not confidence intervals. The target uses stochastic sampling (temperature 0.6,
 top-k 20, top-p 0.95); drafts are greedy.
 
+On DGX Spark (GB10), LightHead improves all 16 reported Qwen3.5-4B/9B
+plain and EAGLE3 conditions, reaching **+47.3%** on 4B plain at C1.
+See the [DGX Spark results](docs/BENCHMARKS.md#results-nvidia-dgx-spark-gb10).
+
 See the [full results, settings and reproduction command](docs/BENCHMARKS.md)
 for all conditions, including regressions and limited acceleration coverage.
 For a single GPU (including DGX Spark), see the [portable benchmark commands](docs/BENCHMARKS.md#single-gpu-or-non-l40s-hardware).
@@ -47,7 +51,7 @@ See [correctness checks and known limitations](docs/BENCHMARKS.md#correctness-ch
 
 ## How it works
 
-1. Use Humming Native INT5 for a fast approximate projection over the full vocabulary.
+1. Use Humming Native INT5 with norm-scale-aware weighted L3 quantization for a fast approximate projection over the full vocabulary.
 2. Use error bounds and up to three 1-bit residual refinement stages to eliminate
    tokens that cannot affect sampling.
 3. Recompute the remaining logits from the original 16-bit weights. If the
