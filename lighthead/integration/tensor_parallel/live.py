@@ -80,6 +80,10 @@ def install(runtime_config):
     issue=runner_api_issue(GPUModelRunner,mod.Sampler)
     if issue:raise RuntimeError(f'LightHead incompatible vLLM {vllm.__version__}: {issue}')
     if not dynamic:configure_reference_sampler()
+    late_init=os.getenv('LIGHTHEAD_EXPERIMENTAL_TP2_LATE_INIT')=='1'
+    if late_init and (not dynamic or mode!='speed' or cfg.get('speculative_runtime') or not relaxed):
+        raise RuntimeError('TP2 late init requires ordinary performance serving')
+    pending_init={}
     initialized_stock=bool(dynamic and mode=='speed' and not cfg.get('speculative_runtime') and
         os.getenv('LIGHTHEAD_DECODE_PROFILE_DIR') and os.getenv('LIGHTHEAD_TP2_INITIALIZED_STOCK')=='1')
     serving_timing=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_PROFILE')=='1')
@@ -150,10 +154,9 @@ def install(runtime_config):
         t=torch.tensor([int(flag)],device=device,dtype=torch.int32)
         dist.all_reduce(t,group=get_tp_group().device_group)
         return int(t.item())
-    @functools.wraps(old_load)
     @torch.inference_mode()
-    def load(self,*a,**kw):
-        result=old_load(self,*a,**kw);state['runner']=self;rank=get_tensor_model_parallel_rank();state['rank']=rank
+    def initialize_loaded(self,result):
+        state['runner']=self;rank=get_tensor_model_parallel_rank();state['rank']=rank
         tp=get_tensor_model_parallel_world_size()
         if tp<2 or get_pp_group().world_size!=1:raise RuntimeError('LightHead sharded head requires TP>=2 and PP1')
         state['meta']=dict(ready=False,rank=rank,tp=tp,mode=mode,reference='pytorch_native',variant=cfg['variant'],mixed_prefill_enabled=mixed_prefill,padding_enabled=pad_m,skip_padding_rows_enabled=skip_padding_rows)
@@ -662,6 +665,23 @@ def install(runtime_config):
         print(f'[LightHead] TP2 rank={rank} ready M={sorted(paths)}; Native hits={hits}; fresh={profiled}; mixed_prefill={mixed_prefill}; padding={pad_m}; skip_padding_rows={skip_padding_rows}; no E2E audit',flush=True)
         snapshot('head_ready',qualified_ms=sorted(paths),cache_hit_ms=hits,fresh_ms=profiled)
         save();return result
+    @functools.wraps(old_load)
+    @torch.inference_mode()
+    def load(self,*a,**kw):
+        if late_init:
+            from .late_init import fixed_kv_bytes
+            fixed_kv_bytes(self)
+            if self.model_config.dtype==torch.bfloat16 and os.getenv('LIGHTHEAD_EXPERIMENTAL_BF16_STOCK_PRECISION')!='1':
+                raise RuntimeError('TP2 late BF16 init requires Stock precision policy')
+        result=old_load(self,*a,**kw)
+        if late_init:
+            pending_init['runner']=self
+            print(f'[LightHead] TP2 late init rank={get_tensor_model_parallel_rank()} deferred until model capture',flush=True)
+            return result
+        return initialize_loaded(self,result)
+    def initialize_after_capture(self):
+        initialize_loaded(self,None)
+        return tuple(state.get('device_fallbacks',{}))
     @functools.wraps(old_execute)
     def execute(self,*a,**kw):
         if startup_diag is not None and self is state['runner']:
@@ -1027,6 +1047,10 @@ def install(runtime_config):
         if serving_diag:serving_report(m)
         # No diagnostics I/O or extra counter reads on the timed path.
         return make_sampler_result(s,ib,token)
+    if late_init:
+        from .late_init import install_post_capture
+        install_post_capture(GPUModelRunner,pending_init,initialize_after_capture,
+            memory_info=torch.cuda.mem_get_info,synchronize=torch.cuda.synchronize,rank=get_tensor_model_parallel_rank)
     GPUModelRunner.load_model=load;GPUModelRunner.execute_model=execute;GPUModelRunner.sample=runner;_installed=True
     print('[LightHead TP2] TP2 hook',mode,flush=True)
 

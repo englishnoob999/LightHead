@@ -21,6 +21,7 @@ def parser():
     p.add_argument('--case',nargs='+',choices=[c.key for c in CASES],default=[c.key for c in DEFAULT_CASES])
     p.add_argument('--bf16-stock-precision',action='store_true',help='Preserve Stock BF16 reduction permission for the LightHead arm')
     p.add_argument('--model-graph-breakdown',action='store_true',help='Profile model CUDA Graph spans and host request-admission time (diagnostic only)')
+    p.add_argument('--late-head-init',action='store_true',help='Experimental: initialize LH after actual model Graph capture')
     p.add_argument('--initialized-stock-only',action='store_true',help='Allocate and qualify LH graphs, but use only Native sampling at runtime')
     p.add_argument('--profile-concurrency',nargs='+',type=int,help='Measure a subset of --concurrency without changing graph capture shapes')
     p.add_argument('--every',type=int,default=8,help='Sample one out of every N pure decode steps')
@@ -33,7 +34,7 @@ def case_args(a,c,out):
         from dataclasses import replace
         c=replace(c,model=a.qwen4_model)
     cmd=matrix.command(a,c,out)
-    return b.parser().parse_args(cmd[2:]+['--tp2-device-fallback']+(['--bf16-stock-precision'] if getattr(a,'bf16_stock_precision',False) else []))
+    return b.parser().parse_args(cmd[2:]+['--tp2-device-fallback']+(['--bf16-stock-precision'] if getattr(a,'bf16_stock_precision',False) else [])+(['--tp2-late-head-init'] if getattr(a,'late_head_init',False) else []))
 
 
 def measured_concurrency(a):
@@ -177,7 +178,7 @@ def main(argv=None):
         checkpoint=b.checkpoint_metadata(args)  # both servers pinned to same revision
         (a.out/case.key).mkdir()
         write(a.out/case.key/'profile_manifest.json',dict(case=case.key,checkpoint=checkpoint,
-              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,profile_concurrency=measured_concurrency(a),initialized_stock_only=a.initialized_stock_only,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
+              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,profile_concurrency=measured_concurrency(a),initialized_stock_only=a.initialized_stock_only,late_head_init=a.late_head_init,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
         for mode in profile_modes(a):
             folder=a.out/case.key/mode;folder.mkdir(parents=True)
             (folder/'phase.txt').write_text('idle')
@@ -206,6 +207,12 @@ def main(argv=None):
                 ranks={int(r) for r in re.findall(r'TP2 initialized Stock rank=(\d+) ready M=\[[0-9][^\]]*\]; Native sampler only',log_text)}
                 if ranks!=set(range(case.tp)) or 'TP2 device fallback replay M=' in log_text:
                     error=error or 'initialized Stock route not established on all ranks; inspect server.log'
+            if a.late_head_init and mode!='stock':
+                import re
+                log_text=log.read_text(errors='replace') if log.is_file() else ''
+                ranks=b.late_init_ranks(log_text)
+                if ranks!=set(range(case.tp)):
+                    error=error or 'late init not established on all ranks; inspect server.log'
             states.append(dict(case=case.key,mode=mode,error=error,device_evidence=evidence))
             summarize(a,records,states)
     print((a.out/'decode_stages.md').read_text(),flush=True)

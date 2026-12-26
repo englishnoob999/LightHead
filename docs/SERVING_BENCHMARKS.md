@@ -386,3 +386,16 @@ This is never a throughput/accuracy result for accelerated LightHead.
 `--profile-concurrency 1` limits clients while leaving the capture sizes from
 `--concurrency 1 8 16 32` unchanged, which is important when comparing prior
 profiles. This is an opt-in diagnostic and changes no normal serving defaults.
+
+
+Experimental startup-order ablation: `profile_decode_stages.py --late-head-init`
+(or `benchmark_serving.py --tp2-late-head-init`) defers ordinary TP2 LightHead
+asset, kernel, and graph initialization until the actual decoder graph capture
+returns, never a `profile_only` capture. Explicit fixed KV cache bytes, device
+fallback, and the supported capture ABI are required. BF16 requires
+`--bf16-stock-precision`. The model graph is captured with the original sampler
+and without LightHead allocations, then the normal LightHead qualification
+runs. The vLLM graph-size return is preserved and extra head memory is logged
+separately. Missing late qualification or CUDA graph capture fails the experiment.
+No change to the default startup order; the explicit KV budget must leave
+head memory available after model capture.
