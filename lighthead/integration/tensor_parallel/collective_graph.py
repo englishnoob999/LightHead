@@ -26,17 +26,18 @@ def new_graph_group(rank):
 class CollectiveHeadGraph:
     def __init__(self,path,sampler,group,profile=False,*,padding=False,skip_padding_rows=False,capture=True,diagnostic_no_collectives=False,diagnostic_conditional="real"):
         cut=os.getenv('LIGHTHEAD_TP2_STARTUP_CUT')
-        if diagnostic_conditional not in ("real","omit","empty"):
+        if diagnostic_conditional not in ("real","omit","empty","keep_tiled","keep_dense","keep_sampler"):
             raise ValueError('invalid conditional replay control')
         if diagnostic_conditional!="real" and (not diagnostic_no_collectives or
-                cut!={"omit":"single_replay_no_if","empty":"single_replay_empty_if"}[diagnostic_conditional]):
+                cut!={"omit":"single_replay_no_if","empty":"single_replay_empty_if","keep_tiled":"single_replay_keep_tiled","keep_dense":"single_replay_keep_dense","keep_sampler":"single_replay_keep_sampler"}[diagnostic_conditional]):
             raise ValueError('conditional replay control requires local Stock-only graph')
-        if diagnostic_no_collectives and (cut not in ('single_replay_local','single_replay_no_if','single_replay_empty_if') or
+        if diagnostic_no_collectives and (cut not in ('single_replay_local','single_replay_no_if','single_replay_empty_if','single_replay_keep_tiled','single_replay_keep_dense','single_replay_keep_sampler') or
                 os.getenv('LIGHTHEAD_TP2_INITIALIZED_STOCK')!='1' or not capture):
             raise ValueError('local-only replay graph is a Stock-only diagnostic')
         self.diagnostic_no_collectives=diagnostic_no_collectives
         self.diagnostic_conditional=diagnostic_conditional
         self.diagnostic_predicates=[]
+        self.diagnostic_retained=0
         self.path=path;self.sampler=sampler;self.group=group
         m=path.m;k=path.packet_cap;dev=path.x.device
         if path.graph is not None or sampler.graph is not None:
@@ -84,24 +85,27 @@ class CollectiveHeadGraph:
                 # Keep identical eager NCCL warmup. Remove only captured
                 # collectives from this first (disabled-only) diagnostic graph.
                 path.diagnostic_local_threshold=True
-            if diagnostic_conditional=="empty":
+            if diagnostic_conditional not in ("real","omit"):
                 self.diagnostic_dummy=torch.zeros((),device=dev,dtype=torch.int32)
             with capture_branches(self.graph) as if_body:
                 if diagnostic_conditional=="real":
                     self.execute(if_body)
                 else:
-                    def diagnostic_branch(pred,body):
-                        # Retain the actual computed predicate for a
-                        # post-replay all-false assertion. Bypass must never
-                        # require a removed body. Empty preserves IF nodes
-                        # and their actual predicate setters, not child work.
-                        self.diagnostic_predicates.append(pred.reshape(()))
-                        if diagnostic_conditional=="empty":
-                            if_body(pred,lambda:self.diagnostic_dummy.add_(0))
-                    self.execute(diagnostic_branch)
+                    def diagnostic_branch(region):
+                        def branch(pred,body):
+                            # Retain actual predicates and preserve IF topology.
+                            self.diagnostic_predicates.append(pred.reshape(()))
+                            kind="sampler" if region=="sampler" else body.__name__
+                            if diagnostic_conditional=="keep_"+kind:
+                                self.diagnostic_retained+=1
+                                if_body(pred,body)
+                            elif diagnostic_conditional!="omit":
+                                if_body(pred,lambda:self.diagnostic_dummy.add_(0))
+                        return branch
+                    self.execute(diagnostic_branch("head"),sampler_if_body=diagnostic_branch("sampler"))
         self.path.stats.zero_()
 
-    def execute(self,if_body,warm=False):
+    def execute(self,if_body,warm=False,*,sampler_if_body=None):
         p=self.path;s=self.sampler
         if self.events:self.events[0].record()
         packet=p.execute(if_body,warm=warm)
@@ -119,7 +123,7 @@ class CollectiveHeadGraph:
             dist.all_gather_into_tensor(self.rank_major,self.wire,group=self.group)
         if self.events:self.events[3].record()
         # Decode directly in rank-major layout: no transpose or packet copy.
-        s.execute_deferred(if_body)
+        s.execute_deferred(if_body if sampler_if_body is None else sampler_if_body)
         if self.events:self.events[4].record()
         if self.query_fallback:
             from .sync_kernels import query_decision
@@ -256,6 +260,8 @@ class CollectiveHeadGraph:
         if self.diagnostic_conditional!="real":
             if phase!="bypass" or not self.diagnostic_predicates or bool(torch.stack(self.diagnostic_predicates).any().item()):
                 raise RuntimeError('conditional control omitted a required body or no predicates observed')
-            print(f"[LightHead] TP2 conditional control rank={rank} M={self.m} mode={self.diagnostic_conditional} predicates={len(self.diagnostic_predicates)} all_false=True",flush=True)
+            if self.diagnostic_conditional.startswith("keep_") and not self.diagnostic_retained:
+                raise RuntimeError('requested conditional body not present')
+            print(f"[LightHead] TP2 conditional control rank={rank} M={self.m} mode={self.diagnostic_conditional} predicates={len(self.diagnostic_predicates)} all_false=True retained={self.diagnostic_retained}",flush=True)
         if phase!="full":
             print(f"[LightHead] TP2 startup replay check rank={rank} M={self.m} phase={phase} replays={1 if phase=='bypass' else 4}",flush=True)
