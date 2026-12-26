@@ -34,6 +34,7 @@ def parser():
     p.add_argument("--tp", type=int, choices=(1,2), default=1)
     p.add_argument("--dtype", choices=("half","bfloat16","auto"), default="half")
     p.add_argument("--base-bits", type=int, choices=(5,6,7), default=5)
+    p.add_argument("--tp2-dense-topk-triton",action="store_true",help="Experimental exact Triton dense rescue Top-k, avoiding ATen Top-k inside CUDA IF")
     p.add_argument("--tp2-explicit-dense-lt",action="store_true",help="Experimental BF16 TP2: qualified explicit-workspace full projection for local/device dense rescue")
     p.add_argument("--tp2-late-head-init",action="store_true",help="Experimental ordinary TP2: initialize LightHead after real model CUDA Graph capture")
     p.add_argument("--bf16-stock-precision",action="store_true",help="Experimental: preserve Stock BF16 reduction permission; require strict Native qualification, exact M only")
@@ -157,6 +158,8 @@ def late_init_ranks(log):
 
 
 def validate(a):
+    if getattr(a,"tp2_dense_topk_triton",False) and (a.tp!=2 or spec_enabled(a) or a.stock_only or a.dtype not in ("half","bfloat16") or not device_requested(a)):
+        raise ValueError("--tp2-dense-topk-triton requires ordinary 16-bit TP2 with device fallback")
     if getattr(a,"tp2_explicit_dense_lt",False) and (a.tp!=2 or spec_enabled(a) or a.stock_only or a.dtype!="bfloat16" or not a.bf16_stock_precision or not device_requested(a)):
         raise ValueError("--tp2-explicit-dense-lt requires ordinary BF16 TP2 Stock precision and device fallback")
     if getattr(a,"tp2_late_head_init",False) and (a.tp!=2 or spec_enabled(a) or a.stock_only or not device_requested(a) or (a.dtype=="bfloat16" and not a.bf16_stock_precision)):
@@ -299,6 +302,7 @@ def server_env(a, mode, witness_dir=None, base=None):
         if getattr(a,"bf16_stock_precision",False):env["LIGHTHEAD_EXPERIMENTAL_BF16_STOCK_PRECISION"]="1"
         if getattr(a,"tp2_late_head_init",False):env["LIGHTHEAD_EXPERIMENTAL_TP2_LATE_INIT"]="1"
         if getattr(a,"tp2_explicit_dense_lt",False):env["LIGHTHEAD_EXPERIMENTAL_TP2_EXPLICIT_DENSE_LT"]="1"
+        if getattr(a,"tp2_dense_topk_triton",False):env["LIGHTHEAD_EXPERIMENTAL_TP2_DENSE_TOPK_TRITON"]="1"
         if a.fused_restore:env["LIGHTHEAD_FUSED_RESTORE"]="1"
         if a.coverage_audit:
             if a.tp==1:env["LIGHTHEAD_SERVING_DIAGNOSTICS_FILE"]=str(a.out.resolve()/"lighthead"/"route_diagnostics.json")
@@ -764,6 +768,8 @@ def run(a):
         folder=root/"lighthead";folder.mkdir()
         print(f"[serving] untimed {manifest['diagnostic']}; actual dynamic server route; no throughput comparison",flush=True)
         with server(a,"lighthead",folder/"server.log"):
+            if getattr(a,"tp2_dense_topk_triton",False) and {int(r) for r in re.findall(r"TP2 Triton dense Top-k rank=(\d+) qualified",(folder/"server.log").read_text(errors="replace"))}!=set(range(a.tp)):
+                raise RuntimeError("Triton dense Top-k qualification not established on all ranks")
             if a.tp2_device_fallback and not device_fallback_evidence((folder/"server.log").read_text(errors="replace"))["ready_shapes"]:
                 raise RuntimeError("no common device fallback shape qualified; see lighthead/server.log")
             for repeat in range(1,a.repeats+1):
@@ -919,6 +925,8 @@ def run(a):
         with server(a,mode,folder/"server.log"):
             if mode=="lighthead":
                 log=(folder/"server.log").read_text(errors="replace")
+                if getattr(a,"tp2_dense_topk_triton",False) and {int(r) for r in re.findall(r"TP2 Triton dense Top-k rank=(\d+) qualified",log)}!=set(range(a.tp)):
+                    raise RuntimeError("Triton dense Top-k qualification not established on all ranks")
                 if getattr(a,"tp2_late_head_init",False) and late_init_ranks(log)!=set(range(a.tp)):
                     raise RuntimeError("late init not established on all ranks; see lighthead/server.log")
                 if a.tp2_device_fallback and not device_fallback_evidence(log)["ready_shapes"]:

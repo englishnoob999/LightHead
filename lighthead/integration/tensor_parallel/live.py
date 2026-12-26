@@ -99,6 +99,9 @@ def install(runtime_config):
     profile=bool(cfg.get('profile',False)) or serving_timing
     query_fallback=bool(cfg.get('tp2_query_fallback',False))
     explicit_dense_lt=os.getenv('LIGHTHEAD_EXPERIMENTAL_TP2_EXPLICIT_DENSE_LT')=='1'
+    dense_topk_triton=os.getenv('LIGHTHEAD_EXPERIMENTAL_TP2_DENSE_TOPK_TRITON')=='1'
+    if dense_topk_triton and (not dynamic or mode!='speed' or cfg.get('speculative_runtime') or not query_fallback):
+        raise RuntimeError('Triton dense Top-k requires ordinary TP2 query fallback')
     if explicit_dense_lt and (not dynamic or mode!='speed' or cfg.get('speculative_runtime') or not query_fallback or not cfg.get('bf16_stock_precision')):
         raise RuntimeError('explicit dense Lt requires ordinary TP2 BF16 Stock precision and query fallback')
     spec_global_requested=bool(dynamic and cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF','1')!='0')
@@ -362,6 +365,16 @@ def install(runtime_config):
             torch.cuda.synchronize(w.device)
             return result
         if startup_cut=='metadata':return finish_cut('metadata',(),head=h,lib=lib)
+        if dense_topk_triton:
+            from lighthead.native.lt_backend.dense_topk import qualify_dense_topk
+            problem=None
+            try:
+                good=qualify_dense_topk(h.n,cfg['seed_count'],w.dtype,w.device)
+            except Exception as exc:
+                good=False;problem=str(exc)
+            if agree(bool(good),w.device)!=tp:
+                raise RuntimeError(f'TP2 Triton dense Top-k qualification failed rank={rank}: {problem or "value/ID mismatch"}')
+            print(f'[LightHead] TP2 Triton dense Top-k rank={rank} qualified N={h.n} K={cfg["seed_count"]}',flush=True)
         grid=None if spec_target else capacity_grid(s,h.sample_k,cfg['seed_count'],max(shape_ms),limit=2048)
         paths={};shapes={};samplers={}
         explicit_full_backends={} if explicit_dense_lt else None
@@ -588,7 +601,7 @@ def install(runtime_config):
                 continue
             if query_fallback:
                 from .query_optimized import OptimizedQueryFallbackPath
-                path=OptimizedQueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile,query_mode=query_mode,seed_mode=seed_mode,dense_backends=dense_backends)
+                path=OptimizedQueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile,query_mode=query_mode,seed_mode=seed_mode,dense_backends=dense_backends,dense_topk_triton=dense_topk_triton)
             else:
                 path=LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,cfg['policy'],rank=rank,graph=False,dynamic=dynamic)
             sampler=DeferredSampler(m,n,path.packet_cap,w.device,opt['k'],opt['p'],opt['temperature'],self.sampler.use_fp64_gumbel,sync_rows=m,graph=False,sync_allow_pad=True,dynamic=dynamic,query_fallback=query_fallback,dtype=w.dtype,softcap=softcap)

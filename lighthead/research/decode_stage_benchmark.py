@@ -21,6 +21,7 @@ def parser():
     p.add_argument('--case',nargs='+',choices=[c.key for c in CASES],default=[c.key for c in DEFAULT_CASES])
     p.add_argument('--bf16-stock-precision',action='store_true',help='Preserve Stock BF16 reduction permission for the LightHead arm')
     p.add_argument('--model-graph-breakdown',action='store_true',help='Profile model CUDA Graph spans and host request-admission time (diagnostic only)')
+    p.add_argument('--dense-topk-triton',action='store_true',help='Replace dense-rescue ATen Top-k with exact hierarchical Triton Top-k')
     p.add_argument('--explicit-dense-lt',action='store_true',help='Experimental BF16 TP2: use prequalified explicit workspace for dense rescue')
     p.add_argument('--late-head-init',action='store_true',help='Experimental: initialize LH after actual model Graph capture')
     p.add_argument('--nccl-graph-only',action='store_true',help='Stock with tiny retained NCCL and conditional CUDA Graphs, no LH head assets')
@@ -39,7 +40,7 @@ def case_args(a,c,out):
         from dataclasses import replace
         c=replace(c,model=a.qwen4_model)
     cmd=matrix.command(a,c,out)
-    return b.parser().parse_args(cmd[2:]+['--tp2-device-fallback']+(['--bf16-stock-precision'] if getattr(a,'bf16_stock_precision',False) else [])+(['--tp2-late-head-init'] if getattr(a,'late_head_init',False) else [])+(['--tp2-explicit-dense-lt'] if getattr(a,'explicit_dense_lt',False) else []))
+    return b.parser().parse_args(cmd[2:]+['--tp2-device-fallback']+(['--bf16-stock-precision'] if getattr(a,'bf16_stock_precision',False) else [])+(['--tp2-late-head-init'] if getattr(a,'late_head_init',False) else [])+(['--tp2-explicit-dense-lt'] if getattr(a,'explicit_dense_lt',False) else [])+(['--tp2-dense-topk-triton'] if getattr(a,'dense_topk_triton',False) else []))
 
 
 def measured_concurrency(a):
@@ -209,7 +210,7 @@ def main(argv=None):
         checkpoint=b.checkpoint_metadata(args)  # both servers pinned to same revision
         (a.out/case.key).mkdir()
         write(a.out/case.key/'profile_manifest.json',dict(case=case.key,checkpoint=checkpoint,
-              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,profile_concurrency=measured_concurrency(a),initialized_stock_only=a.initialized_stock_only,late_head_init=a.late_head_init,nccl_group_only=a.nccl_group_only,nccl_graph_only=a.nccl_graph_only,release_initialized_stock=a.release_initialized_stock,explicit_dense_lt=a.explicit_dense_lt,startup_cut=a.startup_cut,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
+              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,profile_concurrency=measured_concurrency(a),initialized_stock_only=a.initialized_stock_only,late_head_init=a.late_head_init,nccl_group_only=a.nccl_group_only,nccl_graph_only=a.nccl_graph_only,release_initialized_stock=a.release_initialized_stock,explicit_dense_lt=a.explicit_dense_lt,dense_topk_triton=a.dense_topk_triton,startup_cut=a.startup_cut,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
         for mode in profile_modes(a):
             folder=a.out/case.key/mode;folder.mkdir(parents=True)
             (folder/'phase.txt').write_text('idle')
@@ -281,6 +282,11 @@ def main(argv=None):
                     checks=re.findall(r'TP2 conditional control rank=(\d+) M=(\d+) mode='+cond_mode+r' predicates=([1-9]\d*) all_false=True retained='+(r'([1-9]\d*)' if cond_mode.startswith('keep_') else '(0)'),log_text)
                     if {int(rank) for rank,_,_,_ in checks}!=set(range(case.tp)) or len(checks)!=case.tp or len({(m,n,r) for _,m,n,r in checks})!=1:
                         error=error or 'conditional control not established on all ranks; inspect server.log'
+            if a.dense_topk_triton and mode not in ('stock','nccl_graph_only','nccl_group_only','cut_metadata'):
+                import re
+                log_text=log.read_text(errors='replace') if log.is_file() else ''
+                ranks={int(r) for r in re.findall(r'TP2 Triton dense Top-k rank=(\d+) qualified',log_text)}
+                if ranks!=set(range(case.tp)):error=error or 'Triton dense Top-k qualification not established on all ranks'
             if a.explicit_dense_lt and not mode.startswith('cut_') and mode not in ('stock','nccl_graph_only','nccl_group_only'):
                 import re
                 log_text=log.read_text(errors='replace') if log.is_file() else ''

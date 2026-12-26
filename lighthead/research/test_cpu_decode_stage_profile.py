@@ -197,6 +197,15 @@ class DecodeStageTests(unittest.TestCase):
         self.assertEqual(b.server_env(args,'lighthead',base={})[k],'1')
         self.assertNotIn(k,b.server_env(args,'stock',base={k:'1'}))
 
+    def test_dense_topk_triton_profile_is_lighthead_only(self):
+        a=bench.parser().parse_args(['--case','qwen4_35b_plain_tp2','--bf16-stock-precision','--dense-topk-triton'])
+        c=next(c for c in bench.CASES if c.key==a.case[0])
+        args=bench.case_args(a,c,Path('/tmp/qwen4_profile'))
+        self.assertTrue(args.tp2_dense_topk_triton)
+        k='LIGHTHEAD_EXPERIMENTAL_TP2_DENSE_TOPK_TRITON'
+        self.assertEqual(b.server_env(args,'lighthead',base={})[k],'1')
+        self.assertNotIn(k,b.server_env(args,'stock',base={k:'1'}))
+
     def test_controller_uses_real_device_route_and_paired_settings(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);dataset=root/'data.jsonl';dataset.write_text('{}\n')
