@@ -34,7 +34,11 @@ After pulling these changes, recreate an existing container once with
 available through `vllm bench serve` with `--dataset-name spec_bench
 --dataset-path spec_bench.jsonl`.
 
-## Benchmark
+## Offline reference diagnostics
+
+For reported end-to-end performance, use the [HTTP serving benchmark](BENCHMARKS.md).
+The offline reference tools below are for isolated diagnostics and token comparisons;
+results are not directly comparable with production HTTP serving.
 
 Set `VLLM_ENABLE_V1_MULTIPROCESSING=0` for independent token comparisons.
 Both benchmark scripts reject an unset or enabled value by default. If a
@@ -85,76 +89,7 @@ effective precision per rank and rejects comparisons with different settings. Pe
 default; strict requires explicit `--assume-rn`. Ordinary serving retains
 its independent sampler/scheduling settings.
 
-The original published benchmark selected FP16 and Marlin explicitly and
-disabled multiprocessing. Startup, warmup, diagnostics, loading and
-qualification are outside measured generation time.
-
-### Controlled Qrita comparison (TP1)
-
-```bash
-VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_VISIBLE_DEVICES=0 \
-python3 scripts/benchmark_speed.py \
-  --model JunHowie/Qwen3-8B-GPTQ-Int4 --tp 1 --dtype half \
-  --linear-backend marlin --compare-qrita --batch-sizes 1 2 4 8 16 \
-  --input-len 128 --output-len 512 --max-model-len 1024 --waves 4 \
-  --stock-repeats 3 --speed-repeats 3 --assume-rn \
-  --out runs/qrita_tp1
-```
-
-Add `--compare-qrita` to the combined benchmark and set
-`VLLM_ENABLE_V1_MULTIPROCESSING=0` for all three arms. The Qrita arm runs in its
-own process with `VLLM_PLUGINS=''` and `LIGHTHEAD_ENABLED=0`. It shares the
-same workload, engine sizes, precision flags, Marlin configuration, CUDA graph
-mode and sampling parameters as the other arms; FlashInfer is disabled in all
-three to isolate the Qrita comparison. This is not an unrestricted default-vLLM
-or online serving measurement. Active top-k and top-p are required.
-
-The Qrita baseline uses the original vLLM Triton top-k/top-p dispatch.
-Compatibility is determined by the installed dispatch API and witnessed
-execution rather than a fixed release number. Vendor builds without Qrita
-attribution are identified as native Triton in the witness metadata; the
-legacy comparison column names are retained. A
-forwarding-only witness records calls during initialization/capture and each
-case's untimed warmup; the original function is restored before timing. If no
-applicable Qrita dispatch is witnessed, the comparison fails rather than
-reporting an unverified Qrita result. Evidence is saved in each
-`c*/qrita*/qrita_evidence.json`. The witness is not a per-token trace.
-
-Qrita repeats use `--vanilla-repeats`. `qrita_comparison.csv` compares arithmetic
-mean throughput across repeats in each arm, unlike `summary.csv` which retains
-the original first-PyTorch-run baseline and individual LightHead repeats.
-`MATCH` / `UNMATCH`, `--require-match`, and same-state verification refer only
-to the PyTorch reference. Qrita and PyTorch can implement filtering differently;
-cross-sampler token equality is not used as a correctness gate. All three arms
-run fresh in the same invocation, in PyTorch, LightHead, Qrita order. GPU clock
-or thermal drift may affect sequential measurements.
-
-### Reported TP1 results
-
-The README reports the DGX Spark and L40S three-arm benchmarks, with three timed
-runs per configuration (arithmetic mean throughput). The Qrita-enabled arm
-uses the standard Qrita sampler for this controlled profile, not unrestricted
-default serving settings. The equality reference is vLLM w/o Qrita. The table below contains the L40S
-results. See the [README](../README.md#performance-and-correctness) for DGX Spark.
-
-| C | vLLM w/o Qrita (tok/s) | vLLM w/ Qrita (tok/s) | LightHead (tok/s) | Gain vs. Qrita | Gain w/o Qrita | LightHead token agreement | Exact sequences |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 123.69 | 124.31 | 141.25 | +13.62% | +14.20% | 6144/6144 | 12/12 |
-| 2 | 181.41 | 184.86 | 210.49 | +13.86% | +16.03% | 9216/9216 | 24/24 |
-| 4 | 296.27 | 304.48 | 345.83 | +13.58% | +16.73% | 15360/15360 | 48/48 |
-| 8 | 518.93 | 539.09 | 609.10 | +12.99% | +17.37% | 27648/27648 | 96/96 |
-| 16 | 932.07 | 972.93 | 1094.17 | +12.46% | +17.39% | 52224/52224 | 192/192 |
-
-All 15 LightHead comparisons against Stock run 1 matched token IDs and decoded
-text (110,592/110,592 tokens, 372/372 sequences). All ten additional Stock
-comparisons against Stock run 1 also matched (73,728/73,728 tokens, 248/248
-sequences). These are repeated comparisons, not unique prompts. The three-arm
-gains use mean throughput, whereas the per-repeat summary uses Stock run 1.
-Qrita token equality was not evaluated as a correctness criterion.
-
-Earlier per-repeat and shared-workspace results (including observed mismatches
-in older multiprocessing runs) are preserved in
-[TP1 research results](research/TP1.md#historical-tp1-results).
+These reference diagnostics exclude startup, warmup, diagnostics, loading and qualification from measured generation time.
 
 ## Benchmark results
 

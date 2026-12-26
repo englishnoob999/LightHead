@@ -28,7 +28,7 @@ concurrency. These are single-repeat measurements, not confidence
 intervals. The target uses stochastic sampling (temperature 0.6,
 top-k 20, top-p 0.95); drafts are greedy.
 
-See the [full results, settings and reproduction command](docs/FINAL_QWEN_RESULTS.md)
+See the [full results, settings and reproduction command](docs/BENCHMARKS.md)
 for all conditions, including regressions and limited acceleration coverage.
 The final matrix uses explicit experimental flags, not all enabled by
 a bare `USE_LIGHTHEAD=1`.
@@ -40,8 +40,7 @@ rows/tokens and 63,256 draft rows matched the Native reference.
 Gemma4-26B BF16 TP2 also passed 24,155 checked rows. These tests are
 empirical, not a universal floating-point proof, and do not establish
 bitwise agreement for every configuration in the new throughput matrix.
-See [audit results and coverage](docs/SERVING_RESULTS.md) and
-[historical benchmarks and known limitations](docs/HISTORICAL_BENCHMARK_RESULTS.md).
+See [audit results, coverage and known limitations](docs/SERVING_RESULTS.md).
 
 ## How it works
 

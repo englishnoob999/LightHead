@@ -1,177 +1,182 @@
-# LightHead benchmarks (L40S / DGX Spark)
+# LightHead benchmarks
 
-For the paired HTTP serving comparison against the native Triton sampler, see [serving benchmark instructions](SERVING_BENCHMARKS.md). The historical offline results remain below.
+## Results: NVIDIA L40S
 
-Snapshot: 2026-12-23 JST. Source: 64 measured platform/model/TP/concurrency combinations (44 L40S, 20 DGX Spark). This is a working record, not yet a publication claim.
+Latest server-mode measurements, reported 2026-12-26 from
+`runs/qwen_final/matrix_summary.md` (final matrix preset introduced in
+commit `c50de65`). Stock → **LightHead** output tokens/s (relative gain).
+All five checkpoints are listed by their actual model identifier.
 
-## Hardware and experiment settings
+| Model | TP | Decoding | C1 | C8 | C16 | C32 |
+|---|---:|---|---:|---:|---:|---:|
+| lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128 | 1 | Plain | 183.57 → **220.49** (+20.11%) | 1060.67 → **1193.67** (+12.54%) | 1619.68 → **1766.42** (+9.06%) | 2213.36 → **2392.73** (+8.10%) |
+| lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128 | 1 | EAGLE3 (3 tokens) | 250.17 → **260.49** (+4.13%) | 1424.84 → **1500.51** (+5.31%) | 1929.94 → **1954.47** (+1.27%) | 1955.14 → **2023.12** (+3.48%) |
+| lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128 | 2 | Plain | 248.45 → **278.87** (+12.24%) | 1342.66 → **1465.44** (+9.14%) | 1928.46 → **2124.59** (+10.17%) | 2610.26 → **2868.05** (+9.88%) |
+| lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128 | 2 | EAGLE3 (3 tokens) | 233.04 → **245.82** (+5.48%) | 1355.26 → **1415.80** (+4.47%) | 2173.58 → **2267.78** (+4.33%) | 2536.90 → **2837.13** (+11.83%) |
+| InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 | 1 | Plain | 89.98 → **104.33** (+15.95%) | 583.40 → **656.15** (+12.47%) | 978.63 → **1068.04** (+9.14%) | 1463.66 → **1563.68** (+6.83%) |
+| InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 | 1 | EAGLE3 (3 tokens) | 155.99 → **178.82** (+14.64%) | 902.22 → **978.29** (+8.43%) | 1335.43 → **1383.19** (+3.58%) | 1656.09 → **1647.12** (-0.54%) |
+| InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 | 2 | Plain | 152.94 → **172.35** (+12.69%) | 918.43 → **1009.73** (+9.94%) | 1417.25 → **1541.26** (+8.75%) | 1995.82 → **2121.41** (+6.29%) |
+| InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 | 2 | EAGLE3 (3 tokens) | 223.65 → **236.40** (+5.70%) | 1240.71 → **1343.47** (+8.28%) | 1731.27 → **1909.92** (+10.32%) | 2088.67 → **2310.93** (+10.64%) |
+| QuantTrio/Qwen3.6-35B-A3B-AWQ | 1 | Plain | 132.85 → **146.81** (+10.51%) | 568.52 → **600.84** (+5.68%) | 795.59 → **827.24** (+3.98%) | 1098.69 → **1147.07** (+4.40%) |
+| QuantTrio/Qwen3.6-35B-A3B-AWQ | 1 | EAGLE3 (3 tokens) | 228.17 → **247.22** (+8.35%) | 844.57 → **856.17** (+1.37%) | 1174.29 → **1209.37** (+2.99%) | 1465.88 → **1486.64** (+1.42%) |
+| QuantTrio/Qwen3.6-35B-A3B-AWQ | 2 | Plain | 183.58 → **195.68** (+6.59%) | 813.61 → **848.20** (+4.25%) | 1114.99 → **1164.38** (+4.43%) | 1534.62 → **1574.83** (+2.62%) |
+| QuantTrio/Qwen3.6-35B-A3B-AWQ | 2 | EAGLE3 (3 tokens) | 220.28 → **223.22** (+1.33%) | 1148.12 → **1187.40** (+3.42%) | 1624.03 → **1675.39** (+3.16%) | 1957.37 → **2088.61** (+6.70%) |
+| RedHatAI/Qwen3.8-27B-INT4 | 1 | Plain | 47.71 → **52.55** (+10.14%) | 289.89 → **311.91** (+7.60%) | 452.24 → **476.03** (+5.26%) | 612.53 → **638.21** (+4.19%) |
+| RedHatAI/Qwen3.8-27B-INT4 | 1 | MTP (2 tokens, Native draft) | 75.35 → **79.69** (+5.76%) | 414.47 → **427.59** (+3.17%) | 585.30 → **596.24** (+1.87%) | 581.22 → **596.83** (+2.69%) |
+| RedHatAI/Qwen3.8-27B-INT4 | 2 | Plain | 79.99 → **86.38** (+7.99%) | 437.20 → **459.12** (+5.01%) | 670.74 → **701.92** (+4.65%) | 904.32 → **938.95** (+3.83%) |
+| RedHatAI/Qwen3.8-27B-INT4 | 2 | MTP (2 tokens, Native draft) | 117.97 → **118.59** (+0.53%) | 593.03 → **611.34** (+3.09%) | 818.92 → **833.63** (+1.80%) | 816.44 → **843.08** (+3.26%) |
+| Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 1 | Plain | 116.04 → **124.22** (+7.05%) | 491.51 → **506.36** (+3.02%) | 697.27 → **703.19** (+0.85%) | 929.99 → **925.04** (-0.53%) |
+| Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 1 | MTP (2 tokens, Native draft) | 164.91 → **170.57** (+3.43%) | 701.08 → **709.76** (+1.24%) | 866.58 → **853.30** (-1.53%) | 869.43 → **860.48** (-1.03%) |
+| Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 2 | Plain | 147.27 → **151.48** (+2.86%) | 637.75 → **651.18** (+2.11%) | 885.58 → **921.67** (+4.08%) | 1148.50 → **1155.99** (+0.65%) |
+| Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 2 | MTP (2 tokens, Native draft) | 158.77 → **146.70** (-7.60%) | 874.54 → **748.39** (-14.42%) | 1276.93 → **1295.32** (+1.44%) | 1467.58 → **1479.76** (+0.83%) |
 
-| Platform | Hardware | TP | Status |
-|---|---|---|---|
-| L40S server | NVIDIA L40S × 2, 48 GB VRAM per GPU | 1, 2 | Measured below |
-| DGX Spark | NVIDIA GB10, single GPU, 128 GB unified memory | 1 | Measured below |
+Across 80 measurements, LightHead improved **74/80**, with a geometric
+mean throughput gain of **5.12%**. Plain: 39/40, +7.03%; speculative:
+35/40, +3.25%. Comparing all eight configurations at each model and
+concurrency, LightHead was fastest in 19/20 cases.
 
-- Stock: vLLM without Qrita, same model and sampling settings as LightHead; stock and speed each run twice. Gains use mean throughput, or Stock run 1 where only that value is available.
-- C = concurrency (1, 16, 32, 64); input 1024 tokens; output 128 tokens; max model length 2048; fixed output length; temperature 0.6; top-k 20; top-p 0.95.
-- `VLLM_ENABLE_V1_MULTIPROCESSING=0`; `--linear-backend auto`; performance mode; TP2 native seed + direct_fused_global + query fallback. Qwen3.5/3.6 coarse INT5, Qwen3.8/Gemma4 coarse INT7. Body quantization and coarse head bit width are different.
-- vLLM, torch, CUDA, driver, actual selected linear/MoE backend, exact commit and GPU topology were not included in the attached results. Capture them alongside the next run; do not infer exact software versions from the table.
+The strongest gains are in small and mid-sized models, especially
+ordinary Qwen3.5-4B/9B. Qwen4 TP2 MTP regresses at C1/C8.
+All results use one timed repetition per condition, so small gains and
+losses may be measurement noise.
 
-## Checkpoints
+Qwen3.5-4B TP1 EAGLE3 observed accelerated target replay only; accelerated
+draft replay was not established. EAGLE3 on the other tested configurations
+observed target and draft replay. Native MTP uses an unchanged greedy draft;
+its separate same-state audits were skipped for this throughput-only matrix.
+Startup qualification and replay evidence are not correctness proofs.
+See [same-state audits and route coverage](SERVING_RESULTS.md).
 
-| Model | Architecture | HF checkpoint |
-|---|---|---|
-| Gemma4 E4B INT4 | Dense | google/gemma-4-E4B-it-qat-w4a16-ct |
-| Qwen3.5-9B INT4 | Dense | InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 |
-| Qwen3.8-27B INT4 | Dense | RedHatAI/Qwen3.8-27B-INT4 |
-| Gemma4-26B-A4B FP8 | MoE | RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic |
-| Qwen3.6-35B-A3B INT4 | MoE | QuantTrio/Qwen3.6-35B-A3B-AWQ |
-| Gemma4-26B-A4B GPTQ INT4 G64 | MoE | InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 |
-| Gemma4-26B-A4B AWQ INT4 G32 | MoE | axteam/gemma-4-26B-A4B-it-AWQ-4bit |
+## Measurement method
 
-Gemma4 E4B is the official QAT W4A16 checkpoint. The 26B FP8, GPTQ INT4 G64, and AWQ INT4 G32 are different checkpoints.
+### Hardware and software
 
-## L40S throughput
+- NVIDIA L40S, 48 GB per GPU; TP1 uses one GPU and TP2 uses two.
+- vLLM development build reported for gpu-04: `0.1.dev26393+gf247de72b`,
+  using Model Runner V2. The original per-case Git revisions, versions,
+  checkpoint metadata, device topology and environment are in the run manifests.
+- Both arms use the same checkpoint, dtype, device(s), explicit KV-cache
+  budget, model server arguments, client requests and sampler settings.
+  No offline timing or PyTorch sampler substitution is used for these results.
+- Stock runs with `USE_LIGHTHEAD=0`; LightHead with `USE_LIGHTHEAD=1`
+  and the model-specific preset below. Both disable FlashInfer sampling
+  (`VLLM_USE_FLASHINFER_SAMPLER=0`). A separate untimed Stock witness
+  established native Triton top-k/top-p dispatch for every reported C.
+  The witness is not part of the timed servers.
 
-Each cell: **Stock vLLM → LightHead throughput (tok/s), with relative gain in parentheses.**
+### Workload
 
-| Model | Type | TP | C1 | C16 | C32 | C64 |
-|---|---|---:|---:|---:|---:|---:|
-| Qwen3.5-9B INT4 | Dense | 1 | 82.89 → **95.55** (+15.27%) | 985.44 → **1148.19** (+16.51%) | 1609.27 → **1883.27** (+17.03%) | 2285.63 → **2747.12** (+20.19%) |
-| Qwen3.5-9B INT4 | Dense | 2 | 132.31 → **140.35** (+6.07%) | 1238.65 → **1384.84** (+11.80%) | 2022.38 → **2422.79** (+19.80%) | 2912.37 → **3811.53** (+30.87%) |
-| Qwen3.8-27B INT4 | Dense | 1 | 45.24 → **48.82** (+7.91%) | 450.77 → **467.33** (+3.67%) | 705.11 → **723.89** (+2.66%) | 721.58 → **749.58** (+3.88%) |
-| Qwen3.8-27B INT4 | Dense | 2 | 71.76 → **73.35** (+2.22%) | 606.38 → **631.08** (+4.07%) | 975.06 → **1045.47** (+7.22%) | 973.82 → **1044.01** (+7.21%) |
-| Gemma4 E4B INT4 | Dense | 1 | 123.32 → **137.87** (+11.80%) | 1378.37 → **1536.44** (+11.47%) | 2377.26 → **2726.28** (+14.68%) | 3679.69 → **4530.21** (+23.11%) |
-| Gemma4 E4B INT4 | Dense | 2 | 149.57 → **149.78** (+0.14%) | 1349.42 → **1472.07** (+9.09%) | 2294.70 → **2777.92** (+21.06%) | 3494.04 → **4940.59** (+41.40%) |
-| Qwen3.6-35B-A3B INT4 | MoE | 1 | 116.83 → **127.39** (+9.04%) | 933.83 → **1018.88** (+9.11%) | 1406.52 → **1562.94** (+11.12%) | 1914.39 → **2192.66** (+14.54%) |
-| Qwen3.6-35B-A3B INT4 | MoE | 2 | 151.53 → **141.05** (-6.91%) | 1253.90 → **1301.71** (+3.81%) | 1913.70 → **2146.22** (+12.15%) | 2687.26 → **3311.58** (+23.23%) |
-| Gemma4-26B-A4B FP8 | MoE | 2 | 146.81 → **146.25** (-0.38%) | 914.13 → **964.77** (+5.54%) | 1498.14 → **1672.09** (+11.61%) | 2336.28 → **2868.88** (+22.80%) |
-| Gemma4-26B-A4B AWQ INT4 G32 | MoE | 1 | 124.11 → **142.00** (+14.41%) | 932.19 → **1016.13** (+9.00%) | 1503.21 → **1676.30** (+11.51%) | 2350.55 → **2739.75** (+16.56%) |
-| Gemma4-26B-A4B AWQ INT4 G32 | MoE | 2 | 158.10 → **157.12** (-0.62%) | 1122.75 → **1197.13** (+6.62%) | 1820.31 → **2088.27** (+14.72%) | 2752.60 → **3532.16** (+28.32%) |
+| Setting | Value |
+|---|---|
+| Dataset | Spec-Bench, pinned dataset prepared by `scripts/prepare_bench.py` |
+| Client | `vllm bench serve`, OpenAI-compatible chat completions |
+| Requests / warmups | 128 / 8 per timed C |
+| Output length | 256 tokens maximum |
+| Concurrency | 1, 8, 16, 32 |
+| Request rate | unlimited |
+| Target sampling | temperature 0.6, top-k 20, top-p 0.95 |
+| Seed | 1270000 |
+| Thinking | disabled |
+| Max model length / max batched tokens | 8192 / 32768 |
+| Prefix caching | disabled |
+| Linear backend | auto |
+| Plain decoding | FULL_AND_PIECEWISE CUDA graphs; async scheduling on |
+| Speculative decoding | PIECEWISE CUDA graphs; engine scheduling default |
+| Draft / rejection | greedy draft, standard stochastic target rejection |
+| Metric | successfully generated output tokens per second |
 
-## L40S token agreement
+Each pair has independent Stock and LightHead server lifetimes. Both arms
+receive identical client and serving settings; startup, graph capture,
+untimed witness, qualification and audits are excluded from measurement.
+The harness rejects failed or incomplete client request batches.
 
-Each cell: **E2E / same-state**.
+### Model-specific preset
 
-- ○: exact token agreement.
-- ×: mismatch.
-- −: independent Stock vLLM runs already disagree, with LightHead disabled in both runs and identical workload and seeds. This makes E2E agreement unsuitable as an isolated test of LightHead correctness.
+| Model | dtype | LH base bits | KV GiB/GPU (TP1 / TP2) | GPU utilization (TP1 / TP2) | Spec |
+|---|---|---:|---:|---:|---|
+| Qwen3.5-4B | FP16 | 5 | 4 / 4 | 0.9 / 0.9 | EAGLE3, 3 tokens |
+| Qwen3.5-9B | FP16 | 5 | 8 / 8 | 0.9 / 0.9 | EAGLE3, 3 tokens |
+| Qwen3.6-35B-A3B | FP16 | 5 | 8 / 4 | 0.9 / 0.6 | EAGLE3, 3 tokens |
+| Qwen3.8-27B | FP16 | 5 | 8 / 4 | 0.9 / 0.6 | MTP, 2 tokens |
+| Qwen4-35B-A3B | BF16 | 7 | 4 / 4 | 0.9 / 0.9 | MTP, 2 tokens |
 
-| Model | Type | TP | C1 | C16 | C32 | C64 |
-|---|---|---:|---:|---:|---:|---:|
-| Qwen3.5-9B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
-| Qwen3.5-9B INT4 | Dense | 2 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
-| Qwen3.8-27B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
-| Qwen3.8-27B INT4 | Dense | 2 | ○ / ○ | − / ○ | − / ○ | ○ / ○ |
-| Gemma4 E4B INT4 | Dense | 1 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
-| Gemma4 E4B INT4 | Dense | 2 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
-| Qwen3.6-35B-A3B INT4 | MoE | 1 | ○ / ○ | − / ○ | − / ○ | − / ○ |
-| Qwen3.6-35B-A3B INT4 | MoE | 2 | ○ / ○ | − / ○ | − / ○ | − / ○ |
-| Gemma4-26B-A4B FP8 | MoE | 2 | ○ / ○ | ○ / ○ | ○ / ○ | ○ / ○ |
-| Gemma4-26B-A4B AWQ INT4 G32 | MoE | 1 | − / ○ | − / ○ | − / ○ | − / ○ |
-| Gemma4-26B-A4B AWQ INT4 G32 | MoE | 2 | − / ○ | − / ○ | − / ○ | − / **×**\* |
+EAGLE3 draft checkpoints:
+`yuyijiong/Qwen3.5-4B-Eagle3`, `BLR2/Eagle3-Qwen3.5-9B`,
+and the converted local `drafts/qwen36_eagle3_vllm` respectively.
+Qwen4 MTP uses index sharing. Native MTP adaptive verification is disabled.
 
-\* At high concurrency, differences in FP16/BF16 logit GEMM kernels and accumulation order, together with Gemma4's logit softcap, can change rounded logits and cutoff ties. These numerical effects make exact token agreement difficult.
+The preset enables ordinary FP16 TP1 radix cutoff, ordinary TP2 exact
+Triton dense Top-k and GPU-only fallback, and Qwen4 TP2 BF16 Stock precision
+permission (plus explicit cuBLASLt dense rescue for ordinary decode).
+Spec uses the existing TP2 device-only replay path and compact greedy EAGLE3
+draft. Unmeasured speculative Top-k, tile-max and fused restore experiments
+are off; sparse speculative union is on. The results measure this combined
+preset, not the individual contribution of each optimization. These explicit
+benchmark flags are not all on in bare `USE_LIGHTHEAD=1` serving.
 
-- Qwen3.8 TP2/C64 retest: both LightHead runs matched Stock run 1 for all 64 sequences; same-state verification matched all 8,192 tokens, all on the fast path. Independent Stock repeatability was not reported for this retest; the earlier run was non-deterministic.
-- Same-state verification: 43 of 44 configurations passed, and one failed. Gemma4-26B-A4B AWQ INT4 G32, TP2/C64: **8,190/8,192 tokens matched**, with two mismatches despite verified identical hidden states and sampling inputs.
-- A separate TP2/C64 query-shadow rerun for that AWQ checkpoint matched all 8,128 checked accelerated rows and found no audited top-k candidate omissions or threshold violations. However, 17 of 520,192 retained logits differed from the native projection (maximum absolute error 0.0625). The original mismatch remains recorded above.
+## Reproduce
 
-## DGX Spark throughput
-
-Each cell: **Stock vLLM → LightHead throughput (tok/s), with relative gain in parentheses.**
-
-| Model | Type | TP | C1 | C16 | C32 | C64 |
-|---|---|---:|---:|---:|---:|---:|
-| Qwen3.5-9B INT4 | Dense | 1 | 22.06 → **27.06** (+22.67%) | 292.35 → **353.11** (+20.78%) | 464.88 → **571.63** (+22.96%) | 661.67 → **833.54** (+25.97%) |
-| Qwen3.8-27B INT4 | Dense | 1 | 12.96 → **14.78** (+14.09%) | 135.49 → **142.39** (+5.10%) | 206.86 → **218.50** (+5.63%) | 214.07 → **227.99** (+6.50%) |
-| Gemma4 E4B INT4 | Dense | 1 | 45.41 → **59.59** (+31.23%) | 536.61 → **681.94** (+27.08%) | 864.05 → **1185.31** (+37.18%) | 1265.37 → **1843.96** (+45.73%) |
-| Qwen3.6-35B-A3B INT4 | MoE | 1 | 34.35 → **40.85** (+18.92%) | 287.12 → **319.39** (+11.24%) | 414.32 → **477.84** (+15.33%) | 565.31 → **664.64** (+17.57%) |
-| Gemma4-26B-A4B GPTQ INT4 G64 | MoE | 1 | 48.88 → **67.61** (+38.31%) | 320.34 → **377.65** (+17.89%) | 506.04 → **611.07** (+20.75%) | 767.00 → **979.77** (+27.74%) |
-
-Qwen3.6 was retested with the latest TP1 Native qualification fallback. Retests of the other Spark models are pending.
-
-## Reproduce measurements
-
-Run from the repository root, in the same vLLM/LightHead container. Record exact versions and device topology before each platform's measurements. Avoid overwriting completed run directories: the benchmark rejects an existing `--out`.
-
-```bash
-git rev-parse HEAD
-nvidia-smi
-nvidia-smi topo -m
-python - <<'PY'
-import torch, vllm
-print('torch', torch.__version__, 'CUDA', torch.version.cuda)
-print('vLLM', vllm.__version__)
-for i in range(torch.cuda.device_count()):
-    print(i, torch.cuda.get_device_properties(i))
-PY
-```
-
-General helper, parameterized by device list, TP, checkpoint, dtype, coarse bits, KV-cache budget per GPU (GiB), GPU memory utilization, run directory and optional single concurrency:
-
-```bash
-export VLLM_ENABLE_V1_MULTIPROCESSING=0
-
-bench() {
-  local devices=$1 tp=$2 model=$3 dtype=$4 bits=$5 kv=$6 util=$7 run=$8
-  local -a tp_args=() cs=(1 16 32 64)
-  if [ "$#" -ge 9 ]; then cs=("$9"); fi
-  if [ "$tp" = 2 ]; then
-    tp_args=(--tp2-query-fallback --tp2-query-mode direct_fused_global)
-  fi
-  CUDA_VISIBLE_DEVICES="$devices" python scripts/benchmark_speed.py \
-    --model "$model" --dtype "$dtype" --tp "$tp" \
-    --linear-backend auto --lighthead-mode performance \
-    --batch-sizes "${cs[@]}" --max-m 64 \
-    --head-shapes $(seq 1 16) 32 64 \
-    --progressive-base-bits "$bits" "${tp_args[@]}" \
-    --gpu-memory-utilization "$util" \
-    --kv-cache-memory-bytes $((kv * 1024**3)) \
-    --input-len 1024 --output-len 128 --max-model-len 2048 --fixed-m \
-    --temperature 0.6 --sample-k 20 --top-p 0.95 \
-    --stock-repeats 2 --speed-repeats 2 --assume-rn --out "$run" && \
-  if [ "${VERIFY_SAME_STATE:-1}" = 1 ]; then
-    CUDA_VISIBLE_DEVICES="$devices" python scripts/verify_same_state.py \
-      --from-run "$run" --assume-rn --out "${run}_same_state"
-  fi
-}
-```
-
-These commands reconstruct the supplied benchmark commands; inspect each run's `c*/stock1/config.json` for authoritative settings. Use a pinned local HF snapshot path when repeating after upstream changes.
-
-### L40S TP1
+From the repository root, in a compatible vLLM/CUDA container.
+The local converted Qwen3.6 EAGLE3 draft must already be available.
+Keep the exact same checkpoint revision and software environment in both arms.
 
 ```bash
-bench 0 1 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.9 runs/rfc_qwen35_9b_tp1
-bench 0 1 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 12 0.9 runs/rfc_qwen38_tp1
-bench 0 1 google/gemma-4-E4B-it-qat-w4a16-ct bfloat16 7 4 0.9 runs/rfc_gemma4_e4b_tp1
-bench 0 1 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 8 0.9 runs/rfc_qwen36_tp1
-bench 0 1 axteam/gemma-4-26B-A4B-it-AWQ-4bit bfloat16 7 8 0.9 runs/rfc_gemma4_awq_tp1
+python -m pip install -e . --no-deps
+python scripts/prepare_bench.py
+
+python scripts/benchmark_matrix.py \
+  --final-qwen --skip-mtp-shadow --repeats 1 \
+  --out runs/qwen_final
 ```
 
-### L40S TP2
+The controller runs all 20 pairs (40 timed server configurations);
+every pair is measured at all four concurrency levels.
+For a publication-quality repetition use `--repeats 3` with a fresh output
+directory, and report median plus min/max. Do not combine timing
+numbers from different sampler, cache, scheduler, graph or hardware settings.
+
+To inspect the exact generated commands without loading models:
 
 ```bash
-bench 0,1 2 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.9 runs/rfc_qwen35_9b_tp2
-bench 0,1 2 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 4 0.6 runs/rfc_qwen38
-bench 0,1 2 google/gemma-4-E4B-it-qat-w4a16-ct bfloat16 7 4 0.9 runs/rfc_gemma4_e4b_tp2
-bench 0,1 2 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 4 0.6 runs/rfc_qwen36
-bench 0,1 2 axteam/gemma-4-26B-A4B-it-AWQ-4bit bfloat16 7 8 0.9 runs/rfc_gemma4_awq_tp2
-bench 0,1 2 RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic bfloat16 7 4 0.6 runs/rfc_gemma4
+python scripts/benchmark_matrix.py \
+  --final-qwen --skip-mtp-shadow --repeats 1 \
+  --out runs/qwen_final --dry-run
 ```
 
-### DGX Spark
+Use `--devices 0,1` to select GPUs, `--qwen36-draft` for a different local
+converted draft, and `--qwen35-4b-draft` or `--qwen4-model` for explicitly
+different checkpoints (use a fresh matrix directory if settings change).
+The default output files are:
 
-Run on the GB10 host, TP1 only. Reproduce the benchmark in `runs/spark_latest`. Same checkpoint and sampling settings; check unified-memory availability and native quantization support; adjust KV budget only when required and document any changes. Use GPU memory utilization 0.75 for unified memory; keep the explicit KV budget identical between Stock and LightHead.
+- `matrix_summary.md` and `matrix_summary.csv`: all completed pairs.
+- `matrix_manifest.json`: pinned workload, preset and attempts.
+- `<case>/attempt-NNN*/manifest.json`: per-run settings and provenance.
+- `speed.csv`, `summary.csv`: repetitions, throughput and latency.
+- `qrita_evidence.json`, `route_coverage.json`, server and client logs:
+  sampler evidence, observed route coverage where available and diagnostics.
+
+After an interruption or code fix, rerun the same command with the same
+output directory. Qualified completed pairs are skipped; completed Stock
+arms are reused after compatibility checks; unsuccessful attempts retain
+numbered logs and are retried. Preserve per-case revisions when comparisons
+span a code fix. Use a fresh output directory for a changed workload,
+checkpoint or preset. The matrix continues after a failed case and returns
+nonzero if cases are incomplete. Do not treat missing replay or qualification
+as a successful acceleration result.
 
 ```bash
-bench 0 1 InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 half 5 8 0.75 runs/spark_latest/rfc_qwen35_9b_tp1
-bench 0 1 RedHatAI/Qwen3.8-27B-INT4 bfloat16 7 12 0.75 runs/spark_latest/rfc_qwen38_tp1
-bench 0 1 google/gemma-4-E4B-it-qat-w4a16-ct bfloat16 7 4 0.75 runs/spark_latest/rfc_gemma4_e4b_tp1
-bench 0 1 QuantTrio/Qwen3.6-35B-A3B-AWQ half 5 8 0.75 runs/spark_latest/rfc_qwen36_tp1
-bench 0 1 InfiniCloud/gemma-4-26B-A4B-it-GPTQ-INT4-G64 bfloat16 7 8 0.75 runs/spark_latest/rfc_gemma4_int4_tp1
+cat runs/qwen_final/matrix_summary.md
 ```
 
-## Benchmark output files
+## Correctness checks (separate from throughput)
 
-Each run records throughput in `speed.csv` and `summary.csv`, independent sequence/token agreement in `accuracy.csv`, and same-state agreement in the corresponding diagnostic run's `accuracy.csv`. The manifest and worker configurations retain the original model identifier independently of the local checkpoint path.
+The command above intentionally skips the separate MTP same-state audit.
+Remove `--skip-mtp-shadow` to require it before MTP timing; use a fresh
+output directory for independent audit-gated measurements. For ordinary
+and EAGLE3 serving audits, see the [diagnostic instructions](SERVING_BENCHMARKS.md).
+Compare the same hidden states, actual sampling parameters, native reference
+and random state. Independent Stock runs can themselves diverge; identical
+hidden-state tests isolate head and sampler differences. Neither a sampled
+PASS nor startup qualification is a universal floating-point equivalence proof.
+Historical unsupported or mismatched cases remain documented separately.
+

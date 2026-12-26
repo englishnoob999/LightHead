@@ -1,8 +1,8 @@
-# L40S HTTP serving results
+# Earlier L40S same-state audits and route diagnostics
 
-Measurements reported on 2026-12-25. The README summarizes the latest
-available measurements. Historical offline numbers use a different workload
-and sampler baseline and should not be combined with these.
+Measurements reported on 2026-12-25. The current throughput matrix and
+measurement method are in [BENCHMARKS.md](BENCHMARKS.md). The checks below
+were collected on earlier revisions and are not a new audit of that matrix.
 
 ## Setup and provenance
 
@@ -19,9 +19,8 @@ and sampler baseline and should not be combined with these.
   PIECEWISE and the engine's speculative scheduling default.
   Both arms use identical vLLM settings. INT4 is model-weight quantization,
   not LightHead's progressive screening bit width.
-- Reported throughput is one repeat per condition, not a confidence interval.
-  Stock is reused from `runs/server_night`. Final publication should rerun
-  at least three repeats with identical settings.
+- The natural route coverage was sampled from earlier one-repeat runs
+  with Stock reused from `runs/server_night`. These are diagnostic statistics.
 - Qwen3.5: `InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128`, FP16, progressive INT5,
   `BLR2/Eagle3-Qwen3.5-9B` draft. Source: `runs/refactor_after`, revision
   `2856403`, same-state audit `runs/final_audit` at `d3b2750`.
@@ -52,8 +51,11 @@ memory was 1,112,653,824 bytes (about 1.04 GiB) per GPU.
 
 These are same-state tests, not independent E2E repeatability or
 unconditional exactness proofs. Native descriptor and point-rescore
-compatibility are tested empirically. The historical Gemma C64
-mismatches are not resolved by these C<=32 measurements.
+compatibility are tested empirically. The historical Gemma4-26B-A4B AWQ INT4 G32 TP2/C64 same-state check had
+2 mismatches out of 8,192 tokens. A separate query-shadow retest found
+17 of 520,192 retained logits differing from Native (maximum absolute
+error 0.0625) despite no audited candidate omissions. These older correctness
+findings are not resolved by the C<=32 measurements.
 
 ## Natural route coverage (different sampling scopes)
 
@@ -71,19 +73,10 @@ not natural coverage; missing evidence is not zero.
 
 ## Historical TP2 regression and recovery
 
-Before device-only recovery, HTTP results for Gemma4 BF16 TP2 were
-180.30 / 823.30 / 1210.57 / 1752.71 tok/s, below Stock at all four
-concurrencies. Current measured LightHead values are
-207.64 / 895.71 / 1323.96 / 1901.42, an improvement of approximately
-15.16 / 8.80 / 9.37 / 8.49 percent over the previous LightHead run.
-
-The old Qwen3.6 TP2 run was also slower than Stock
-(158.27 / 728.58 / 1010.89 / 1372.84 versus
-184.19 / 812.31 / 1126.38 / 1550.11 tok/s).
-The new TP2 results are 187.71 / 834.76 / 1150.08 / 1583.08 tok/s
-(+1.91 / +2.76 / +2.10 / +2.13 percent vs Stock). This supersedes the
-old negative-throughput result. The corresponding new same-state Native audit
-has not yet been reported; no new accuracy claim is made for this model.
+CPU-side decision synchronization caused regressions when the Stock engine
+could use asynchronous scheduling. Device-only recovery improves this path.
+The corresponding newer same-state audits and reported throughput should
+be considered separately; see [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Reproduce
 
