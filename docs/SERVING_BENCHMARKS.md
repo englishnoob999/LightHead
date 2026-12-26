@@ -361,3 +361,16 @@ reduction schemes fail closed. Signature-only or bitwise-only fallback is
 not accepted in this experiment, and only exact-M qualified replay is enabled.
 This does not prove all-input identity of opaque kernels or implement bounds
 for actual BF16 intermediate reductions. No change to the legacy default.
+
+### Model graph breakdown
+
+For ordinary TP2 decode, use `scripts/profile_decode_stages.py --model-graph-breakdown`
+(with `--bf16-stock-precision` when testing BF16 parity). This adds current-stream
+CUDA events directly around the model's Python CUDA Graph replay calls, excluding
+sampler replay, and samples host wall time in the execute wrapper and LightHead
+scheduler eligibility policy. It reports observed graph coverage, graph timing,
+time before the first replay and remaining model/other time after/between
+replays, context lengths, and host times. Unobserved graph calls or other-stream
+replays are not zeros. Host times overlap GPU spans and are not additive;
+this is diagnostic, not a throughput measurement. It does not change serving
+routes or introduce CUDA synchronization.

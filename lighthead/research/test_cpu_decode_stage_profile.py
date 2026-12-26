@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 import json
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from . import decode_profile_hook as hook,decode_stage_benchmark as bench,server_benchmark as b
@@ -55,6 +56,86 @@ class DecodeStageTests(unittest.TestCase):
                 self.assertEqual(r['stock_head_us'],1000)
                 self.assertEqual(r['inter_call_gap_us'],0 if nested else 1000)
                 self.assertEqual(r['model_other_us'],6000 if nested else 5000)
+
+    def test_model_graph_breakdown_excludes_sample_and_tracks_host(self):
+        for nested in (True,False):
+            with self.subTest(nested=nested),tempfile.TemporaryDirectory() as d:
+                p=Path(d);(p/'phase.txt').write_text('C1')
+                cuda=FakeCuda();trace=hook.Trace(NS(cuda=cuda),'gpu',p,0,every=1,model_graph=True)
+                trace.graph_hook_ready=trace.policy_hook_ready=True
+                trace.begin(schedule(new=True,count=3));trace.finish_execute()
+                trace.begin(schedule());trace.in_execute=True;trace.thread=threading.get_ident()
+                trace.frame['policy_calls']=1;trace.frame['policy_ns']=6500
+                cuda.clock=1;mark=trace.graph_begin()
+                cuda.clock=4;trace.graph_end(mark,2100)
+                cuda.clock=5;mark=trace.graph_begin()
+                cuda.clock=6;trace.graph_end(mark,3100)
+                cuda.clock=7
+                if not nested:
+                    trace.frame['execute_host_ns']=100000
+                    trace.in_execute=False;trace.finish_execute()
+                trace.begin_sample(NS(num_reqs=1,logits_indices=NS(numel=lambda:1),num_draft_tokens=0))
+                trace.in_sample=True
+                self.assertIsNone(trace.graph_begin())
+                cuda.clock=9;trace.frame['sample_host_ns']=30000
+                trace.in_sample=False;trace.finish_sample()
+                if nested:
+                    cuda.clock=10;trace.frame['execute_host_ns']=130000
+                    trace.in_execute=False;trace.finish_execute()
+                row=json.loads((p/'rank0.jsonl').read_text())
+                self.assertTrue(row['model_graph_observed'])
+                self.assertEqual(row['model_graph_calls'],2)
+                self.assertEqual(row['model_graph_us'],4000)
+                self.assertEqual(row['model_before_graph_us'],1000)
+                self.assertEqual(row['model_outside_graph_after_us'],3000 if nested else 2000)
+                self.assertEqual(row['model_graph_submit_cpu_us'],5.2)
+                self.assertEqual(row['model_execute_host_us'],100)
+                self.assertEqual(row['model_policy_cpu_us'],6.5)
+                row2=dict(row,model_graph_observed=False,model_graph_us=None)
+                a=bench.aggregate([row,row2])[0]
+                self.assertEqual(a['model_graph_samples'],1)
+                self.assertEqual(a['model_graph_pct'],50)
+                self.assertEqual(a['model_graph_us'],4000)
+
+    def test_model_graph_other_stream_missing_not_zero(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);(p/'phase.txt').write_text('C1')
+            cuda=FakeCuda();trace=hook.Trace(NS(cuda=cuda),'gpu',p,0,every=1,model_graph=True)
+            trace.graph_hook_ready=True
+            trace.begin(schedule(new=True,count=3));trace.finish_execute()
+            trace.begin(schedule());trace.in_execute=True;trace.thread=threading.get_ident()
+            saved=cuda.st;cuda.st=object()
+            self.assertIsNone(trace.graph_begin())
+            cuda.st=saved;cuda.clock=5
+            trace.in_execute=False;trace.finish_execute()
+            cuda.clock=6;trace.begin_sample(NS(num_reqs=1,logits_indices=NS(numel=lambda:1),num_draft_tokens=0))
+            cuda.clock=7;trace.finish_sample()
+            row=json.loads((p/'rank0.jsonl').read_text())
+            self.assertFalse(row['model_graph_observed'])
+            self.assertEqual(row['model_graph_missed'],1)
+            self.assertIsNone(row['model_graph_us'])
+
+    def test_graph_and_policy_hooks_only_active_model(self):
+        from lighthead.sampling.policy import Policy
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);(p/'phase.txt').write_text('C1')
+            cuda=FakeCuda()
+            class Graph:
+                def replay(self):cuda.clock+=2;return 42
+            cuda.CUDAGraph=Graph
+            t=NS(cuda=cuda);trace=hook.Trace(t,'gpu',p,0,every=1,model_graph=True)
+            original=Policy.update
+            try:
+                hook.install_model_graph_hooks(trace,t)
+                graph=Graph();self.assertEqual(graph.replay(),42)
+                trace.begin(schedule(new=True,count=3));trace.finish_execute()
+                trace.begin(schedule());trace.in_execute=True;trace.thread=threading.get_ident()
+                pol=Policy(20,.95,.6);pol.update(schedule())
+                self.assertEqual(graph.replay(),42)
+                trace.in_sample=True;graph.replay();pol.update(schedule());trace.in_sample=False
+                self.assertEqual(trace.frame['policy_calls'],1)
+                self.assertEqual(len(trace.frame['graphs']),1)
+            finally:Policy.update=original
 
     def test_unready_events_wait_without_synchronize(self):
         with tempfile.TemporaryDirectory() as d:

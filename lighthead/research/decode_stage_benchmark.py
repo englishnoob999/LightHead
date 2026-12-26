@@ -20,6 +20,7 @@ def parser():
     p.set_defaults(out=Path('runs/moe_decode_stages'),repeats=1)
     p.add_argument('--case',nargs='+',choices=[c.key for c in CASES],default=[c.key for c in DEFAULT_CASES])
     p.add_argument('--bf16-stock-precision',action='store_true',help='Preserve Stock BF16 reduction permission for the LightHead arm')
+    p.add_argument('--model-graph-breakdown',action='store_true',help='Profile model CUDA Graph spans and host request-admission time (diagnostic only)')
     p.add_argument('--every',type=int,default=8,help='Sample one out of every N pure decode steps')
     p.add_argument('--min-samples',type=int,default=5)
     return p
@@ -67,11 +68,23 @@ def aggregate(rows):
         mean=lambda k:statistics.mean(r[k] for r in rs)
         total=mean('total_us');sample=mean('head_sample_us')
         head=statistics.mean(r['stock_head_us'] for r in rs) if all(r['stock_head_us'] is not None for r in rs) else None
-        answer.append(dict(c=c,m=m,samples=len(rs),total_us=total,
+        row=dict(c=c,m=m,samples=len(rs),total_us=total,
             model_other_us=mean('model_other_us'),inter_call_gap_us=mean('inter_call_gap_us'),
             head_sample_us=sample,head_sample_pct=100*sample/total,
             stock_head_us=head,stock_sample_other_us=sample-head if head is not None else None,
-            theoretical_speedup_pct=100*(total/(total-sample)-1) if total>sample else None))
+            theoretical_speedup_pct=100*(total/(total-sample)-1) if total>sample else None)
+        if any('model_graph_observed' in r for r in rs):
+            graph=[r for r in rs if r.get('model_graph_observed')]
+            def present_mean(rr,k):
+                return statistics.mean(r[k] for r in rr) if rr and all(r.get(k) is not None for r in rr) else None
+            row.update(model_graph_samples=len(graph),model_graph_pct=100*len(graph)/len(rs),
+                       model_graph_subset_other_us=present_mean(graph,'model_other_us'))
+            for k in ('model_graph_calls','model_graph_us','model_before_graph_us',
+                      'model_outside_graph_after_us','model_graph_submit_cpu_us'):
+                row[k]=present_mean(graph,k)
+            for k in ('model_execute_host_us','model_policy_calls','model_policy_cpu_us','model_graph_missed','context_mean','context_max'):
+                row[k]=present_mean(rs,k)
+        answer.append(row)
     return answer
 
 
@@ -101,6 +114,25 @@ def summarize(a,records,states):
             'Model/other and inter-call gap are reported separately in decode_stages.csv. Span includes current-stream idle time and relevant waits; excludes HTTP queueing and cross-request overlap.',
             'Exact-M samples come from pure decode only; missing/too few samples are shown as —. Inspect per-case server.log for optional device replay evidence.',
             'Do not use diagnostic client throughput as a performance comparison.']
+    if getattr(a,'model_graph_breakdown',False):
+        graph_keys=('model_graph_subset_other_us','model_graph_us','model_before_graph_us',
+                    'model_outside_graph_after_us','model_graph_submit_cpu_us')
+        host_keys=('model_execute_host_us','model_policy_cpu_us')
+        lines+=['','## Model CUDA Graph breakdown (µs)','',
+                '| Case | C/M | Mode | Observed graph / total | Model other (graph subset) | Graph span | Before graph | After/between graphs | Graph submit CPU | Execute CPU* | Policy CPU* |',
+                '|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|']
+        for case in a.case:
+            for c in a.concurrency:
+                for mode in ('stock','lighthead'):
+                    r=lookup.get((case,mode,c,c),{})
+                    n=r.get('samples',0);g=r.get('model_graph_samples',0)
+                    vals=[case,str(c),mode,f'{g}/{n}']
+                    vals += [fmt(r.get(k)) if g>=a.min_samples else '—' for k in graph_keys]
+                    vals += [fmt(r.get(k)) if n>=a.min_samples else '—' for k in host_keys]
+                    lines.append('| '+' | '.join(vals)+' |')
+        lines+=['','Graph span is the current-stream interval around observed model CUDA Graph replay(s), not a sum of kernel durations. Before + Graph + After/between = model other on the observed subset.',
+                'No graph observation (including other-stream replays) means missing, not zero. Sampler replay is excluded. Graph and Stock/LH samples may see different context/token states; mean and maximum context lengths are recorded in CSV.',
+                '* Execute and Policy are host wall times (nested sampling excluded from Execute), not additive to GPU spans. Policy is only the LightHead scheduler eligibility check; zero means no calls observed. Graph submit CPU is measured inside the graph subset. Compare only states with similar graph coverage.']
     for state in states:
         if state['mode']=='lighthead':
             ev=state.get('device_evidence') or {}
@@ -129,14 +161,14 @@ def main(argv=None):
         checkpoint=b.checkpoint_metadata(args)  # both servers pinned to same revision
         (a.out/case.key).mkdir()
         write(a.out/case.key/'profile_manifest.json',dict(case=case.key,checkpoint=checkpoint,
-              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
+              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
         for mode in ('stock','lighthead'):
             folder=a.out/case.key/mode;folder.mkdir(parents=True)
             (folder/'phase.txt').write_text('idle')
             error=None
             try:
                 print(f'[decode profile] {case.key} {mode}',flush=True)
-                with b.server(args,mode,folder/'server.log',stage_profile_dir=folder,stage_profile_every=a.every):
+                with b.server(args,mode,folder/'server.log',stage_profile_dir=folder,stage_profile_every=a.every,**({'stage_profile_model_graph':True} if a.model_graph_breakdown else {})):
                     for c in a.concurrency:
                         (folder/'phase.txt').write_text(f'C{c}')
                         b.run_client(args,c,folder/f'c{c}.log')
