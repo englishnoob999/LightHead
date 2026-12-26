@@ -43,7 +43,7 @@ The subsequent Qwen3.5-4B TP1 EAGLE3 Native compact draft audit also passed
 Gemma4-26B BF16 TP2 also passed 24,155 checked rows. These tests are
 empirical, not a universal floating-point proof, and do not establish
 bitwise agreement for every configuration in the new throughput matrix.
-See [audit results, coverage and known limitations](docs/BENCHMARKS.md#correctness-checks-separate-from-throughput).
+See [correctness checks and known limitations](docs/BENCHMARKS.md#correctness-checks-separate-from-throughput).
 
 ## How it works
 
@@ -55,7 +55,7 @@ See [audit results, coverage and known limitations](docs/BENCHMARKS.md#correctne
 
 The full-vocabulary pass uses low-bit arithmetic, and the 16-bit pass usually
 projects only a small set of candidates. See the [technical report](docs/TECHNICAL_REPORT.md)
-for the algorithm and [error bounds](docs/bounds_directed_proof.md).
+for the algorithm and mathematical proof.
 
 ## Quick start
 
@@ -97,6 +97,4 @@ target/draft replay determine acceleration eligibility.
 
 - [Benchmarks, reproducibility and correctness checks](docs/BENCHMARKS.md)
 - [Technical report](docs/TECHNICAL_REPORT.md)
-- [Directed error-bound proof](docs/bounds_directed_proof.md)
-- [Residual metadata proof](docs/core_metadata_proof.md)
 - [Tensor parallel correctness contract](lighthead/integration/tensor_parallel/PROOF.md)

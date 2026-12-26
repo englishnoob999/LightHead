@@ -17,15 +17,21 @@ LightHead separates candidate search from sampling. It first computes an INT5 ap
 
 Let $w_i$ denote an original weight row and $q_i$ its INT5 approximation with group-wise scales. LightHead represents the residual progressively:
 
-$$w_i=q_i+r_i^{(1)}+r_i^{(2)}+r_i^{(3)}+\varepsilon_i.$$
+$$
+w_i=q_i+r_i^{(1)}+r_i^{(2)}+r_i^{(3)}+\varepsilon_i.
+$$
 
 Each residual plane consists of one-bit signs and group-wise scales:
 
-$$r^{(\ell)}_{it}=a^{(\ell)}_{i,g(t)}b^{(\ell)}_{it},\qquad b^{(\ell)}_{it}\in\{-1,+1\},\quad \ell=1,2,3.$$
+$$
+r^{(\ell)}_{it}=a^{(\ell)}_{i,g(t)}b^{(\ell)}_{it},\qquad b^{(\ell)}_{it}\in\{-1,+1\},\quad \ell=1,2,3.
+$$
 
 Each plane is fitted to the residual left by the preceding representation. After $j$ refinements, the approximation is
 
-$$q_i^{(j)}=q_i+\sum_{\ell=1}^{j}r_i^{(\ell)}.$$
+$$
+q_i^{(j)}=q_i+\sum_{\ell=1}^{j}r_i^{(\ell)}.
+$$
 
 Unlike a uniform eight-bit projection, only the five-bit base is evaluated across the full vocabulary. Each subsequent plane is evaluated on the remaining non-seed candidates. The three refinements progressively narrow conservative intervals for the native logits, allowing candidates to be discarded without reading their remaining planes.
 
@@ -33,19 +39,23 @@ The auxiliary representation requires five base bits and three residual bits per
 
 ## 2. Conditional candidate-containment certificate
 
-The following derivation describes the primary FP16 path. It summarizes the numerical contracts in [the directed-bound proof](bounds_directed_proof.md) and [the metadata proof](core_metadata_proof.md), with the current weighted grouping and partial-GEMM seed construction.
+The following derivation describes the primary FP16 path. The guarantee is candidate containment for each hidden state, including all boundary ties, under the arithmetic assumptions stated below. It is not a proof of all opaque GPU arithmetic or of BF16 reduced-precision accumulation.
 
 ### 2.1 Arithmetic model
 
-Let $h$ be a finite FP16 hidden state, $w_i$ the original FP16 vocabulary row, and $z_i$ the finite FP16 logit produced by the full native projection. The proof assumes normal FP32 round-to-nearest arithmetic (or corresponding FP32 FMA), with at most $2D+2$ roundings along any product-to-output path, followed by FP16 round-to-nearest-even. It excludes additional lower-precision reductions, operand flushing or undocumented arithmetic that violates this model, and overflow. The Humming coarse projection has a separate contract covering its decoded operands and accumulation.
+Let $h$ be a finite FP16 hidden state, $w_i$ the original FP16 vocabulary row, and $z_i$ the finite FP16 logit produced by the full native projection. The proof assumes normal FP32 round-to-nearest arithmetic (or corresponding FP32 FMA), with at most $2D+2$ roundings along any product-to-output path, followed by FP16 round-to-nearest-even. It excludes additional lower-precision reductions, operand flushing or undocumented arithmetic that violates this model, and overflow. The Humming coarse projection independently assumes the same accumulation model, with each decoded base operand either the exact stored integer times its FP16 scale or that product rounded to FP16. Both paths require finite intermediates and exclude undocumented arithmetic outside these assumptions.
 
-Set $u=2^{-24}$, $n=2D+2$ and
+Set $u=2^{-24}$, $n=2D+2$, assume $nu<1$, and define
 
-$$\gamma_n=\frac{nu}{1-nu}.$$
+$$
+\gamma_n=\frac{nu}{1-nu}.
+$$
 
-Under the stated model, the native pre-rounding error is bounded by
+Under the stated model, the standard product-of-rounding-errors bound gives a native pre-rounding error no greater than
 
-$$E_i=\gamma_n\lVert h\rVert_2\lVert w_i\rVert_2.$$
+$$
+E_i=\gamma_n\lVert h\rVert_2\lVert w_i\rVert_2.
+$$
 
 The same form applies to the approximate dot product using the norm of its permitted decoded operands. These are conservative analytical bounds, not tolerances fitted to benchmark outcomes.
 
@@ -53,15 +63,27 @@ The same form applies to the approximate dot product using the norm of its permi
 
 For a finite FP16 coarse logit $c_i$, a conservative bound on its inverse rounding cell is
 
-$$\rho(c_i)=|c_i|2^{-10}+2^{-25}.$$
+$$
+\rho(c_i)=|c_i|2^{-10}+2^{-25}.
+$$
 
-Let $Q_i$ bound the norm of the elementwise maximum magnitude of the two permitted base representations. Define
+Let $q_{it}$ denote the exact dyadic value decoded from a stored integer and FP16 scale. The actual base operand $\widetilde q_{it}$ may equal $q_{it}$ or $\mathrm{RN}_{16}(q_{it})$. Define an upper bound
 
-$$B_i=\gamma_n\lVert h\rVert_2 Q_i+\rho(c_i).$$
+$$
+Q_i\ge\left\|\bigl(\max(|q_{it}|,|\mathrm{RN}_{16}(q_{it})|)\bigr)_t\right\|_2.
+$$
 
-Then an enclosure for the unrounded approximate dot product is
+Define
 
-$$[A_{i,0}^{-}, A_{i,0}^{+}]=[\mathrm{RD}(c_i-B_i), \mathrm{RU}(c_i+B_i)]$$
+$$
+B_i=\gamma_n\lVert h\rVert_2 Q_i+\rho(c_i).
+$$
+
+An enclosure for the unrounded approximate dot product is
+
+$$
+[A_{i,0}^{-}, A_{i,0}^{+}]=[\mathrm{RD}(c_i-B_i), \mathrm{RU}(c_i+B_i)]
+$$
 
 where RD and RU denote downward and upward rounding. Nonnegative radii and norms are evaluated with outward rounding.
 
@@ -69,31 +91,65 @@ where RD and RU denote downward and upward rounding. Nonnegative radii and norms
 
 The runtime evaluates each accessed residual plane with directed products and reductions and adds the resulting interval to the preceding dot-product interval. The resulting $[A_{i,j}^-,A_{i,j}^+]$ encloses the dot product of $h$ with the actual decoded base plus the first $j$ residuals.
 
-Let $d_t$ be the positive, bounded power-of-two diagonal associated with channel $t$. For each disjoint certificate group $G$, define upward bounds
+To cover either decoded base representation, define the elementwise residual envelope
 
-$$H_G\ge\lVert(h_t/d_t)_{t\in G}\rVert_2,\qquad R_{i,j,G}\ge\lVert(d_t e_{i,j,t})_{t\in G}\rVert_2.$$
+$$
+e_{i,j,t}=\max\left(
+\left|w_{it}-q_{it}-\sum_{\ell=1}^{j}r_{it}^{(\ell)}\right|,
+\left|w_{it}-\mathrm{RN}_{16}(q_{it})-\sum_{\ell=1}^{j}r_{it}^{(\ell)}\right|
+\right).
+$$
+
+Let $d_t$ be the positive, bounded power-of-two diagonal associated with channel $t$. The groups form a disjoint partition of the hidden dimension. For each group $G$, define upward bounds
+
+$$
+H_G\ge\lVert(h_t/d_t)_{t\in G}\rVert_2,\qquad R_{i,j,G}\ge\lVert(d_t e_{i,j,t})_{t\in G}\rVert_2.
+$$
 
 Group-wise Cauchy–Schwarz gives
 
-$$\left|h^\top(w_i-q_i^{(j)})\right|\le\sum_G H_G R_{i,j,G}=R_{i,j}.$$
+$$
+\begin{aligned}
+\left|h^\top(w_i-q_i^{(j)})\right|
+&\le \sum_G \left\|(h_t/d_t)_{t\in G}\right\|_2
+             \left\|(d_t(w_{it}-q_{it}^{(j)}))_{t\in G}\right\|_2\\
+&\le \sum_G H_G R_{i,j,G}=R_{i,j}.
+\end{aligned}
+$$
 
 Here $q_i^{(j)}$ refers to the actual permitted decoded base plus its residuals. Including $E_i$, an interval for the native FP16 output is
 
-$$[L_{i,j},U_{i,j}]=\left[\mathrm{RN}_{16}(\mathrm{RD}(A_{i,j}^{-}-(R_{i,j}+E_i))),\ \mathrm{RN}_{16}(\mathrm{RU}(A_{i,j}^{+}+(R_{i,j}+E_i)))\right].$$
+$$
+\begin{aligned}
+b_{i,j}&=\mathrm{RU}(R_{i,j}+E_i),\\
+L_{i,j}&=\mathrm{RN}_{16}\bigl(\mathrm{RD}(A_{i,j}^{-}-b_{i,j})\bigr),\\
+U_{i,j}&=\mathrm{RN}_{16}\bigl(\mathrm{RU}(A_{i,j}^{+}+b_{i,j})\bigr).
+\end{aligned}
+$$
 
 The implementation rounds the radius sum upward and intersects each newly constructed interval with previous valid intervals. Intersection preserves containment and ensures that refinement cannot widen the surviving interval. The arithmetic used to evaluate the bounds is outward-rounded.
 
 ### 2.4 Safe threshold and theorem
 
-Let $S$ be a set of at least $k$ distinct seeds. In the FP16 implementation, each seed's partial-GEMM result $s_i$ supplies a conservative interval for the native logit using radius $2E_i+\rho(s_i)$. The two accumulation-error terms account for both the partial and full GEMM. Thus the threshold construction does not require an assumption that the seed output already equals the full output bit for bit; it requires the stated arithmetic model for both operations.
+Let $S$ be a set of at least $k$ distinct seeds. In the FP16 implementation, each seed's partial-GEMM result $s_i$ supplies a conservative interval for the native logit using radius $2E_i+\rho(s_i)$. The two accumulation-error terms account for both the partial and full GEMM. A lower endpoint is
+
+$$
+L_i^{\mathrm{seed}}=\mathrm{RN}_{16}\bigl(\mathrm{RD}(s_i-\mathrm{RU}(2E_i+\rho(s_i)))\bigr).
+$$
+
+Thus the threshold construction does not require an assumption that the seed output already equals the full output bit for bit; it requires the stated arithmetic model for both operations.
 
 Let $T$ be the $k$-th largest seed lower endpoint and let $\tau$ be the $k$-th largest native logit over the entire vocabulary. Then
 
-$$T\le\mathrm{kth}_{i\in S}z_i\le\tau.$$
+$$
+T\le\mathrm{kth}_{i\in S}z_i\le\tau.
+$$
 
 For any token with $U_i<T$, containment implies
 
-$$z_i\le U_i<T\le\tau.$$
+$$
+z_i\le U_i<T\le\tau.
+$$
 
 Consequently, it cannot belong to the native top-$k$ support. Retaining all IDs with $U_i\ge T$, together with the seeds, preserves every native top-$k$ candidate, including all boundary ties. Invalid intervals, invalid candidate lists and nonfinite values cause fallback rather than unsafe pruning.
 
@@ -159,4 +215,40 @@ reference and does not establish universal bitwise equivalence.
 
 LightHead uses low-bit arithmetic to search, not to approximate the final sampling logits. The INT5 projection and three one-bit residual refinements progressively eliminate irrelevant candidates, while original-precision recomputation and fallback preserve reference-compatible sampling under the stated numerical conditions. The five-model HTTP benchmark demonstrates benefits across most measured conditions, particularly small/mid-sized models and ordinary decoding. Earlier same-state agreement tests are separate from the throughput matrix. The analytical guarantee concerns candidate containment; bitwise GEMM equivalence and E2E reproducibility remain empirically evaluated properties.
 
-For the full numerical contracts, see [Directed error-bound proof](bounds_directed_proof.md) and [Residual metadata and threshold proof](core_metadata_proof.md). See [README](../README.md), [benchmarks and audit evidence](BENCHMARKS.md), and the [tensor parallel correctness contract](../lighthead/integration/tensor_parallel/PROOF.md).
+See [README](../README.md), [benchmarks and correctness checks](BENCHMARKS.md), and the [tensor parallel correctness contract](../lighthead/integration/tensor_parallel/PROOF.md).
+
+## Appendix A. Numerical details
+
+### A.1 Constructing conservative metadata
+
+The error envelopes in Section 2.3 are derived from the actual packed integer codes and stored FP16 scales. These values, the original FP16 weights, and the signed residual planes are dyadic rationals. In the supported bounded FP16 representation, their sums and differences are multiples of $2^{-24}$. When their magnitudes are below $2^{23}$, the integer coefficients have fewer than 48 significant bits, so the differences can be computed exactly in binary64. Nonfinite operands or values outside the supported range are not certified.
+
+The diagonal is a power of two with $1/16\le d_t\le16$. Scaling by $d_t$ or its reciprocal is exact in the supported range when represented in FP32. Nonnegative residual magnitudes are rounded upward to FP32 before constructing each norm bound:
+
+$$
+R_{i,j,G}\ge \sqrt{\sum_{t\in G}(d_t e_{i,j,t})^2}.
+$$
+
+For nonnegative summands, rounding every product, sum and square root upward preserves this inequality by monotonicity. The same method bounds the hidden and weight norms. Masked padding contributes no term. The quantization objective may improve the tightness of these bounds, but correctness does not depend on the quality of that objective.
+
+### A.2 Outward rounding
+
+For any finite supported exact operation on floating-point operands,
+
+$$
+\mathrm{RD}(a\circ b)\le a\circ b\le\mathrm{RU}(a\circ b).
+$$
+
+A directed reduction encloses the exact sum inductively: adding two lower endpoints and rounding downward gives a lower endpoint for their sum, and rounding the sum of upper endpoints upward gives an upper endpoint. A residual sign multiplied by a finite FP16 scale is exactly representable in FP32; the product with a finite FP16 hidden element has at most 22 significant bits and is representable in FP32. Directed arithmetic also encloses these products and their reductions.
+
+Round-to-nearest conversion to FP16 is monotone on finite values. Hence, if $a\le z^\ast\le b$ for the native pre-rounding value,
+
+$$
+\mathrm{RN}_{16}(a)\le\mathrm{RN}_{16}(z^\ast)\le\mathrm{RN}_{16}(b).
+$$
+
+This justifies the endpoint conversion in Section 2.3 for the FP16 output, not for an unrounded real-valued output. Overflow, nonfinite endpoints and invalid intervals must fail closed.
+
+### A.3 What the certificate proves
+
+The candidate theorem requires only valid intervals and a conservative threshold. Neither kernel-name identity nor a finite number of agreement tests proves that an opaque GPU GEMM satisfies the arithmetic model for every possible input. If an interval for a retained logit has identical nonzero finite FP16 endpoint bit patterns and its recomputed value matches those bits, bit equality follows under that model; signed zero and ambiguous endpoints do not admit this argument. Such a rounding-cell check is stronger than empirical native-GEMM qualification and is not assumed for every optimized route. The observed correctness results and the conditional mathematical guarantee must therefore be reported separately.
