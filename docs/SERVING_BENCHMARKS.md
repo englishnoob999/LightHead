@@ -346,3 +346,18 @@ Use --qwen4-model to choose an alternate local/Hub Qwen4 checkpoint with
 native MTP. The default AWQ checkpoint relies on a compatible Qwen4 PLE
 loader. GPU memory admission, model-state compatibility and target replay
 must all qualify. No MTP draft acceleration is claimed.
+
+### Experimental BF16 Stock precision
+
+`--bf16-stock-precision` (also available in `scripts/profile_decode_stages.py`)
+sets `LIGHTHEAD_EXPERIMENTAL_BF16_STOCK_PRECISION=1` only on the LightHead
+arm. It leaves the worker's PyTorch BF16 reduced-precision reduction permission
+unchanged, as in Stock. The isolated Native qualification compares full Stock
+projection bits and ordered CUDA kernel signatures with the permission enabled
+and disabled; the live worker restores the imported descriptor and fresh
+checks using its original setting. Only a matching FP32-reduction descriptor
+(no split-K or compute-type split-K) is accepted. Unsupported or unknown
+reduction schemes fail closed. Signature-only or bitwise-only fallback is
+not accepted in this experiment, and only exact-M qualified replay is enabled.
+This does not prove all-input identity of opaque kernels or implement bounds
+for actual BF16 intermediate reductions. No change to the legacy default.

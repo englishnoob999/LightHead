@@ -19,6 +19,7 @@ def parser():
     p.description=__doc__
     p.set_defaults(out=Path('runs/moe_decode_stages'),repeats=1)
     p.add_argument('--case',nargs='+',choices=[c.key for c in CASES],default=[c.key for c in DEFAULT_CASES])
+    p.add_argument('--bf16-stock-precision',action='store_true',help='Preserve Stock BF16 reduction permission for the LightHead arm')
     p.add_argument('--every',type=int,default=8,help='Sample one out of every N pure decode steps')
     p.add_argument('--min-samples',type=int,default=5)
     return p
@@ -29,7 +30,7 @@ def case_args(a,c,out):
         from dataclasses import replace
         c=replace(c,model=a.qwen4_model)
     cmd=matrix.command(a,c,out)
-    return b.parser().parse_args(cmd[2:]+['--tp2-device-fallback'])
+    return b.parser().parse_args(cmd[2:]+['--tp2-device-fallback']+(['--bf16-stock-precision'] if getattr(a,'bf16_stock_precision',False) else []))
 
 
 def paired_rows(folder,tp=2):
@@ -128,7 +129,7 @@ def main(argv=None):
         checkpoint=b.checkpoint_metadata(args)  # both servers pinned to same revision
         (a.out/case.key).mkdir()
         write(a.out/case.key/'profile_manifest.json',dict(case=case.key,checkpoint=checkpoint,
-              server_command=b.server_command(args),every=a.every,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
+              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
         for mode in ('stock','lighthead'):
             folder=a.out/case.key/mode;folder.mkdir(parents=True)
             (folder/'phase.txt').write_text('idle')

@@ -164,6 +164,8 @@ def attach_runner(runner,folder,every):
             trace.finish_head()
             return result
         state_cls.compute_sample_logits=head_wrapped
+    mm=torch.backends.cuda.matmul
+    print(f'[LightHead] decode precision rank={trace.rank} bf16_reduced={mm.allow_bf16_reduced_precision_reduction}',flush=True)
     print(f'[LightHead] decode stage profile ready rank={trace.rank} every={every}',flush=True)
 
 

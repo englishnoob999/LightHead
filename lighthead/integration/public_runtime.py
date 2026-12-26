@@ -198,7 +198,7 @@ def native_key(key,m,caps):
 
 def recoverable_native(e):
     # Do not continue after CUDA launch/device errors or OOM.
-    return isinstance(e,RuntimeError) and str(e).startswith(('cached Lt','cached full Lt','stock projection mismatch','stock eager/graph mismatch','no full strict Lt descriptor','conditional Lt false branch executed'))
+    return isinstance(e,RuntimeError) and str(e).startswith(('cached Lt','cached full Lt','stock projection mismatch','stock eager/graph mismatch','no full strict Lt descriptor','conditional Lt false branch executed','BF16 stock precision'))
 
 
 def _native_caps(q,m,caps,seed_count,final,seed_required=None,*,allow_signature_fallback=False):
@@ -313,10 +313,10 @@ def eligible_runner(runner, verification=True, *, model_config=None, validate_mo
         if verification and getattr(cc,'enable_prefix_caching',None) is not False:return 'verification requires disabled prefix caching',None
         if model_config.dtype not in (torch.float16,torch.bfloat16):return 'FP16/BF16 head required',None
         if model_config.dtype==torch.bfloat16:
-            from .runtime_compat import bf16_enabled
+            from .runtime_compat import bf16_enabled,bf16_stock_precision_enabled
             if not bf16_enabled(performance=performance):return 'BF16 disabled (strict requires LIGHTHEAD_EXPERIMENTAL_BF16=1)',None
             if (not verification and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
-                    and (not performance or os.getenv('LIGHTHEAD_PRESERVE_MATMUL_PRECISION')=='1')):return 'BF16 reduced-precision reduction incompatible with RN assumptions',None
+                    and (not performance or (os.getenv('LIGHTHEAD_PRESERVE_MATMUL_PRECISION')=='1' and not bf16_stock_precision_enabled()))):return 'BF16 reduced-precision reduction incompatible with RN assumptions',None
         if not verification and getattr(torch.backends.cuda.matmul,'allow_fp16_accumulation',False):return 'FP16 accumulation incompatible with RN assumptions',None
         if validate_model:
             validate_config(model_config.hf_config.to_dict(),require_vocab_alignment=require_vocab_alignment,performance=performance if layout_performance is None else layout_performance)
@@ -456,6 +456,13 @@ def register():
         if not developer and (relaxed or bf16_mtp):
             import torch
             prepare_serving_precision(torch,self.model_config.dtype,performance=True)
+            from lighthead.native.lt_backend.bf16_stock_precision import requested as stock_precision_requested
+            if stock_precision_requested(torch,self.model_config.dtype):
+                cfg['bf16_stock_precision']=True
+                # An independently qualified actual-M projection is required
+                # in this initial experiment; no unqualified padded buckets.
+                cfg['pad_m']=False
+                print('[LightHead] BF16 stock precision preserved; strict Native qualification; exact M only',flush=True)
         print(f'[LightHead] variant={cfg["variant"]}; TP={tp}; M={cfg["batch_sizes"]}; query={cfg.get("tp2_query_mode","off")}',flush=True)
         GPUModelRunner.load_model=original
         if tp==1:

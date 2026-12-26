@@ -94,6 +94,11 @@ class DecodeStageTests(unittest.TestCase):
         self.assertTrue(args.tp2_device_fallback)
         self.assertFalse(args.tp2_serving_profile)
         self.assertFalse(args.mtp)
+        a=bench.parser().parse_args(['--case','qwen4_35b_plain_tp2','--bf16-stock-precision'])
+        args=bench.case_args(a,c,Path('/tmp/qwen4_profile'))
+        k='LIGHTHEAD_EXPERIMENTAL_BF16_STOCK_PRECISION'
+        self.assertEqual(b.server_env(args,'lighthead',base={})[k],'1')
+        self.assertNotIn(k,b.server_env(args,'stock',base={k:'1'}))
 
     def test_controller_uses_real_device_route_and_paired_settings(self):
         with tempfile.TemporaryDirectory() as d:

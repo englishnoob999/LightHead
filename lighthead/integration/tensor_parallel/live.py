@@ -206,7 +206,7 @@ def install(runtime_config):
                 from lighthead.bounds.bf16 import weight_domain_ok
                 if (not (bf16_mtp or (ordinary16 and query_fallback)) or seed_mode!='native'
                     or not bf16_enabled(performance=relaxed or bf16_mtp)
-                    or (bf16_mtp and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
+                    or (bf16_mtp and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction and not cfg.get('bf16_stock_precision'))
                     or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w)):
                     issues.append('BF16 TP2 requires native seed, qualified ordinary query fallback or MTP target, bounded temperature and supported weight domain')
             if not (model_state_ok(self.model_state,hf,speculative=True) if spec_target else model_state_ok(self.model_state,hf,performance=relaxed)):
@@ -300,7 +300,7 @@ def install(runtime_config):
         if spec_target:key['vocab_shard']=[start,end,stride];key['spec_sampling_k']=spec_k;key['spec_fast']=os.getenv('LIGHTHEAD_TP2_SPEC_FAST','1');key['spec_device_requested']=spec_device_requested;key['spec_global_requested']=spec_global_requested
         # Canonical JSON normalizes any tuples before evidence comparison.
         if not spec_target or spec_global_requested:key['collective_graph_contract']=dict(nccl=str(torch.cuda.nccl.version()),backend='dedicated_nccl_group',environment={k:v for k,v in os.environ.items() if k.startswith(('NCCL_','TORCH_NCCL_'))})
-        signature_fallback=bool(compatible and mode=='speed')
+        signature_fallback=bool(compatible and mode=='speed' and not cfg.get('bf16_stock_precision'))
         key['allow_signature_fallback']=signature_fallback
         key=json.loads(json.dumps(key,sort_keys=True));state['key']=key
         seed_rows_by_shape={}

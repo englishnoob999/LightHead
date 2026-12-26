@@ -443,7 +443,7 @@ def install(runtime_config):
             from lighthead.integration.runtime_compat import bf16_enabled
             bf16_mtp=bool(cfg.get('bf16_mtp_target') and spec_sampling and compatible)
             if (not bf16_enabled(performance=(relaxed and not greedy_logits) or bf16_mtp)
-                    or (bf16_mtp and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
+                    or (bf16_mtp and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction and not cfg.get('bf16_stock_precision'))
                     or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w)):
                 reject_startup('unsupported BF16 arithmetic domain/backend');return None
         if direct_fused and (w.dtype!=torch.float16 or greedy_logits or role is not None):
@@ -501,7 +501,7 @@ def install(runtime_config):
         report_memory(f'Native qualification start M={sorted(startup_shapes)}')
         # The strict-first transfer protocol is shared by Native TP1 paths.
         # Keep numerical checks and fresh greedy startup checks unchanged.
-        signature_fallback=bool(compatible and mode=='speed' and not direct_fused)
+        signature_fallback=bool(compatible and mode=='speed' and not direct_fused and not cfg.get('bf16_stock_precision'))
         key['allow_signature_fallback']=signature_fallback
         prepared=prime_native(cfg['cache_dir'],key,lib,w,startup_shapes,cfg['seed_count'],cfg['probes'],budget,algos,allow_signature_fallback=signature_fallback)
         report_memory('Native qualification complete')

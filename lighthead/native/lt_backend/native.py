@@ -171,6 +171,15 @@ def qualify(lib,w,m,caps,seed_count,count,stock_fn,budget,algos,*,allow_signatur
         rng,ids,xs,refs=probes(w,m,caps,count,stock_fn,12900)
         import torch.nn.functional as F
         sig=signature(lambda:F.linear(xs[0],w),w.device)
+        from . import bf16_stock_precision as bsp
+        stock_precision=bsp.requested(torch,w.dtype)
+        evidence=None
+        if stock_precision:
+            if allow_signature_fallback:raise RuntimeError('BF16 stock precision: bitwise-only signature fallback is prohibited')
+            evidence=bsp.probe(torch,stock_fn,xs,refs,sig=sig)
+            print(f'[LightHead] BF16 stock precision M={m} stock flag probe={evidence}',flush=True)
+            if evidence['strict_bits_bad'] or not evidence['signature_equal']:
+                raise RuntimeError('BF16 stock precision: Stock projection changes when reduced precision is disabled')
         xx=xs[0].clone();g,y=capture(lambda:stock_fn(xx),w.device)
         for x,ref in zip(xs,refs):
             xx.copy_(x);g.replay()
@@ -182,6 +191,10 @@ def qualify(lib,w,m,caps,seed_count,count,stock_fn,budget,algos,*,allow_signatur
         if fallback:
             q.update(signature_policy='bitwise_fallback',note='Empirical bitwise signature fallback; different kernel names allowed, not mathematical all-input equivalence.')
             print(f'[LightHead] M={m} Native bitwise signature fallback qualified caps={native}',flush=True)
+        if stock_precision:
+            q['bf16_stock_precision']=evidence
+            print(f'[LightHead] BF16 stock precision M={m} descriptor={full["attrs"]}',flush=True)
+            bsp.validate(q)
         validate_native_record(q,m,allow_signature_fallback=allow_signature_fallback)
         return b,q
     except BaseException:
@@ -204,6 +217,10 @@ def restore(lib,w,m,caps,q,seed_count,count,stock_fn,budget,algos,*,verify_stock
         if b.full.attrs(b.index)!=q['full_algo']['attrs']:
             raise RuntimeError('cached Lt descriptor attributes changed; refresh audit')
         rng,ids,xs,refs=probes(w,m,caps,count,stock_fn,129100)
+        import torch
+        from . import bf16_stock_precision as bsp
+        stock_precision=bsp.requested(torch,w.dtype)
+        if stock_precision:bsp.validate(q)
         if verify_stock:
             from lighthead.native.qualification_tools.dispatch import bits_bad
             xx=xs[0].clone();g,y=capture(lambda:stock_fn(xx),w.device)
@@ -223,6 +240,7 @@ def restore(lib,w,m,caps,q,seed_count,count,stock_fn,budget,algos,*,verify_stock
                     continue
                 raise RuntimeError(f'cached Lt recheck failed cap={c}')
             results.append({k:r[k] for k in ('capacity','eager_bits_bad','graph_bits_bad','conditional_bits_bad','tested_values','workspace')})
+        if stock_precision:print(f'[LightHead] BF16 stock precision M={m} fresh bit checks passed; attrs={q["full_algo"]["attrs"]}',flush=True)
         print(f'[native restore] M={m} serialized Lt descriptor restored; fresh bit checks passed',flush=True)
         return b,results
     except BaseException:

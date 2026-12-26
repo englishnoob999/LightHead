@@ -28,13 +28,20 @@ def bf16_enabled(*,performance=False):
     return os.getenv('LIGHTHEAD_EXPERIMENTAL_BF16','1' if performance else '0')=='1'
 
 
+def bf16_stock_precision_enabled():
+    return os.getenv("LIGHTHEAD_EXPERIMENTAL_BF16_STOCK_PRECISION")=="1"
+
+
 def prepare_serving_precision(torch,dtype,*,performance):
     """The opted-in ordinary BF16 and native MTP target paths require this setting.
 
+    The experimental stock-precision policy leaves this setting unchanged;
+    the Native qualification then rejects unsupported reduction schemes.
     Do not silently change any other precision or sampler option. Users
     wanting stock matmul precision may opt out and the Head stays stock.
     """
     if (performance and dtype==torch.bfloat16 and bf16_enabled(performance=True)
+            and not bf16_stock_precision_enabled()
             and os.getenv('LIGHTHEAD_PRESERVE_MATMUL_PRECISION')!='1'
             and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction):
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False
