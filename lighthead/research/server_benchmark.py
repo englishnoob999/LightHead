@@ -443,7 +443,7 @@ def chat_preflight(a,log):
 
 
 @contextlib.contextmanager
-def server(a,mode,log,*,witness_dir=None,stage_profile_dir=None,stage_profile_every=8,stage_profile_model_graph=False,stage_profile_initialized_stock=False,stage_profile_nccl_group=False,stage_profile_nccl_graph=False,stage_profile_released_stock=False):
+def server(a,mode,log,*,witness_dir=None,stage_profile_dir=None,stage_profile_every=8,stage_profile_model_graph=False,stage_profile_initialized_stock=False,stage_profile_nccl_group=False,stage_profile_nccl_graph=False,stage_profile_released_stock=False,stage_profile_startup_cut=None):
     with socket.socket() as s:
         s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         try:s.bind(("127.0.0.1",a.port))
@@ -460,6 +460,9 @@ def server(a,mode,log,*,witness_dir=None,stage_profile_dir=None,stage_profile_ev
             if stage_profile_initialized_stock:
                 if mode!="lighthead" or a.tp!=2 or spec_enabled(a):raise ValueError("initialized Stock requires ordinary TP2 LightHead")
                 env["LIGHTHEAD_TP2_INITIALIZED_STOCK"]="1"
+            if stage_profile_startup_cut is not None:
+                if not stage_profile_initialized_stock or not getattr(a,"tp2_late_head_init",False) or stage_profile_startup_cut not in ("metadata","native","collective"):raise ValueError("invalid startup cut diagnostic")
+                env["LIGHTHEAD_TP2_STARTUP_CUT"]=stage_profile_startup_cut
             if stage_profile_released_stock:
                 if not stage_profile_initialized_stock or not getattr(a,"tp2_late_head_init",False):raise ValueError("release control requires initialized Stock and late init")
                 env["LIGHTHEAD_TP2_RELEASE_INITIALIZED"]="1"

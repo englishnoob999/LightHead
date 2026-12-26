@@ -83,6 +83,20 @@ class LateInitTests(unittest.TestCase):
         self.assertEqual(release_initialized_head(state,NS(cuda=cuda),'gpu',100),(1,))
         self.assertEqual(state['meta']['release_status'],'partial')
 
+    def test_metadata_cut_does_not_fabricate_qualified_shapes(self):
+        calls=[]
+        class Runner:
+            device='gpu'
+            cudagraph_manager=NS(needs_capture=lambda:True)
+            def capture_model(self,*,profile_only=False):calls.append('model');return 512
+        runner=Runner();pending={'runner':runner}
+        def initialize(r):calls.append('metadata');return ()
+        install_post_capture(Runner,pending,initialize,memory_info=lambda _: (100,200),
+                             synchronize=lambda _:None,rank=lambda:0,cut_stage='metadata')
+        self.assertEqual(runner.capture_model(),512)
+        self.assertEqual(calls,['model','metadata'])
+        self.assertFalse(pending)
+
     def test_unsupported_signature(self):
         class Runner:
             def capture_model(self):return 0

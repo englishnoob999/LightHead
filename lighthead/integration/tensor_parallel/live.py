@@ -89,6 +89,9 @@ def install(runtime_config):
     release_initialized=os.getenv('LIGHTHEAD_TP2_RELEASE_INITIALIZED')=='1'
     if release_initialized and not (initialized_stock and late_init):
         raise RuntimeError('TP2 release requires initialized Stock and late init diagnostics')
+    startup_cut=os.getenv('LIGHTHEAD_TP2_STARTUP_CUT')
+    if startup_cut and (startup_cut not in ('metadata','native','collective') or not initialized_stock or not late_init or release_initialized):
+        raise RuntimeError('TP2 startup cut requires late initialized Stock diagnostic')
     serving_timing=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_PROFILE')=='1')
     serving_shadow=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_SHADOW')=='1')
     serving_diag=bool(dynamic and not cfg.get('speculative_runtime') and
@@ -345,9 +348,24 @@ def install(runtime_config):
             print(f'[LightHead] TP{tp} Stock only: {state["meta"]["startup_rejection"]}',flush=True);save();return result
         h.sample_k=(spec_k or 1) if spec_target else opt['k'];h.softcap=softcap;h.configure_initial_norms(not cfg.get('dev_full_audit',False))
         print(f'[LightHead] TP{tp} INT8 norm screening metadata ready={h.norm_int8_metadata is not None} FP32 sparse restore={h.norm_int8_recheck}',flush=True)
+        def finish_cut(stage,qualified,**resources):
+            if not startup_cut or startup_cut!=stage:raise RuntimeError('unexpected startup cut')
+            if stage!='metadata' and not qualified:raise RuntimeError('startup cut has no qualified shapes')
+            state.update(resources,startup_cut_reached=stage,startup_cut_shapes=tuple(sorted(qualified)))
+            # Match the full control's CPU scheduling check; the runner still
+            # unconditionally dispatches original Stock sampling.
+            state['device_policy']=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=True,allow_mixed=True,
+                max_k=cfg['seed_count'],positive_temp_only=True,
+                temperature_range=(2.**-20,2.**20) if w.dtype==torch.bfloat16 else None)
+            state['device_schedule']=0
+            state['meta']['startup_cut']=stage
+            torch.cuda.synchronize(w.device)
+            return result
+        if startup_cut=='metadata':return finish_cut('metadata',(),head=h,lib=lib)
         grid=None if spec_target else capacity_grid(s,h.sample_k,cfg['seed_count'],max(shape_ms),limit=2048)
         paths={};shapes={};samplers={}
         explicit_full_backends={} if explicit_dense_lt else None
+        native_only_shapes=[]
         spec_verifiers={};spec_direct_shapes=[];spec_rescue_shapes={}
         if spec_k is not None:
             from lighthead.integration.vllm.spec_sampling import compact_enabled
@@ -565,6 +583,9 @@ def install(runtime_config):
                 if agree(good,w.device)==tp:explicit_full_backends[m]=b
                 dense_backends={q:explicit_full_backends[q] for q in buckets(m) if q in explicit_full_backends}
                 print(f'[LightHead] TP2 explicit dense local rank={rank} M={m} lt={sorted(dense_backends)} torch={sorted(set(buckets(m))-set(dense_backends))}',flush=True)
+            if startup_cut=='native':
+                native_only_shapes.append(m)
+                continue
             if query_fallback:
                 from .query_optimized import OptimizedQueryFallbackPath
                 path=OptimizedQueryFallbackPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,rank=rank,dynamic=dynamic,profile=profile,query_mode=query_mode,seed_mode=seed_mode,dense_backends=dense_backends)
@@ -589,6 +610,7 @@ def install(runtime_config):
             state['meta']['collective_graph_captured']=True
             snapshot('shape_ready',m=m,collective_graph=not spec_target)
             path.stats.zero_();paths[m]=path;shapes[str(m)]=dict(cap=cap,packet_cap=path.packet_cap,seed_cap=seed,qualification=q,audited=0,sparse=0,global_fast=0,global_fallback=0,sparse_global_fast=0,both_sparse_global_fast=0,union_sum=0,union_max=0)
+        if startup_cut=='native':return finish_cut('native',native_only_shapes,head=h,lib=lib,scratch=scratch)
         if not paths:
             state['disabled']=True;state['meta']['startup_rejection']='no common Native-qualified shape';print(f'[LightHead] TP{tp} Stock only: no common Native-qualified shape',flush=True);save();return result
         if spec_target:
@@ -647,6 +669,7 @@ def install(runtime_config):
         # Exhaustive binary16 order check on the full global sampler width.
         temp_cases=qualify_temperature(opt['temperature'],n,w.device,dtype=w.dtype)
         dispatch=dispatch_shapes(paths,padding=pad_m)
+        if startup_cut=='collective':return finish_cut('collective',paths,head=h,lib=lib,paths=paths,samplers=samplers,dispatch=dispatch,stock=stock)
         device_fallbacks={}
         if device_fallback_requested:
             # BF16 and reviewed native softcap use the same actual-M
@@ -701,6 +724,10 @@ def install(runtime_config):
             return result
         return initialize_loaded(self,result)
     def initialize_after_capture(self):
+        if startup_cut:
+            initialize_loaded(self,None)
+            if state.get('startup_cut_reached')!=startup_cut:raise RuntimeError('requested startup cut not reached')
+            return state['startup_cut_shapes']
         if not release_initialized:
             initialize_loaded(self,None)
             return tuple(state.get('device_fallbacks',{}))
@@ -768,7 +795,10 @@ def install(runtime_config):
             # but run the original sampler on BOTH ranks for every inference step.
             if not state.get('initialized_stock_reported'):
                 state['initialized_stock_reported']=True
-                print(f"[LightHead] TP2 initialized Stock rank={state['rank']} ready M={sorted(state.get('released_device_shapes',state.get('device_fallbacks',{})))}; Native sampler only",flush=True)
+                if startup_cut:
+                    print(f"[LightHead] TP2 startup cut rank={state['rank']} active={state.get('startup_cut_reached')}; Native sampler only",flush=True)
+                else:
+                    print(f"[LightHead] TP2 initialized Stock rank={state['rank']} ready M={sorted(state.get('released_device_shapes',state.get('device_fallbacks',{})))}; Native sampler only",flush=True)
             return old_runner(self,hidden_states,ib,grammar_output)
         if mode=='stock':
             if profile and m in ms:
@@ -1082,7 +1112,7 @@ def install(runtime_config):
     if late_init:
         from .late_init import install_post_capture
         install_post_capture(GPUModelRunner,pending_init,initialize_after_capture,
-            memory_info=torch.cuda.mem_get_info,synchronize=torch.cuda.synchronize,rank=get_tensor_model_parallel_rank)
+            memory_info=torch.cuda.mem_get_info,synchronize=torch.cuda.synchronize,rank=get_tensor_model_parallel_rank,cut_stage=startup_cut)
     GPUModelRunner.load_model=load;GPUModelRunner.execute_model=execute;GPUModelRunner.sample=runner;_installed=True
     print('[LightHead TP2] TP2 hook',mode,flush=True)
 

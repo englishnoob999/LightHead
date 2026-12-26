@@ -281,5 +281,30 @@ class DecodeStageTests(unittest.TestCase):
                 self.assertEqual(rc,0 if complete else 1)
                 self.assertIn('LH release and Native-only runtime confirmed' if complete else 'resource release not established',(root/'out/decode_stages.md').read_text())
 
+    def test_startup_cut_runs_each_requested_phase_stock_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);dataset=root/'data.jsonl';dataset.write_text('{}\n');calls=[]
+            @contextlib.contextmanager
+            def server(a,mode,log,*,stage_profile_dir,stage_profile_every,stage_profile_model_graph,stage_profile_initialized_stock,stage_profile_startup_cut):
+                self.assertEqual(mode,'lighthead');self.assertTrue(a.tp2_late_head_init and a.tp2_explicit_dense_lt)
+                self.assertTrue(stage_profile_model_graph and stage_profile_initialized_stock)
+                calls.append(stage_profile_startup_cut);lines=[]
+                for rank in (0,1):
+                    row=dict(rank=rank,phase='C1',step=1,m=1,total_us=10,head_sample_us=2,model_other_us=8,
+                             inter_call_gap_us=0,stock_head_us=1,nested=True,model_graph_observed=True,model_graph_calls=1,
+                             model_graph_us=7,model_before_graph_us=1,model_outside_graph_after_us=0,
+                             model_graph_submit_cpu_us=2,model_execute_host_us=3,model_policy_cpu_us=0)
+                    (stage_profile_dir/f'rank{rank}.jsonl').write_text(json.dumps(row)+'\n')
+                    shapes='[]' if stage_profile_startup_cut=='metadata' else '[1]'
+                    lines.extend([f'TP2 startup cut rank={rank} reached={stage_profile_startup_cut} M={shapes};',
+                                  f'TP2 startup cut rank={rank} active={stage_profile_startup_cut}; Native sampler only'])
+                log.write_text('\n'.join(lines));yield
+            with patch.object(b,'server',server),patch.object(b,'run_client'),patch.object(b,'checkpoint_metadata',return_value={}),patch.object(b,'capture_command',return_value='fake'):
+                rc=bench.main(['--out',str(root/'out'),'--input-dataset',str(dataset),'--case','qwen4_35b_plain_tp2',
+                               '--startup-cut','collective','native','metadata','--bf16-stock-precision','--explicit-dense-lt',
+                               '--concurrency','1','8','16','32','--profile-concurrency','1','--min-samples','1'])
+            self.assertEqual(rc,0);self.assertEqual(calls,['collective','native','metadata'])
+            self.assertEqual((root/'out/decode_stages.md').read_text().count('startup phase and Native-only runtime confirmed'),3)
+
 
 if __name__=='__main__':unittest.main()

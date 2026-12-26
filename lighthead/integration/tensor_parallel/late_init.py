@@ -11,7 +11,7 @@ def fixed_kv_bytes(runner):
     return size
 
 
-def install_post_capture(runner_cls,pending,initialize,*,memory_info,synchronize,rank):
+def install_post_capture(runner_cls,pending,initialize,*,memory_info,synchronize,rank,cut_stage=None):
     """Initialize once after the REAL decoder capture, never during profiling.
 
     The original graph-size result belongs to vLLM. Report extra head memory
@@ -34,10 +34,13 @@ def install_post_capture(runner_cls,pending,initialize,*,memory_info,synchronize
             shapes=initialize(self)
             synchronize(self.device)
             after=memory_info(self.device)[0]
-            if not shapes:
+            if not shapes and cut_stage is None:
                 raise RuntimeError('TP2 late init did not qualify device fallback graphs')
             pending.pop('runner',None)
-            print(f'[LightHead] TP2 late init rank={rank()} ready M={sorted(shapes)}; extra_reserved_bytes={max(0,before-after)}; after model capture',flush=True)
+            if cut_stage is not None:
+                print(f'[LightHead] TP2 startup cut rank={rank()} reached={cut_stage} M={sorted(shapes)}; extra_reserved_bytes={max(0,before-after)}; after model capture',flush=True)
+            else:
+                print(f'[LightHead] TP2 late init rank={rank()} ready M={sorted(shapes)}; extra_reserved_bytes={max(0,before-after)}; after model capture',flush=True)
         return result
     runner_cls.capture_model=capture
 

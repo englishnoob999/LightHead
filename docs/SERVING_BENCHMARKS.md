@@ -441,3 +441,17 @@ projection in eager and GPU conditional replay; peer copies and the actual
 sampler rescue graph are independently checked too. Unqualified buckets retain
 the old Torch projection. Logs identify each LT/Torch bucket and device shape.
 No default, sampling predicate, global BLAS setting, or Stock arithmetic changes.
+
+
+`--startup-cut collective native metadata` runs independent, retained
+Stock-sampler controls for real LightHead initialization phases, after actual
+vLLM graph capture. Metadata includes startup priming and GPU head metadata;
+Native additionally restores and checks the full/gathered native descriptors
+(including optional explicit dense-Lt qualification); Collective additionally
+constructs and qualifies real local/collective/sampler graphs but stops before
+replicating the peer weight and capturing device fallback graphs. Each phase
+keeps the completed resources and the CPU admission check while all requests
+use the original sampler. No unqualified accelerated path is exposed.
+Both rank launch-stage and runtime-stock witnesses are required. Running the
+collective phase first allows subsequent Native/metadata phases to reuse the
+descriptor cache. The mode is fixed-KV and diagnostic-only.
