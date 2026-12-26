@@ -439,7 +439,7 @@ def chat_preflight(a,log):
 
 
 @contextlib.contextmanager
-def server(a,mode,log,*,witness_dir=None,stage_profile_dir=None,stage_profile_every=8,stage_profile_model_graph=False,stage_profile_initialized_stock=False,stage_profile_nccl_group=False):
+def server(a,mode,log,*,witness_dir=None,stage_profile_dir=None,stage_profile_every=8,stage_profile_model_graph=False,stage_profile_initialized_stock=False,stage_profile_nccl_group=False,stage_profile_nccl_graph=False):
     with socket.socket() as s:
         s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         try:s.bind(("127.0.0.1",a.port))
@@ -450,9 +450,9 @@ def server(a,mode,log,*,witness_dir=None,stage_profile_dir=None,stage_profile_ev
             env.update(VLLM_PLUGINS="lighthead",LIGHTHEAD_DECODE_PROFILE_DIR=str(stage_profile_dir),
                        LIGHTHEAD_DECODE_PROFILE_EVERY=str(stage_profile_every))
             if stage_profile_model_graph:env["LIGHTHEAD_DECODE_MODEL_GRAPH"]="1"
-            if stage_profile_nccl_group:
+            if stage_profile_nccl_group or stage_profile_nccl_graph:
                 if mode!="stock" or a.tp!=2 or spec_enabled(a):raise ValueError("NCCL group control requires ordinary TP2 Stock")
-                env["LIGHTHEAD_DECODE_NCCL_GROUP_ONLY"]="1"
+                env["LIGHTHEAD_DECODE_NCCL_GRAPH_ONLY" if stage_profile_nccl_graph else "LIGHTHEAD_DECODE_NCCL_GROUP_ONLY"]="1"
             if stage_profile_initialized_stock:
                 if mode!="lighthead" or a.tp!=2 or spec_enabled(a):raise ValueError("initialized Stock requires ordinary TP2 LightHead")
                 env["LIGHTHEAD_TP2_INITIALIZED_STOCK"]="1"

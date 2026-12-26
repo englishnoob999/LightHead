@@ -22,6 +22,7 @@ def parser():
     p.add_argument('--bf16-stock-precision',action='store_true',help='Preserve Stock BF16 reduction permission for the LightHead arm')
     p.add_argument('--model-graph-breakdown',action='store_true',help='Profile model CUDA Graph spans and host request-admission time (diagnostic only)')
     p.add_argument('--late-head-init',action='store_true',help='Experimental: initialize LH after actual model Graph capture')
+    p.add_argument('--nccl-graph-only',action='store_true',help='Stock with tiny retained NCCL and conditional CUDA Graphs, no LH head assets')
     p.add_argument('--nccl-group-only',action='store_true',help='Stock model with only the dedicated TP2 NCCL group created and eagerly warmed')
     p.add_argument('--initialized-stock-only',action='store_true',help='Allocate and qualify LH graphs, but use only Native sampling at runtime')
     p.add_argument('--profile-concurrency',nargs='+',type=int,help='Measure a subset of --concurrency without changing graph capture shapes')
@@ -43,6 +44,7 @@ def measured_concurrency(a):
 
 
 def profile_modes(a):
+    if a.nccl_graph_only:return ('nccl_graph_only',)
     if a.nccl_group_only:return ('nccl_group_only',)
     return ('initialized_stock',) if a.initialized_stock_only else ('stock','lighthead')
 
@@ -127,6 +129,8 @@ def summarize(a,records,states):
             'Model/other and inter-call gap are reported separately in decode_stages.csv. Span includes current-stream idle time and relevant waits; excludes HTTP queueing and cross-request overlap.',
             'Exact-M samples come from pure decode only; missing/too few samples are shown as —. Inspect per-case server.log for optional device replay evidence.',
             'Do not use diagnostic client throughput as a performance comparison.']
+    if a.nccl_graph_only:
+        lines+=['','NCCL graph only: Stock plus small retained NCCL/conditional Graphs, both predicates validated at startup; no LightHead head assets.']
     if a.nccl_group_only:
         lines+=['','NCCL group only: original Stock model/sampler, extra dedicated NCCL communicator eagerly initialized after model capture; no LightHead assets or head graphs.']
     if a.initialized_stock_only:
@@ -156,6 +160,8 @@ def summarize(a,records,states):
             n=ev.get('total_rows',0)
             rate=f"{100*ev.get('replayed_rows',0)/n:.2f}%" if n else "unobserved"
             lines.append(f"- {state['case']}: device replay {rate}; {state['error'] or 'profile collected'}")
+        elif state['mode']=='nccl_graph_only':
+            lines.append(f"- {state['case']}: NCCL graph control; {state['error'] or 'Stock-only, extra graphs confirmed on all ranks'}")
         elif state['mode']=='nccl_group_only':
             lines.append(f"- {state['case']}: NCCL group control; {state['error'] or 'Stock-only, extra group confirmed on all ranks'}")
         elif state['mode']=='initialized_stock':
@@ -167,8 +173,8 @@ def main(argv=None):
     a=parser().parse_args(argv);matrix.validate(a)
     if a.every<1 or a.min_samples<1:raise ValueError('positive sampling interval and minimum samples required')
     if not set(measured_concurrency(a))<=set(a.concurrency):raise ValueError('profile concurrency must be a subset of capture concurrency')
-    if a.nccl_group_only and (a.initialized_stock_only or a.late_head_init):raise ValueError('NCCL group control excludes LH initialization experiments')
-    if a.initialized_stock_only or a.nccl_group_only:a.model_graph_breakdown=True
+    if (a.nccl_group_only or a.nccl_graph_only) and (a.initialized_stock_only or a.late_head_init or (a.nccl_group_only and a.nccl_graph_only)):raise ValueError('NCCL controls are mutually exclusive and exclude LH initialization')
+    if a.initialized_stock_only or a.nccl_group_only or a.nccl_graph_only:a.model_graph_breakdown=True
     a.out=a.out.resolve();a.input_dataset=a.input_dataset.resolve()
     if a.dry_run:
         for c in CASES:
@@ -185,7 +191,7 @@ def main(argv=None):
         checkpoint=b.checkpoint_metadata(args)  # both servers pinned to same revision
         (a.out/case.key).mkdir()
         write(a.out/case.key/'profile_manifest.json',dict(case=case.key,checkpoint=checkpoint,
-              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,profile_concurrency=measured_concurrency(a),initialized_stock_only=a.initialized_stock_only,late_head_init=a.late_head_init,nccl_group_only=a.nccl_group_only,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
+              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,profile_concurrency=measured_concurrency(a),initialized_stock_only=a.initialized_stock_only,late_head_init=a.late_head_init,nccl_group_only=a.nccl_group_only,nccl_graph_only=a.nccl_graph_only,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
         for mode in profile_modes(a):
             folder=a.out/case.key/mode;folder.mkdir(parents=True)
             (folder/'phase.txt').write_text('idle')
@@ -195,7 +201,8 @@ def main(argv=None):
                 options={'stage_profile_model_graph':True} if a.model_graph_breakdown else {}
                 if mode=='initialized_stock':options['stage_profile_initialized_stock']=True
                 if mode=='nccl_group_only':options['stage_profile_nccl_group']=True
-                runtime_mode='lighthead' if mode=='initialized_stock' else 'stock' if mode=='nccl_group_only' else mode
+                if mode=='nccl_graph_only':options['stage_profile_nccl_graph']=True
+                runtime_mode='lighthead' if mode=='initialized_stock' else 'stock' if mode in ('nccl_group_only','nccl_graph_only') else mode
                 with b.server(args,runtime_mode,folder/'server.log',stage_profile_dir=folder,stage_profile_every=a.every,**options):
                     for c in measured_concurrency(a):
                         (folder/'phase.txt').write_text(f'C{c}')
@@ -216,6 +223,12 @@ def main(argv=None):
                 ranks={int(r) for r in re.findall(r'TP2 initialized Stock rank=(\d+) ready M=\[[0-9][^\]]*\]; Native sampler only',log_text)}
                 if ranks!=set(range(case.tp)) or 'TP2 device fallback replay M=' in log_text:
                     error=error or 'initialized Stock route not established on all ranks; inspect server.log'
+            if mode=='nccl_graph_only':
+                import re
+                log_text=log.read_text(errors='replace') if log.is_file() else ''
+                witness={int(r):int(n) for r,n in re.findall(r'TP2 NCCL graph control rank=(\d+) ready graphs=(\d+); Stock sampler only',log_text)}
+                if set(witness)!=set(range(case.tp)) or min(witness.values(),default=0)<=0 or len(set(witness.values()))!=1 or 'TP2 device fallback replay M=' in log_text:
+                    error=error or 'NCCL graph control not established on all ranks; inspect server.log'
             if mode=='nccl_group_only':
                 import re
                 log_text=log.read_text(errors='replace') if log.is_file() else ''

@@ -408,3 +408,13 @@ weights or conditional graphs are allocated, and no extra collectives run
 during requests. Both rank markers are required. Use this diagnostic to
 isolate a communicator's persistent effect on already captured model graphs.
 It is deliberately not the accelerated LightHead route.
+
+
+The corresponding `--nccl-graph-only` diagnostic retains tiny synthetic
+graphs after real model capture: for each ordinary capture shape (1–16 and
+the configured maximum), one NCCL MAX/all-gather graph with eight GPU
+conditional nodes and one conditional-only graph with four nodes. True/false
+replays are checked before serving; no synthetic graph replays during inference.
+This approximates the persistent graph/communicator state, not the full
+LightHead graph topology or workspace allocation. Both ranks must report equal,
+nonzero retained graph counts; it is a Stock-only diagnostic.

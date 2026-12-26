@@ -279,10 +279,11 @@ def attach_runner(runner,folder,every):
             trace.finish_head()
             return result
         state_cls.compute_sample_logits=head_wrapped
-    if os.getenv('LIGHTHEAD_DECODE_NCCL_GROUP_ONLY')=='1':
+    graph_control=os.getenv('LIGHTHEAD_DECODE_NCCL_GRAPH_ONLY')=='1'
+    if os.getenv('LIGHTHEAD_DECODE_NCCL_GROUP_ONLY')=='1' or graph_control:
         if os.getenv('USE_LIGHTHEAD')!='0':raise RuntimeError('NCCL group control requires Stock')
         from .nccl_group_control import install
-        install(runner,torch,trace.rank)
+        install(runner,torch,trace.rank,capture_graphs=graph_control)
     mm=torch.backends.cuda.matmul
     print(f'[LightHead] decode precision rank={trace.rank} bf16_reduced={mm.allow_bf16_reduced_precision_reduction}',flush=True)
     print(f'[LightHead] decode stage profile ready rank={trace.rank} every={every}',flush=True)
