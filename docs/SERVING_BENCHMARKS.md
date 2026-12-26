@@ -399,3 +399,12 @@ runs. The vLLM graph-size return is preserved and extra head memory is logged
 separately. Missing late qualification or CUDA graph capture fails the experiment.
 No change to the default startup order; the explicit KV budget must leave
 head memory available after model capture.
+
+`profile_decode_stages.py --nccl-group-only` runs the original Stock model and
+sampler, with only the dedicated TP2 NCCL group created after the real model
+graph capture. It eagerly warms a small MAX reduction and all-gather on a
+side stream, validates the results, and retains the group; no LightHead head
+weights or conditional graphs are allocated, and no extra collectives run
+during requests. Both rank markers are required. Use this diagnostic to
+isolate a communicator's persistent effect on already captured model graphs.
+It is deliberately not the accelerated LightHead route.
