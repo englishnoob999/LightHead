@@ -86,6 +86,9 @@ def install(runtime_config):
     pending_init={}
     initialized_stock=bool(dynamic and mode=='speed' and not cfg.get('speculative_runtime') and
         os.getenv('LIGHTHEAD_DECODE_PROFILE_DIR') and os.getenv('LIGHTHEAD_TP2_INITIALIZED_STOCK')=='1')
+    release_initialized=os.getenv('LIGHTHEAD_TP2_RELEASE_INITIALIZED')=='1'
+    if release_initialized and not (initialized_stock and late_init):
+        raise RuntimeError('TP2 release requires initialized Stock and late init diagnostics')
     serving_timing=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_PROFILE')=='1')
     serving_shadow=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_SHADOW')=='1')
     serving_diag=bool(dynamic and not cfg.get('speculative_runtime') and
@@ -680,7 +683,11 @@ def install(runtime_config):
             return result
         return initialize_loaded(self,result)
     def initialize_after_capture(self):
+        base=torch.cuda.memory_allocated(self.device) if release_initialized else 0
         initialize_loaded(self,None)
+        if release_initialized:
+            from .late_init import release_initialized_head
+            return release_initialized_head(state,torch,self.device,base)
         return tuple(state.get('device_fallbacks',{}))
     @functools.wraps(old_execute)
     def execute(self,*a,**kw):
@@ -736,7 +743,7 @@ def install(runtime_config):
             # but run the original sampler on BOTH ranks for every inference step.
             if not state.get('initialized_stock_reported'):
                 state['initialized_stock_reported']=True
-                print(f"[LightHead] TP2 initialized Stock rank={state['rank']} ready M={sorted(state.get('device_fallbacks',{}))}; Native sampler only",flush=True)
+                print(f"[LightHead] TP2 initialized Stock rank={state['rank']} ready M={sorted(state.get('released_device_shapes',state.get('device_fallbacks',{})))}; Native sampler only",flush=True)
             return old_runner(self,hidden_states,ib,grammar_output)
         if mode=='stock':
             if profile and m in ms:

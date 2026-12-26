@@ -40,3 +40,42 @@ def install_post_capture(runner_cls,pending,initialize,*,memory_info,synchronize
             print(f'[LightHead] TP2 late init rank={rank()} ready M={sorted(shapes)}; extra_reserved_bytes={max(0,before-after)}; after model capture',flush=True)
         return result
     runner_cls.capture_model=capture
+
+
+def release_initialized_head(state,torch,device,baseline):
+    """Discard LH-owned acceleration resources, retaining Stock runner and NCCL group.
+
+    Only called by the explicit Stock-only diagnostic after the actual model
+    capture. The caller must never re-enable accelerated dispatch.
+    """
+    import gc
+    shapes=tuple(sorted(state.get('device_fallbacks',{})))
+    if not shapes:raise RuntimeError('TP2 release control requires qualified device graphs')
+    torch.cuda.synchronize(device)
+    before=torch.cuda.memory_allocated(device)
+    reserved_before=torch.cuda.memory_reserved(device)
+    free_before=torch.cuda.mem_get_info(device)[0]
+    # Whitelist model reference, CPU admission state, metadata and the
+    # dedicated group. Never hold a path/graph/head/sampler/backend reference.
+    keep={k:state[k] for k in ('runner','rank','m','policy','device_policy','counts',
+        'meta','key','device_schedule','graph_group') if k in state}
+    state.clear()
+    state.update(keep,paths={},dispatch={},shapes={},verification=None,
+                 released_device_shapes=shapes)
+    state['meta']['ready']=False
+    state['meta']['released_for_stock_control']=True
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize(device)
+    after=torch.cuda.memory_allocated(device)
+    reserved_after=torch.cuda.memory_reserved(device)
+    free_after=torch.cuda.mem_get_info(device)[0]
+    added=max(0,before-baseline)
+    released=max(0,before-after)
+    if added<=0 or released<.8*added:
+        raise RuntimeError(f'TP2 release control incomplete allocation release: added={added} released={released}')
+    print(f"[LightHead] TP2 released Stock rank={state['rank']} ready M={list(shapes)}; "
+          f"baseline_allocated_bytes={baseline} before_allocated_bytes={before} after_allocated_bytes={after} "
+          f"released_allocated_bytes={released} reserved_before={reserved_before} reserved_after={reserved_after} "
+          f"free_before={free_before} free_after={free_after}",flush=True)
+    return shapes

@@ -24,6 +24,7 @@ def parser():
     p.add_argument('--late-head-init',action='store_true',help='Experimental: initialize LH after actual model Graph capture')
     p.add_argument('--nccl-graph-only',action='store_true',help='Stock with tiny retained NCCL and conditional CUDA Graphs, no LH head assets')
     p.add_argument('--nccl-group-only',action='store_true',help='Stock model with only the dedicated TP2 NCCL group created and eagerly warmed')
+    p.add_argument('--release-initialized-stock',action='store_true',help='Fully initialize LH after model capture, release head graphs/weights/workspaces, then run original Stock sampler')
     p.add_argument('--initialized-stock-only',action='store_true',help='Allocate and qualify LH graphs, but use only Native sampling at runtime')
     p.add_argument('--profile-concurrency',nargs='+',type=int,help='Measure a subset of --concurrency without changing graph capture shapes')
     p.add_argument('--every',type=int,default=8,help='Sample one out of every N pure decode steps')
@@ -44,6 +45,7 @@ def measured_concurrency(a):
 
 
 def profile_modes(a):
+    if a.release_initialized_stock:return ('released_stock',)
     if a.nccl_graph_only:return ('nccl_graph_only',)
     if a.nccl_group_only:return ('nccl_group_only',)
     return ('initialized_stock',) if a.initialized_stock_only else ('stock','lighthead')
@@ -133,7 +135,9 @@ def summarize(a,records,states):
         lines+=['','NCCL graph only: Stock plus small retained NCCL/conditional Graphs, both predicates validated at startup; no LightHead head assets.']
     if a.nccl_group_only:
         lines+=['','NCCL group only: original Stock model/sampler, extra dedicated NCCL communicator eagerly initialized after model capture; no LightHead assets or head graphs.']
-    if a.initialized_stock_only:
+    if a.release_initialized_stock:
+        lines+=['','Released Stock: initialize and qualify LH after model capture, then release LH resources and run original Stock sampler; extra NCCL group retained.']
+    elif a.initialized_stock_only:
         lines+=['','Initialized Stock arm: LightHead initialized normally but all runtime sampling uses the original vLLM sampler. Compare the graph breakdown with ordinary Stock and LightHead profiles.']
     if getattr(a,'model_graph_breakdown',False):
         graph_keys=('model_graph_subset_other_us','model_graph_us','model_before_graph_us',
@@ -164,6 +168,8 @@ def summarize(a,records,states):
             lines.append(f"- {state['case']}: NCCL graph control; {state['error'] or 'Stock-only, extra graphs confirmed on all ranks'}")
         elif state['mode']=='nccl_group_only':
             lines.append(f"- {state['case']}: NCCL group control; {state['error'] or 'Stock-only, extra group confirmed on all ranks'}")
+        elif state['mode']=='released_stock':
+            lines.append(f"- {state['case']}: released Stock; {state['error'] or 'LH release and Native-only runtime confirmed on all ranks'}")
         elif state['mode']=='initialized_stock':
             lines.append(f"- {state['case']}: initialized Stock; {state['error'] or 'Native-only runtime confirmed on all ranks'}")
     (a.out/'decode_stages.md').write_text('\n'.join(lines)+'\n')
@@ -171,6 +177,8 @@ def summarize(a,records,states):
 
 def main(argv=None):
     a=parser().parse_args(argv);matrix.validate(a)
+    if a.release_initialized_stock:
+        a.initialized_stock_only=True;a.late_head_init=True
     if a.every<1 or a.min_samples<1:raise ValueError('positive sampling interval and minimum samples required')
     if not set(measured_concurrency(a))<=set(a.concurrency):raise ValueError('profile concurrency must be a subset of capture concurrency')
     if (a.nccl_group_only or a.nccl_graph_only) and (a.initialized_stock_only or a.late_head_init or (a.nccl_group_only and a.nccl_graph_only)):raise ValueError('NCCL controls are mutually exclusive and exclude LH initialization')
@@ -191,7 +199,7 @@ def main(argv=None):
         checkpoint=b.checkpoint_metadata(args)  # both servers pinned to same revision
         (a.out/case.key).mkdir()
         write(a.out/case.key/'profile_manifest.json',dict(case=case.key,checkpoint=checkpoint,
-              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,profile_concurrency=measured_concurrency(a),initialized_stock_only=a.initialized_stock_only,late_head_init=a.late_head_init,nccl_group_only=a.nccl_group_only,nccl_graph_only=a.nccl_graph_only,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
+              server_command=b.server_command(args),every=a.every,bf16_stock_precision=args.bf16_stock_precision,model_graph_breakdown=a.model_graph_breakdown,profile_concurrency=measured_concurrency(a),initialized_stock_only=a.initialized_stock_only,late_head_init=a.late_head_init,nccl_group_only=a.nccl_group_only,nccl_graph_only=a.nccl_graph_only,release_initialized_stock=a.release_initialized_stock,git_revision=b.capture_command(['git','rev-parse','HEAD'])))
         for mode in profile_modes(a):
             folder=a.out/case.key/mode;folder.mkdir(parents=True)
             (folder/'phase.txt').write_text('idle')
@@ -199,10 +207,11 @@ def main(argv=None):
             try:
                 print(f'[decode profile] {case.key} {mode}',flush=True)
                 options={'stage_profile_model_graph':True} if a.model_graph_breakdown else {}
-                if mode=='initialized_stock':options['stage_profile_initialized_stock']=True
+                if mode in ('initialized_stock','released_stock'):options['stage_profile_initialized_stock']=True
+                if mode=='released_stock':options['stage_profile_released_stock']=True
                 if mode=='nccl_group_only':options['stage_profile_nccl_group']=True
                 if mode=='nccl_graph_only':options['stage_profile_nccl_graph']=True
-                runtime_mode='lighthead' if mode=='initialized_stock' else 'stock' if mode in ('nccl_group_only','nccl_graph_only') else mode
+                runtime_mode='lighthead' if mode in ('initialized_stock','released_stock') else 'stock' if mode in ('nccl_group_only','nccl_graph_only') else mode
                 with b.server(args,runtime_mode,folder/'server.log',stage_profile_dir=folder,stage_profile_every=a.every,**options):
                     for c in measured_concurrency(a):
                         (folder/'phase.txt').write_text(f'C{c}')
@@ -217,12 +226,18 @@ def main(argv=None):
             evidence=b.device_fallback_evidence(log.read_text(errors='replace')) if mode=='lighthead' and log.is_file() else None
             if mode=='lighthead' and not (evidence and evidence.get('ready_shapes') and evidence.get('replay')):
                 error=error or 'device replay not observed; see server.log'
-            if mode=='initialized_stock':
+            if mode in ('initialized_stock','released_stock'):
                 import re
                 log_text=log.read_text(errors='replace') if log.is_file() else ''
                 ranks={int(r) for r in re.findall(r'TP2 initialized Stock rank=(\d+) ready M=\[[0-9][^\]]*\]; Native sampler only',log_text)}
                 if ranks!=set(range(case.tp)) or 'TP2 device fallback replay M=' in log_text:
                     error=error or 'initialized Stock route not established on all ranks; inspect server.log'
+            if mode=='released_stock':
+                import re
+                log_text=log.read_text(errors='replace') if log.is_file() else ''
+                ranks={int(r) for r in re.findall(r'TP2 released Stock rank=(\d+) ready M=\[[0-9][^\]]*\];',log_text)}
+                if ranks!=set(range(case.tp)):
+                    error=error or 'LH resource release not established on all ranks; inspect server.log'
             if mode=='nccl_graph_only':
                 import re
                 log_text=log.read_text(errors='replace') if log.is_file() else ''

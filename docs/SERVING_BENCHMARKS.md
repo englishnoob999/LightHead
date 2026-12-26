@@ -418,3 +418,13 @@ replays are checked before serving; no synthetic graph replays during inference.
 This approximates the persistent graph/communicator state, not the full
 LightHead graph topology or workspace allocation. Both ranks must report equal,
 nonzero retained graph counts; it is a Stock-only diagnostic.
+
+
+`--release-initialized-stock` combines late initialization with the
+initialized-Stock control, but after qualification drops LightHead-owned
+head tensors, captures, samplers and workspaces, retains the CPU policy and
+dedicated NCCL group, and collects unused allocator memory. It verifies that
+at least 80% of the added Torch-allocated bytes were released and logs
+allocated/reserved/free memory before and after. The original model graph
+and sampler are kept, and accelerated dispatch is never enabled. This is a
+resource-lifetime diagnostic, not a production operating mode.

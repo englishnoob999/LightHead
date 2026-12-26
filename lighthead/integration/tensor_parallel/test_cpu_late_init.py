@@ -1,6 +1,6 @@
 from types import SimpleNamespace as NS
 import unittest
-from .late_init import fixed_kv_bytes,install_post_capture
+from .late_init import fixed_kv_bytes,install_post_capture,release_initialized_head
 
 
 class LateInitTests(unittest.TestCase):
@@ -55,6 +55,32 @@ class LateInitTests(unittest.TestCase):
                              memory_info=lambda _:self.fail('unexpected memory'),synchronize=lambda _:None,rank=lambda:1)
         with self.assertRaisesRegex(ValueError,'capture failed'):
             runner.capture_model()
+
+    def test_release_drops_head_graph_refs_and_preserves_cpu_group(self):
+        import weakref
+        class Resource:pass
+        graph=Resource();ref=weakref.ref(graph);runner=object();group=object();policy=object()
+        state=dict(paths={1:graph},device_fallbacks={1:graph},head=graph,
+                   collective_graphs={1:graph},runner=runner,graph_group=group,
+                   rank=0,policy=policy,meta={'ready':True},counts={})
+        del graph
+        allocation=iter([1000,105]);reserved=iter([1200,130]);free=iter([800,1900])
+        def empty_cache():self.assertIsNone(ref())
+        cuda=NS(synchronize=lambda d:None,memory_allocated=lambda d:next(allocation),
+                memory_reserved=lambda d:next(reserved),mem_get_info=lambda d:(next(free),2000),empty_cache=empty_cache)
+        self.assertEqual(release_initialized_head(state,NS(cuda=cuda),'gpu',100),(1,))
+        self.assertIsNone(ref())
+        self.assertEqual(state['released_device_shapes'],(1,))
+        self.assertIs(state['runner'],runner);self.assertIs(state['graph_group'],group)
+        self.assertIs(state['policy'],policy);self.assertFalse(state['meta']['ready'])
+        self.assertNotIn('head',state);self.assertNotIn('device_fallbacks',state)
+
+    def test_incomplete_release_fails_closed(self):
+        allocation=iter([1000,900]);reserved=iter([1200,1100]);free=iter([800,900])
+        cuda=NS(synchronize=lambda d:None,memory_allocated=lambda d:next(allocation),
+                memory_reserved=lambda d:next(reserved),mem_get_info=lambda d:(next(free),2000),empty_cache=lambda:None)
+        with self.assertRaisesRegex(RuntimeError,'incomplete allocation release'):
+            release_initialized_head(dict(rank=0,meta={},device_fallbacks={1:object()}),NS(cuda=cuda),'gpu',100)
 
     def test_unsupported_signature(self):
         class Runner:
