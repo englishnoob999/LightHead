@@ -22,10 +22,10 @@ top-k/top-p sampler (output token throughput).
 
 Across the full five-model Qwen matrix (TP1/TP2, plain/speculative,
 C=1/8/16/32), LightHead improved **76 of 80** measured conditions,
-with a geometric mean speedup of **5.56%**. Gains are smaller for
-larger models and not universal. Qwen4 TP2 MTP was remeasured after
-correcting device-route qualification. These are single-repeat measurements, not confidence
-intervals. The target uses stochastic sampling (temperature 0.6,
+with a geometric mean speedup of **5.65%**. Gains are smaller for
+larger models and not universal. Three speculative rows were remeasured after route fixes, with two using
+16 requests at C1 in both arms. These are single-repeat measurements,
+not confidence intervals. The target uses stochastic sampling (temperature 0.6,
 top-k 20, top-p 0.95); drafts are greedy.
 
 See the [full results, settings and reproduction command](docs/BENCHMARKS.md)
@@ -38,6 +38,8 @@ The measured Qwen optimization preset is now selected automatically by
 
 In earlier same-state audits on Qwen3.5-9B, all 124,743 checked target
 rows/tokens and 63,256 draft rows matched the Native reference.
+The subsequent Qwen3.5-4B TP1 EAGLE3 Native compact draft audit also passed
+37,888 target rows and 29,310 draft rows with zero mismatched steps.
 Gemma4-26B BF16 TP2 also passed 24,155 checked rows. These tests are
 empirical, not a universal floating-point proof, and do not establish
 bitwise agreement for every configuration in the new throughput matrix.

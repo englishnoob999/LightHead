@@ -4,13 +4,13 @@
 
 Latest server-mode measurements, reported 2026-12-26 from
 `runs/qwen_final/matrix_summary.md` (final matrix preset introduced in
-commit `c50de65`). Stock → **LightHead** output tokens/s (relative gain).
+commit `c50de65`), with the three subsequent reruns described below. Stock → **LightHead** output tokens/s (relative gain).
 All five checkpoints are listed by their actual model identifier.
 
 | Model | TP | Decoding | C1 | C8 | C16 | C32 |
 |---|---:|---|---:|---:|---:|---:|
 | lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128 | 1 | Plain | 183.57 → **220.49** (+20.11%) | 1060.67 → **1193.67** (+12.54%) | 1619.68 → **1766.42** (+9.06%) | 2213.36 → **2392.73** (+8.10%) |
-| lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128 | 1 | EAGLE3 (3 tokens) | 250.17 → **260.49** (+4.13%) | 1424.84 → **1500.51** (+5.31%) | 1929.94 → **1954.47** (+1.27%) | 1955.14 → **2023.12** (+3.48%) |
+| lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128 | 1 | EAGLE3 (3 tokens) | 245.15 → **262.10** (+6.91%) | 1424.84 → **1509.96** (+5.97%) | 1929.94 → **1998.66** (+3.56%) | 1955.14 → **2018.29** (+3.23%) |
 | lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128 | 2 | Plain | 248.45 → **278.87** (+12.24%) | 1342.66 → **1465.44** (+9.14%) | 1928.46 → **2124.59** (+10.17%) | 2610.26 → **2868.05** (+9.88%) |
 | lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128 | 2 | EAGLE3 (3 tokens) | 233.04 → **245.82** (+5.48%) | 1355.26 → **1415.80** (+4.47%) | 2173.58 → **2267.78** (+4.33%) | 2536.90 → **2837.13** (+11.83%) |
 | InfiniCloud/Qwen3.5-9B-GPTQ-INT4-G128 | 1 | Plain | 89.98 → **104.33** (+15.95%) | 583.40 → **656.15** (+12.47%) | 978.63 → **1068.04** (+9.14%) | 1463.66 → **1563.68** (+6.83%) |
@@ -24,29 +24,35 @@ All five checkpoints are listed by their actual model identifier.
 | RedHatAI/Qwen3.8-27B-INT4 | 1 | Plain | 47.71 → **52.55** (+10.14%) | 289.89 → **311.91** (+7.60%) | 452.24 → **476.03** (+5.26%) | 612.53 → **638.21** (+4.19%) |
 | RedHatAI/Qwen3.8-27B-INT4 | 1 | MTP (2 tokens, Native draft) | 75.35 → **79.69** (+5.76%) | 414.47 → **427.59** (+3.17%) | 585.30 → **596.24** (+1.87%) | 581.22 → **596.83** (+2.69%) |
 | RedHatAI/Qwen3.8-27B-INT4 | 2 | Plain | 79.99 → **86.38** (+7.99%) | 437.20 → **459.12** (+5.01%) | 670.74 → **701.92** (+4.65%) | 904.32 → **938.95** (+3.83%) |
-| RedHatAI/Qwen3.8-27B-INT4 | 2 | MTP (2 tokens, Native draft) | 117.97 → **118.59** (+0.53%) | 593.03 → **611.34** (+3.09%) | 818.92 → **833.63** (+1.80%) | 816.44 → **843.08** (+3.26%) |
+| RedHatAI/Qwen3.8-27B-INT4 | 2 | MTP (2 tokens, Native draft) | 116.00 → **117.24** (+1.07%) | 593.03 → **608.88** (+2.67%) | 818.92 → **838.14** (+2.35%) | 816.44 → **848.26** (+3.90%) |
 | Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 1 | Plain | 116.04 → **124.22** (+7.05%) | 491.51 → **506.36** (+3.02%) | 697.27 → **703.19** (+0.85%) | 929.99 → **925.04** (-0.53%) |
 | Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 1 | MTP (2 tokens, Native draft) | 164.91 → **170.57** (+3.43%) | 701.08 → **709.76** (+1.24%) | 866.58 → **853.30** (-1.53%) | 869.43 → **860.48** (-1.03%) |
 | Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 2 | Plain | 147.27 → **151.48** (+2.86%) | 637.75 → **651.18** (+2.11%) | 885.58 → **921.67** (+4.08%) | 1148.50 → **1155.99** (+0.65%) |
 | Brian6145/Qwen4-35B-A3B-AWQ-INT4 | 2 | MTP (2 tokens, Native draft) | 158.77 → **166.59** (+4.93%) | 874.54 → **888.11** (+1.55%) | 1276.93 → **1311.84** (+2.73%) | 1467.58 → **1515.15** (+3.24%) |
 
 Across 80 measurements, LightHead improved **76/80**, with a geometric
-mean throughput gain of **5.56%**. Plain: 39/40, +7.03%; speculative:
-37/40, +4.11%. Comparing all eight configurations at each model and
-concurrency, LightHead was fastest in 20/20 cases.
+mean throughput gain of **5.65%**. Plain: 39/40, +7.03%; speculative:
+37/40, +4.28%. Across the 18 model/concurrency groups with matching request counts,
+LightHead was fastest in all 18. The two shorter C1 reruns are not used
+for cross-configuration rankings.
 
 The strongest gains are in small and mid-sized models, especially
 ordinary Qwen3.5-4B/9B. Qwen4 TP2 MTP was remeasured on
 commit `94b0a96` after correcting invalid device-route qualification.
 It reuses the original Stock measurements and now improves all four C.
-The other 19 rows remain from the original matrix. The rerun is
-throughput-only; no new same-state audit is claimed.
+That rerun is throughput-only. Qwen3.8-27B TP2 MTP was remeasured after
+FP16 device-route qualification recovery (`runs/qwen38_27b_mtp_tp2_fix`).
+Qwen3.5-4B TP1 EAGLE3 was remeasured after the Native compact mapped draft
+change (`1efcc27`, `runs/qwen35_4b_native_draft`), with a separate passing
+same-state audit. These two reruns use 16 requests for C1 in both arms;
+C8/C16/C32 remain 128 requests and reuse the original Stock baselines.
+The other 17 rows remain from the original matrix.
 All results use one timed repetition per condition, so small gains and
 losses may be measurement noise.
 
-Qwen3.5-4B TP1 EAGLE3 observed accelerated target replay only; accelerated
-draft replay was not established. EAGLE3 on the other tested configurations
-observed target and draft replay. Native MTP uses an unchanged greedy draft;
+All reported EAGLE3 configurations now observed target and draft replay;
+Qwen3.5-4B TP1 uses the Native GEMM plus compact mapped argmax path for its
+padded draft vocabulary. Native MTP uses an unchanged greedy draft;
 its separate same-state audits were skipped for this throughput-only matrix.
 Startup qualification and replay evidence are not correctness proofs.
 See [same-state audits and route coverage](#earlier-same-state-audits).
@@ -74,7 +80,7 @@ See [same-state audits and route coverage](#earlier-same-state-audits).
 |---|---|
 | Dataset | Spec-Bench, pinned dataset prepared by `scripts/prepare_bench.py` |
 | Client | `vllm bench serve`, OpenAI-compatible chat completions |
-| Requests / warmups | 128 / 8 per timed C |
+| Requests / warmups | 128 / 8 per timed C, except 16 C1 requests for the 4B TP1 EAGLE3 and 27B TP2 MTP reruns |
 | Output length | 256 tokens maximum |
 | Concurrency | 1, 8, 16, 32 |
 | Request rate | unlimited |
@@ -90,9 +96,9 @@ See [same-state audits and route coverage](#earlier-same-state-audits).
 | Metric | successfully generated output tokens per second |
 
 Both serving benchmark scripts now default to 16 timed requests at C1
-and 128 at the other concurrency levels. The published table above used
-128 at every C; pass `--num-prompts-c1 128` to reproduce it or resume an
-existing 128-request matrix. With `--reuse-stock`, C1 is remeasured if its
+and 128 at the other concurrency levels. The original matrix used 128 at every C; pass `--num-prompts-c1 128`
+to reproduce the original workload or resume an existing 128-request
+matrix. The two shorter C1 reruns use the new 16-request default. With `--reuse-stock`, C1 is remeasured if its
 request count differs; unchanged Stock results are reused. Use a new
 matrix output directory when the workload changes.
 
@@ -243,7 +249,8 @@ Historical unsupported or mismatched cases remain documented separately.
 
 The following evidence was collected on 2026-12-25 on earlier revisions
 (Qwen3.5 audit `runs/final_audit`, Gemma BF16 `runs/gemma26_bf16_shadow`).
-It is not a new audit of the final throughput preset.
+It is not a new audit of the full final throughput preset. The later 4B
+Native compact draft audit is listed separately below.
 
 ### Earlier same-state audits
 
@@ -270,6 +277,15 @@ compatibility are tested empirically. The historical Gemma4-26B-A4B AWQ INT4 G32
 17 of 520,192 retained logits differing from Native (maximum absolute
 error 0.0625) despite no audited candidate omissions. These older correctness
 findings are not resolved by the C<=32 measurements.
+
+### Latest mapped draft same-state audit (2026-12-26)
+
+Qwen3.5-4B TP1 EAGLE3, `1efcc27`,
+`runs/qwen35_4b_native_draft_shadow`: PASS. The stochastic target checked
+2,560 steps and 37,888 rows with zero mismatched steps. The greedy mapped
+draft checked 29,310 rows with zero mismatched steps; target and draft
+replay were both observed, with all draft shapes M=1..32 qualified.
+This is a separate same-state diagnostic, not an E2E exactness proof.
 
 ### Natural route coverage (different sampling scopes)
 
