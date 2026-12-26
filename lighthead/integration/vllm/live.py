@@ -331,7 +331,8 @@ def install(runtime_config):
             fp16=getattr(getattr(getattr(model,'lm_head',None),'weight',None),'dtype',None)==torch.float16,mapped_draft=eagle)=='direct'
         draft_seed_count=speculative_draft_seed_count(cfg['seed_count'],direct=draft_direct)
         draft_cfg=dict(cfg,batch_sizes=draft_shapes,seed_count=draft_seed_count)
-        padded_mapped=eagle and (draft_vocab%128!=0 or model.lm_head.weight.shape[0]!=draft_vocab)
+        from .mapped_draft import native_mapped_draft_required
+        padded_mapped=eagle and native_mapped_draft_required(draft_vocab,model.lm_head.weight.shape[0])
         projection=None
         if not padded_mapped:
             projection = prepare(

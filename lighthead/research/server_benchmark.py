@@ -582,7 +582,16 @@ def speculative_evidence(log,tp):
             "draft_replay_only" if draft_replay else "no_spec_replay_observed")
     result=dict(target_shapes=target_shapes,draft_shapes=draft_shapes,target_replay=target_replay,
                 draft_replay=draft_replay,status=status)
+    if tp==1:
+        native_ready=re.findall(r"TP1 speculative draft ready M=\[[^\]]*\][^\n]*?native compact M=\[([^\]]*)\]",log)
+        if native_ready:
+            result["draft_native_compact_ready_shapes"]=sorted(map(int,filter(str.strip,native_ready[-1].split(","))))
+            result["draft_native_compact_replay_shapes"]=sorted(set(map(int,re.findall(
+                r"TP1 speculative draft replay M=(\d+) Q=\d+ mode=native_compact",log))))
     if tp==2:
+        mode_rows=re.findall(r"TP2 (?:FP16|BF16) MTP verifier rank=(\d+) M=(\d+) route=(\w+) qualified",log)
+        if mode_rows:
+            result["mtp_verifier_modes_by_rank"]={str(r):{str(m):mode for rank,m,mode in mode_rows if int(rank)==r} for r in range(tp)}
         draft_replays=re.findall(r"TP2 speculative draft replay M=(\d+) Q=(\d+) mode=(certified|native_compact) rank=(\d+)",log)
         if draft_replays:
             def replay_shapes(mode):

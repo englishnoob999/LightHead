@@ -319,10 +319,17 @@ selection with no LightHead optimization overrides). It makes short real
 requests at C=1/8/16/32, compares the per-rank effective configurations and
 qualified shapes, and requires the expected live replay. It fails on missing
 qualification or replay evidence rather than counting Stock-only inference
-as a match. The 4B TP1 target-only EAGLE3 baseline is explicitly supported.
+as a match. All EAGLE3 cases now require both target and draft replay;
+the verifier compares qualified Native compact draft mode and observed
+replay, plus the common FP16/BF16 MTP verifier recovery modes on TP2.
+These paths are selected automatically by `USE_LIGHTHEAD=1` using the
+actual mapped vocabulary layout and qualified verifier, without extra
+LightHead flags. The verifier keeps the two arms' vLLM settings identical;
+it does not claim equivalence across different user-selected schedulers,
+CUDA graph modes, KV budgets or speculative configurations.
 No Stock timing is performed and the short probes are not throughput data.
 Results and logs are saved in `preset_results.json` and per-case directories.
-Use `--matrix-case qwen35_9b_plain_tp1 qwen35_9b_plain_tp2 qwen4_35b_mtp_tp2`
+Use `--matrix-case qwen35_4b_spec_tp1 qwen38_27b_mtp_tp2 qwen4_35b_mtp_tp2`
 with the verifier for a smaller smoke test; by default all 20 cases run.
 A same-state correctness audit is a separate test from this deployment parity
 check. The user must run the GPU verifier in the matching CUDA/vLLM environment.

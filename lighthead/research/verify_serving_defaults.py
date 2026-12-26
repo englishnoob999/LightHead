@@ -80,12 +80,27 @@ def snapshot(a,case,log):
         spec=bench.speculative_evidence(log,case.tp)
         if not spec['target_replay'] or not spec['target_shapes']:
             raise ValueError('speculative target qualification/replay not observed')
-        # The measured 4B TP1 draft did not qualify. Preserve its target-only
-        # baseline, but do not silently accept absent draft replay elsewhere.
-        if case.draft and case.key!='qwen35_4b_spec_tp1' and (not spec['draft_shapes'] or not spec['draft_replay']):
+        if case.draft and (not spec['draft_shapes'] or not spec['draft_replay']):
             raise ValueError('expected accelerated EAGLE3 draft replay not observed')
         evidence.update({k:spec[k] for k in ('target_shapes','draft_shapes','target_replay','draft_replay','status')})
-        if case.tp==2:evidence['global_cutoff_shapes']=spec.get('global_cutoff_shapes',[])
+        if case.draft:
+            # Compare qualified modes, not incidental actual M encountered by
+            # a different token trajectory. A Native compact startup marker
+            # requires observed Native compact replay.
+            native_ready=spec.get('draft_native_compact_ready_shapes',[])
+            native_replay=bool(spec.get('draft_native_compact_replay_shapes'))
+            if native_ready and not native_replay:
+                raise ValueError('qualified mapped Native compact draft did not replay')
+            evidence.update(draft_native_compact_ready_shapes=native_ready,
+                            draft_native_compact_replay=native_replay,
+                            draft_certified_replay=bool(spec.get('draft_certified_replay_shapes')))
+        if case.tp==2:
+            evidence['global_cutoff_shapes']=spec.get('global_cutoff_shapes',[])
+            if case.mtp:
+                modes=spec.get('mtp_verifier_modes_by_rank',{})
+                if not modes.get('0') or modes.get('0')!=modes.get('1'):
+                    raise ValueError('MTP compact/recovery verifier modes absent or disagree between ranks')
+                evidence['mtp_verifier_modes']=modes['0']
     if case.tp==2:
         device=bench.device_fallback_evidence(log) if case.decoding=='plain' else bench.spec_device_evidence(log)
         if not device['ready_shapes'] or not device['replay']:

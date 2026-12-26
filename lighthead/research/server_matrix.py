@@ -133,7 +133,7 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, default=Path("runs/server_night"))
     p.add_argument("--final-qwen",action="store_true",help="Five-model Qwen matrix TP1/2 Plain and Spec; resumable separate Stock arms")
-    p.add_argument("--qwen35-4b-draft",default=DRAFT_4B,help="4B EAGLE3 candidate checkpoint (not yet GPU-qualified)")
+    p.add_argument("--qwen35-4b-draft",default=DRAFT_4B,help="4B EAGLE3 draft checkpoint (Native compact measured on L40S; startup requalifies)")
     p.add_argument("--modern-qwen",action="store_true",help="Only Qwen3.8-27B and Qwen4-35B; plain and native MTP, TP1/TP2; require same-state MTP audit")
     p.add_argument("--qwen4-model",default=QWEN4,help="Override Qwen4 checkpoint in the modern matrix (must include native MTP)")
     p.add_argument("--skip-mtp-shadow",action="store_true",help="Throughput-only MTP comparison: skip the separate same-state audit, retain startup qualification and target replay checks")
@@ -398,7 +398,7 @@ def report(root, manifest, a):
     lines += ["","\\* Stock native Triton dispatch was not established for this concurrency.",
               "† LightHead qualification or expected replay evidence was not established. Inspect server logs.",
               "TP2 EAGLE3 requests Native compact greedy draft and stochastic target acceleration. The status reports observed replay."]
-    if a.final_qwen:lines.append("Final preset: FP16 plain TP1 radix; plain TP2 Triton dense Top-k; Qwen4 TP2 BF16 Stock precision and explicit Lt (plain). Spec uses established device replay; no unmeasured speculative Top-k or tile-max changes. 4B EAGLE3 draft is a candidate, not previously GPU-qualified. Completed cases may have different git revisions after resume; see CSV.")
+    if a.final_qwen:lines.append("Final preset: FP16 plain TP1 radix; plain TP2 Triton dense Top-k; Qwen4 TP2 BF16 Stock precision and explicit Lt (plain). Spec uses established device replay; no unmeasured speculative Top-k or tile-max changes. 4B EAGLE3 mapped Native compact draft was verified on L40S; startup requalifies the actual hardware. Completed cases may have different git revisions after resume; see CSV.")
     if any(c.mtp for c in cases(a)):lines.append("MTP measures Stock first. A separate same-state audit is required by default; explicitly skipped audits provide throughput-only evidence, not exactness. Stock-only rows are not qualified comparisons.")
     if 1 in a.concurrency and getattr(a,"num_prompts_c1",None) is not None:lines += ["",f"Timed requests: C1={a.num_prompts_c1}; other C={a.num_prompts} (both arms)."]
     if route_warnings:lines += ["","## Route warnings",*route_warnings]

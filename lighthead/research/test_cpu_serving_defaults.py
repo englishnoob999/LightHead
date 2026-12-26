@@ -135,6 +135,38 @@ class FinalServingDefaultsTests(unittest.TestCase):
                     self.assertEqual(os.environ.get('LIGHTHEAD_EXPERIMENTAL_TP1_RADIX_CUTOFF','0'),'1' if method is None else '0')
                     self.assertEqual(cfg['speculative_runtime'],method is not None)
 
+    def test_mapped_draft_defaults_and_route_parity(self):
+        from lighthead.integration.vllm.mapped_draft import native_mapped_draft_required
+        from lighthead.integration.vllm.speculative import draft_enabled
+        self.assertTrue(native_mapped_draft_required(50000,50048))
+        self.assertFalse(native_mapped_draft_required(32000,32000))
+        spec=SimpleNamespace(method="eagle3",draft_sample_method="greedy",use_local_argmax_reduction=False)
+        with patch.dict(os.environ,SERVING_FAST_DEFAULTS,clear=True):
+            self.assertTrue(draft_enabled(spec,tp=1))
+        with tempfile.TemporaryDirectory() as d:
+            f=Path(d)/"data";f.write_text("{}\n")
+            a=matrix.parser().parse_args(["--final-qwen","--input-dataset",str(f)])
+            c=next(c for c in matrix.cases(a) if c.key=="qwen35_4b_spec_tp1")
+            p=dict(tp=1,variant="progressive_int5",optimizations={flag:flag in matrix.final_flags(c) for flag in MEASURED_ROUTE_ENV},
+                mtp_target=False,flashinfer_sampler=False,mode="performance",shapes=[1,32],
+                speculative_method="eagle3",draft=True,target_sampling="stochastic",target_k=20,sparse_union=True)
+            base="[LightHead] serving preset rank=0 "+json.dumps(p)+"\n[LightHead] TP1 speculative target_sampling ready M=[1, 32]\n[LightHead] TP1 speculative target_sampling replay M=1\n"
+            ready="[LightHead] TP1 speculative draft ready M=[1, 2] (mapped padding logical=50000 physical=50048); native compact M=[1, 2]\n"
+            replay="[LightHead] TP1 speculative draft replay M=1 Q=1 mode=native_compact"
+            x=verifier.snapshot(a,c,base+ready+replay)
+            self.assertTrue(x["evidence"]["draft_native_compact_replay"])
+            self.assertTrue(verifier.compare(x,x))
+            for bad in (base,base+ready,base+ready+replay.replace("mode=native_compact","mode=certified")):
+                with self.assertRaises(ValueError):verifier.snapshot(a,c,bad)
+
+    def test_mtp_verifier_mode_evidence_matches_ranks(self):
+        log="\n".join(f"[LightHead] TP2 FP16 MTP verifier rank={r} M=16 route=compact_recovery qualified" for r in (0,1))
+        modes=bench.speculative_evidence(log,2)["mtp_verifier_modes_by_rank"]
+        self.assertEqual(modes,{"0":{"16":"compact_recovery"},"1":{"16":"compact_recovery"}})
+        log=log.replace("rank=1 M=16 route=compact_recovery","rank=1 M=16 route=native_packet")
+        modes=bench.speculative_evidence(log,2)["mtp_verifier_modes_by_rank"]
+        self.assertNotEqual(modes["0"],modes["1"])
+
     def test_gpu_verifier_fails_closed_on_missing_or_different_evidence(self):
         with tempfile.TemporaryDirectory() as d:
             f=Path(d)/'data';f.write_text('{}\n')

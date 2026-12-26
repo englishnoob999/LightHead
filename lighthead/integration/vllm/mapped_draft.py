@@ -10,6 +10,11 @@ from contextvars import ContextVar
 from threading import get_ident
 
 
+def native_mapped_draft_required(vocab, physical_rows):
+    """Select Native compact when the aligned screening layout cannot apply."""
+    return vocab%128!=0 or physical_rows!=vocab
+
+
 def mapped_draft_layout_issue(lm, vocab, hidden):
     """Verify a contiguous logical prefix; do not require logical N % 128."""
     w = getattr(lm, 'weight', None)
