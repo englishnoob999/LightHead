@@ -178,18 +178,20 @@ class CollectiveHeadGraph:
     def packet_for_audit(self):
         return rank_major_to_rows(self.rank_major,self.m,self.width)
 
-    def startup_check(self,x,rank):
+    def startup_check(self,x,rank,*,phase="full"):
         """Replay the actual collective graph, not an eager surrogate."""
+        if phase not in ("bypass","forced","full"):
+            raise ValueError("invalid startup replay phase")
         ids=self.identity
         # All ranks execute the same captured graph even for asymmetric tests.
         # Explicit checks with case IDs avoid rank-dependent branching.
-        for case in range(4):
+        for case in range(1 if phase=="bypass" else 4):
             enabled=case>=2 or (case==1 and rank==0)
             force=case==3 or (case==2 and rank==0)
             ready,route,local,_=self.replay(enabled,x,ids,self.seeds,ids,self.pos,force_local=force)
             if ready!=int(case>=2) or route!=3 or (force and local!=0):
                 raise RuntimeError(f'collective graph forced bypass/fallback failed case={case}: {(ready,route,local)}')
-        if self.actual_m is not None and self.m>1:
+        if phase=="full" and self.actual_m is not None and self.m>1:
             # Validate the live padded graph and disagreement fail-closed on
             # both ranks, including the unconditional NCCL nodes.
             for mismatch in (False,True):
@@ -199,7 +201,7 @@ class CollectiveHeadGraph:
                 if ready!=int(not mismatch) or route!=3:
                     raise RuntimeError(f'padded collective check failed {mismatch=}: {(ready,route)}')
             self.actual_m.fill_(self.m)
-        if self.global_threshold and self.dynamic:
+        if phase=="full" and self.global_threshold and self.dynamic:
             # Exercise the actual MAX+gather graph even when ranks disagree
             # about the dynamic top-k. The shared cutoff must never escape
             # metadata validation and return a sampled result on mismatch.
@@ -213,3 +215,5 @@ class CollectiveHeadGraph:
                 finally:
                     self.sampler.K.fill_(self.sampler.k)
         self.path.force.zero_();self.enabled.fill_(True);self.path.stats.zero_()
+        if phase!="full":
+            print(f"[LightHead] TP2 startup replay check rank={rank} M={self.m} phase={phase} replays={1 if phase=='bypass' else 4}",flush=True)

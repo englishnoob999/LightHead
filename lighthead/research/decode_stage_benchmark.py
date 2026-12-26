@@ -25,7 +25,7 @@ def parser():
     p.add_argument('--late-head-init',action='store_true',help='Experimental: initialize LH after actual model Graph capture')
     p.add_argument('--nccl-graph-only',action='store_true',help='Stock with tiny retained NCCL and conditional CUDA Graphs, no LH head assets')
     p.add_argument('--nccl-group-only',action='store_true',help='Stock model with only the dedicated TP2 NCCL group created and eagerly warmed')
-    p.add_argument('--startup-cut',nargs='+',choices=('metadata','native','warmup','captured','replayed','collective'),help='Stock-only startup bisection through the named phase(s), after actual model Graph capture')
+    p.add_argument('--startup-cut',nargs='+',choices=('metadata','native','warmup','captured','single_replay','bypass_replayed','forced_replayed','replayed','collective'),help='Stock-only startup bisection through the named phase(s), after actual model Graph capture')
     p.add_argument('--release-initialized-stock',action='store_true',help='Fully initialize LH after model capture, release head graphs/weights/workspaces, then run original Stock sampler')
     p.add_argument('--initialized-stock-only',action='store_true',help='Allocate and qualify LH graphs, but use only Native sampling at runtime')
     p.add_argument('--profile-concurrency',nargs='+',type=int,help='Measure a subset of --concurrency without changing graph capture shapes')

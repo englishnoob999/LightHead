@@ -90,7 +90,7 @@ def install(runtime_config):
     if release_initialized and not (initialized_stock and late_init):
         raise RuntimeError('TP2 release requires initialized Stock and late init diagnostics')
     startup_cut=os.getenv('LIGHTHEAD_TP2_STARTUP_CUT')
-    if startup_cut and (startup_cut not in ('metadata','native','warmup','captured','replayed','collective') or not initialized_stock or not late_init or release_initialized):
+    if startup_cut and (startup_cut not in ('metadata','native','warmup','captured','single_replay','bypass_replayed','forced_replayed','replayed','collective') or not initialized_stock or not late_init or release_initialized):
         raise RuntimeError('TP2 startup cut requires late initialized Stock diagnostic')
     serving_timing=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_PROFILE')=='1')
     serving_shadow=bool(dynamic and not cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SERVING_SHADOW')=='1')
@@ -605,7 +605,13 @@ def install(runtime_config):
             samplers[m]=sampler
             can_pad=pad_m and m>1 and m-1 not in paths
             collective=CollectiveHeadGraph(path,sampler,state['graph_group'],profile=profile,padding=can_pad,skip_padding_rows=skip_padding_rows and can_pad,capture=startup_cut!='warmup')
-            if startup_cut not in ('warmup','captured'):collective.startup_check(test,rank)
+            # Partial replay controls are Stock-only; both ranks follow the
+            # same qualified shape order and retain all captured graphs.
+            if startup_cut=='single_replay':
+                if not paths:collective.startup_check(test,rank,phase="bypass")
+            elif startup_cut=='bypass_replayed':collective.startup_check(test,rank,phase="bypass")
+            elif startup_cut=='forced_replayed':collective.startup_check(test,rank,phase="forced")
+            elif startup_cut not in ('warmup','captured'):collective.startup_check(test,rank)
             state['collective_graphs'][m]=collective
             state['meta']['collective_graph_captured']=startup_cut!='warmup'
             snapshot('shape_ready',m=m,collective_graph=not spec_target)
@@ -666,7 +672,7 @@ def install(runtime_config):
             print(f'[LightHead] TP{tp} speculative {role} rank={rank} padding qualified={[(m,q) for m,q in spec_dispatch.items() if m!=q]}',flush=True)
             print(f'[LightHead] TP{tp} speculative {role} rank={rank} ready M={sorted(paths)}',flush=True)
             return result
-        if startup_cut in ('warmup','captured','replayed'):
+        if startup_cut in ('warmup','captured','single_replay','bypass_replayed','forced_replayed','replayed'):
             return finish_cut(startup_cut,paths,head=h,lib=lib,paths=paths,samplers=samplers,stock=stock)
         # Exhaustive binary16 order check on the full global sampler width.
         temp_cases=qualify_temperature(opt['temperature'],n,w.device,dtype=w.dtype)
