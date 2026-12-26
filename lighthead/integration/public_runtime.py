@@ -18,7 +18,7 @@ from .tensor_parallel.strategies import STRATEGY
 _registered=False
 
 
-def options(tp, max_m=None, *, decode_widths=None, default_bits=BASE_BITS):
+def options(tp, max_m=None, *, decode_widths=None, default_bits=BASE_BITS, bf16_mtp=False):
     speculative=decode_widths is not None
     configured_max=os.getenv('LIGHTHEAD_MAX_M')
     requested_max=configured_max if max_m is None else max_m
@@ -69,7 +69,8 @@ def options(tp, max_m=None, *, decode_widths=None, default_bits=BASE_BITS):
         raise ValueError('split INT8 mode/tile requires LIGHTHEAD_SPLIT_INT8_HIGH_BITS')
     from lighthead.core.metadata.split_variant import head_variant
     cfg['variant']=head_variant(tp,progressive_bits,int(split_bits) if split_bits is not None else None,
-                               os.getenv('LIGHTHEAD_SPLIT_INT8_MODE','split'),int(os.getenv('LIGHTHEAD_SPLIT_INT8_TILE','32')),speculative=speculative,refinements=refinements)
+                               os.getenv('LIGHTHEAD_SPLIT_INT8_MODE','split'),int(os.getenv('LIGHTHEAD_SPLIT_INT8_TILE','32')),speculative=speculative,refinements=refinements,bf16_mtp=bf16_mtp)
+    cfg["bf16_mtp_target"]=bf16_mtp
     # Diagnostic experiment may isolate ONLY the Native cache, keeping
     # the shared fitted-asset cache intact. Not a serving-mode override.
     native_override=os.getenv('LIGHTHEAD_DEV_NATIVE_CACHE_DIR')
@@ -406,14 +407,16 @@ def register():
         if (tp<1 or get_pp_group().world_size!=1
                 or (tp>2 and (spec is None or developer))):
             reject('unsupported TP/PP');return original(self,*a,**kw)
+        from .vllm.speculative import bf16_mtp_target_enabled
+        bf16_mtp=bf16_mtp_target_enabled(spec,self.model_config.dtype,tp=tp,performance=compatible and not developer)
         reason,c=eligible_runner(self,verification=developer,
                                  require_vocab_alignment=not (tp>1 and spec is not None and not developer),
-                                 performance=relaxed,layout_performance=compatible)
+                                 performance=relaxed or bf16_mtp,layout_performance=compatible)
         if tp>1:
             import torch,torch.distributed as dist
             query,_=serving_query_defaults(tp,performance=relaxed,speculative=spec is not None,diagnostic=developer)
-            if getattr(getattr(self,'model_config',None),'dtype',None)==torch.bfloat16 and (tp!=2 or spec is not None or not query):
-                reason=reason or 'BF16 sharded head requires ordinary TP2 query fallback'
+            if getattr(getattr(self,'model_config',None),'dtype',None)==torch.bfloat16 and not (bf16_mtp or (tp==2 and spec is None and query)):
+                reason=reason or 'BF16 sharded head requires ordinary TP2 query fallback or experimental native MTP target'
             from vllm.distributed import get_tp_group
             if spec is None and dist.get_world_size()!=2:
                 reject('TP2 needs two world ranks');return original(self,*a,**kw)
@@ -437,7 +440,7 @@ def register():
             query_lens=getattr(getattr(self,'vllm_config',None),'get_decode_cudagraph_query_lens',None)
             widths=query_lens(width) if query_lens is not None else {width:c}
             # A speculative engine can still schedule ordinary sampling rows.
-            cfg=options(tp,decode_widths={**widths,1:c})
+            cfg=options(tp,decode_widths={**widths,1:c},**({"default_bits":7,"bf16_mtp":True} if bf16_mtp else {}))
         else:
             max_env=os.getenv('LIGHTHEAD_MAX_M')
             default_max=SERVING_MAX_M if not developer and compatible else DEFAULT_MAX_M
@@ -450,7 +453,7 @@ def register():
         # Both original live installers own their runner hook thereafter. No file
         # based runtime config, benchmark process, or worker extension required.
         cfg['speculative_runtime']=spec is not None
-        if not developer and relaxed:
+        if not developer and (relaxed or bf16_mtp):
             import torch
             prepare_serving_precision(torch,self.model_config.dtype,performance=True)
         print(f'[LightHead] variant={cfg["variant"]}; TP={tp}; M={cfg["batch_sizes"]}; query={cfg.get("tp2_query_mode","off")}',flush=True)

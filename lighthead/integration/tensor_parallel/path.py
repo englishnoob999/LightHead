@@ -65,7 +65,7 @@ class LocalPath(BatchPath):
         if self.spec_vocab_start is not None:
             from .speculative_sampling import pack_candidates
             self.y=pack_candidates(self.keys,self.values,self.route,n,self.spec_vocab_start,
-                                   self.spec_vocab,h.sample_k,self.spec_wire_cap)
+                                   self.spec_vocab,h.sample_k,self.spec_wire_cap,dtype=x.dtype)
         elif self.greedy_vocab_start is None:
             self.y=encode_local(self.keys,self.values,self.route,n,self.rank,dtype=x.dtype)
         self.stats[0].add_(1);self.stats[1].add_(self.route.to(torch.int64));self.stats[2].add_(ct.reshape(()).to(torch.int64))

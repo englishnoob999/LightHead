@@ -441,7 +441,10 @@ def install(runtime_config):
                 reject_startup(str(e));return None
             from lighthead.bounds.bf16 import weight_domain_ok
             from lighthead.integration.runtime_compat import bf16_enabled
-            if not bf16_enabled(performance=relaxed and not greedy_logits) or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w):
+            bf16_mtp=bool(cfg.get('bf16_mtp_target') and spec_sampling and compatible)
+            if (not bf16_enabled(performance=(relaxed and not greedy_logits) or bf16_mtp)
+                    or (bf16_mtp and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
+                    or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w)):
                 reject_startup('unsupported BF16 arithmetic domain/backend');return None
         if direct_fused and (w.dtype!=torch.float16 or greedy_logits or role is not None):
             raise ValueError('TP1 direct_fused requires ordinary FP16 sampling')

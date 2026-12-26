@@ -29,6 +29,12 @@ def experimental_mtp_target(spec):
                 and not getattr(spec,"enable_adaptive_verification",True))
 
 
+def bf16_mtp_target_enabled(spec, dtype, *, tp, performance):
+    from .spec_sampling import target_sampling_enabled
+    return bool(performance and tp in (1,2) and str(dtype) in ('bfloat16','torch.bfloat16')
+                and experimental_mtp_target(spec) and target_sampling_enabled())
+
+
 def target_configuration_issue(runner,spec,rejection_sampler_type):
     if spec is None:return 'no speculative configuration'
     if getattr(spec,'method',None) in MTP_METHODS:
@@ -235,7 +241,8 @@ def verification_issue(runner,sampler,batch,grammar_output,rows,paths,*,target_v
     if sampler.get_logprobs_dims(indices) is not None:return 'logprobs requested'
     if sampling_k is not None:
         from .spec_sampling import stochastic_request_issue
-        return stochastic_request_issue(runner,sampler,batch,sampling_k,allow_no_draft=getattr(paths[bucket],"spec_compact",False))
+        return stochastic_request_issue(runner,sampler,batch,sampling_k,allow_no_draft=getattr(paths[bucket],"spec_compact",False),
+            bounded_temperature=str(getattr(getattr(paths[bucket],"x",None),"dtype",None))=="torch.bfloat16")
     states=sampler.sampling_states
     if batch.num_draft_tokens==0:
         if (states.top_p.np[indices]!=1.0).any() or (states.top_k.np[indices]!=states.vocab_size).any():return 'ordinary top-k/top-p'

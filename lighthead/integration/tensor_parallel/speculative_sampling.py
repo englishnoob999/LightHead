@@ -11,9 +11,11 @@ from lighthead.integration.shape_policy import dispatch_shapes
 from lighthead.integration.vllm.speculative import qualify_speculative_dispatch, stage_speculative_input
 
 
-def pack_candidates(keys, values, route, local_n, start, vocab, k, wire_cap):
+def pack_candidates(keys, values, route, local_n, start, vocab, k, wire_cap, *, dtype=None):
     """Fixed-width graph-capturable packet; overflow or malformed rows fail closed."""
     import torch
+    dtype=torch.float16 if dtype is None else dtype
+    if dtype not in (torch.float16,torch.bfloat16):raise ValueError("native 16-bit wire dtype required")
     if keys.ndim!=2 or keys.shape!=values.shape or not 1<=k<=wire_cap<=keys.shape[1]:
         raise ValueError('invalid speculative packet geometry')
     if not 0<=start<start+local_n<=vocab<2**31:
@@ -24,11 +26,11 @@ def pack_candidates(keys, values, route, local_n, start, vocab, k, wire_cap):
         m,c=keys.shape
         packet=torch.zeros((m,wire_cap+1),device=keys.device,dtype=torch.int64)
         _pack_rows[(m,)](keys,values,route,None,packet,None,local_n,start,vocab,
-            k,c,wire_cap,tr.next_power_of_2(c),SCALAR=True,num_warps=4 if c<=512 else 8)
+            k,c,wire_cap,tr.next_power_of_2(c),SCALAR=True,BF16=dtype==torch.bfloat16,num_warps=4 if c<=512 else 8)
         return packet
     # Local candidate scores were produced by the qualified native 16-bit
     # projection. Reject any value that cannot be represented faithfully.
-    native=values.to(torch.float16)
+    native=values.to(dtype)
     valid=(keys>=0)&(keys<local_n)&torch.isfinite(native)&(values==native.float())
     pad=(keys==local_n)&torch.isneginf(values)
     scores=torch.where(valid,native,-torch.inf)
@@ -46,7 +48,7 @@ def pack_candidates(keys, values, route, local_n, start, vocab, k, wire_cap):
     return torch.cat((good.long()[:,None],payload),dim=1)
 
 
-def merge_candidates(packet, vocab, stride, tp, k, wire_cap):
+def merge_candidates(packet, vocab, stride, tp, k, wire_cap, *, dtype=None):
     """Return dense-shaped sparse native logits, or a common Stock decision.
 
     All ranks decode the same all-gathered byte sequence. The materialized
@@ -54,6 +56,8 @@ def merge_candidates(packet, vocab, stride, tp, k, wire_cap):
     behavior and the rejection sampler's RNG are unchanged.
     """
     import torch
+    dtype=torch.float16 if dtype is None else dtype
+    if dtype not in (torch.float16,torch.bfloat16):raise ValueError("native 16-bit wire dtype required")
     if packet.ndim!=2 or packet.shape[1]!=tp*(wire_cap+1) or packet.dtype!=torch.int64:
         raise ValueError('invalid gathered speculative packet')
     if not 1<=k<=wire_cap or not (tp-1)*stride<vocab<=tp*stride:
@@ -61,7 +65,7 @@ def merge_candidates(packet, vocab, stride, tp, k, wire_cap):
     rows=packet.shape[0];p=packet.reshape(rows,tp,wire_cap+1)
     payload=p[:,:,1:].contiguous()
     ids=payload>>16
-    values=(payload&65535).to(torch.int16).view(torch.float16)
+    values=(payload&65535).to(torch.int16).view(dtype)
     starts=torch.arange(tp,device=packet.device,dtype=torch.int64)[None,:,None]*stride
     valid=(ids>=starts)&(ids<starts+stride)&(ids<vocab)&torch.isfinite(values)
     pad=(ids==vocab)&torch.isneginf(values)
@@ -72,7 +76,7 @@ def merge_candidates(packet, vocab, stride, tp, k, wire_cap):
         return None
     ids=ids.reshape(rows,tp*wire_cap).contiguous()
     values=values.reshape(rows,tp*wire_cap).contiguous()
-    dense=torch.full((rows,vocab),-torch.inf,device=packet.device,dtype=torch.float16)
+    dense=torch.full((rows,vocab),-torch.inf,device=packet.device,dtype=dtype)
     if dense.is_cuda:
         # Reuse the tested masked scatter; no padded slot may overwrite a real ID.
         import triton as tr
@@ -108,7 +112,7 @@ def qualify_distributed_padding_sampling(paths, stock, full_projection, gather, 
             if agree(local_ok and full_ok,dev)!=tp:return False
             path.graph.replay()
             packet=gather(path.y[:rows],dim=-1)
-            merged=merge_candidates(packet,vocab,stride,tp,k,path.spec_wire_cap)
+            merged=merge_candidates(packet,vocab,stride,tp,k,path.spec_wire_cap,dtype=path.x.dtype)
             # A common fallback is safe; a successful packet must preserve the
             # actual-M native support and installed filter on every rank.
             ok=merged is None or validate_sampling_projection(reference,merged,k,support_only=True)
@@ -287,7 +291,7 @@ class DistributedStochasticProjection:
             # A compact verifier failure cannot justify stock if the
             # gathered packet still certifies complete local top-k support.
             merged=merge_candidates(gathered,self.vocab,self.padded_shard,self.tp,
-                                    self.sampling_k,path.spec_wire_cap)
+                                    self.sampling_k,path.spec_wire_cap,dtype=path.x.dtype)
             if status==0:self.counts[base+'compact_rejected_rows']+=rows
             if status==2:self.counts[base+'compact_native_rows']+=rows
             if merged is not None:

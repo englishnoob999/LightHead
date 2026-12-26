@@ -10,20 +10,24 @@ import sys
 from . import server_benchmark as b,server_matrix as matrix
 from lighthead.utils.common import write,csvwrite
 
-CASES=tuple(c for c in matrix.cases() if c.tp==2 and c.model in (matrix.QWEN36,matrix.GEMMA))
+DEFAULT_CASES=tuple(c for c in matrix.cases() if c.tp==2 and c.model in (matrix.QWEN36,matrix.GEMMA))
+CASES=DEFAULT_CASES+(matrix.Case("qwen4_35b_plain_tp2",matrix.QWEN4,2,"bfloat16",7,4,.9),)
 
 
 def parser():
     p=matrix.parser()
     p.description=__doc__
     p.set_defaults(out=Path('runs/moe_decode_stages'),repeats=1)
-    p.add_argument('--case',nargs='+',choices=[c.key for c in CASES],default=[c.key for c in CASES])
+    p.add_argument('--case',nargs='+',choices=[c.key for c in CASES],default=[c.key for c in DEFAULT_CASES])
     p.add_argument('--every',type=int,default=8,help='Sample one out of every N pure decode steps')
     p.add_argument('--min-samples',type=int,default=5)
     return p
 
 
 def case_args(a,c,out):
+    if c.key=="qwen4_35b_plain_tp2" and a.qwen4_model!=c.model:
+        from dataclasses import replace
+        c=replace(c,model=a.qwen4_model)
     cmd=matrix.command(a,c,out)
     return b.parser().parse_args(cmd[2:]+['--tp2-device-fallback'])
 

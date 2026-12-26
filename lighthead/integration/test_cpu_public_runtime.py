@@ -14,6 +14,25 @@ class PublicRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'LIGHTHEAD_CACHE_DIR':d,'LIGHTHEAD_DEV_REFERENCE':'1'},clear=True):
             self.assertEqual(options(2)['mode'],'speed')
             os.environ['LIGHTHEAD_DEV_DIAGNOSTICS_DIR']=d+'/dev';self.assertEqual(options(2)['mode'],'stock')
+    def test_bf16_mtp_opt_in_and_variant(self):
+        from types import SimpleNamespace as NS
+        from lighthead.integration.vllm.speculative import bf16_mtp_target_enabled
+        spec=NS(method='qwen4_exp_mtp',draft_sample_method='greedy',rejection_sample_method='standard',enable_adaptive_verification=False)
+        for tp in (1,2):
+            with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'LIGHTHEAD_CACHE_DIR':d,'LIGHTHEAD_EXPERIMENTAL_MTP_TARGET':'1','LIGHTHEAD_PROGRESSIVE_BASE_BITS':'7'},clear=True):
+                self.assertTrue(bf16_mtp_target_enabled(spec,'torch.bfloat16',tp=tp,performance=True))
+                self.assertFalse(bf16_mtp_target_enabled(spec,'torch.float16',tp=tp,performance=True))
+                self.assertFalse(bf16_mtp_target_enabled(spec,'torch.bfloat16',tp=tp,performance=False))
+                c=options(tp,decode_widths={3:32,1:32},default_bits=7,bf16_mtp=True)
+                self.assertEqual(c['variant'],'progressive_int7')
+                self.assertTrue(c['bf16_mtp_target'])
+                with self.assertRaises(ValueError):options(tp,decode_widths={3:32,1:32})
+                os.environ['LIGHTHEAD_SPEC_TARGET_SAMPLING']='greedy'
+                self.assertFalse(bf16_mtp_target_enabled(spec,'torch.bfloat16',tp=tp,performance=True))
+                os.environ['LIGHTHEAD_SPEC_TARGET_SAMPLING']='stochastic'
+                os.environ['LIGHTHEAD_EXPERIMENTAL_MTP_TARGET']='0'
+                self.assertFalse(bf16_mtp_target_enabled(spec,'torch.bfloat16',tp=tp,performance=True))
+
     def test_caps_and_seed(self):
         for tp in (1,2):
             for m in range(1,17):

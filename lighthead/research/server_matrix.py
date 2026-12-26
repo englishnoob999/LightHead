@@ -46,7 +46,7 @@ class Case:
     mtp_index_share: bool = False
 
     @property
-    def mtp_stock_only(self):return self.mtp and self.dtype!="half"
+    def mtp_stock_only(self):return self.mtp and self.dtype not in ("half","bfloat16")
 
     @property
     def decoding(self):return "mtp" if self.mtp else "eagle3" if self.draft else "plain"

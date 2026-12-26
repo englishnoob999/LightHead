@@ -86,6 +86,15 @@ class DecodeStageTests(unittest.TestCase):
             self.assertEqual(a['head_sample_pct'],20)
             self.assertAlmostEqual(a['theoretical_speedup_pct'],25)
 
+    def test_qwen4_profile_case_preserves_matrix_settings(self):
+        a=bench.parser().parse_args(['--case','qwen4_35b_plain_tp2'])
+        c=next(c for c in bench.CASES if c.key==a.case[0])
+        args=bench.case_args(a,c,Path('/tmp/qwen4_profile'))
+        self.assertEqual((args.tp,args.dtype,args.base_bits,args.kv_cache_gib),(2,'bfloat16',7,4))
+        self.assertTrue(args.tp2_device_fallback)
+        self.assertFalse(args.tp2_serving_profile)
+        self.assertFalse(args.mtp)
+
     def test_controller_uses_real_device_route_and_paired_settings(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);dataset=root/'data.jsonl';dataset.write_text('{}\n')

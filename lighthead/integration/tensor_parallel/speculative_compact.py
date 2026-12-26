@@ -29,7 +29,7 @@ def _decode(Packet,Keys,Raw,Head,Actual,K,T,
     p=tl.load(Packet+base+slot+1,live,-1)
     status=tl.load(Packet+base,live,0)
     key=p>>16
-    z=(p&65535).to(tl.int16).to(tl.float16,bitcast=True)
+    z=(p&65535).to(tl.int16).to(Raw.dtype.element_ty,bitcast=True)
     v=(key>=rk*STRIDE)&(key<(rk+1)*STRIDE)&(key<N)&(tl.abs(z.to(tl.float32))<float('inf'))
     pad=(key==N)&(z==-float('inf'))
     # Each sender sorts by original IDs and pads after the valid IDs.
@@ -82,7 +82,8 @@ def _plan(Head,Certain,Actual,Rows,Count,Flags,Read,M:tl.constexpr,QS:tl.constex
 
 
 class PacketVerifier:
-    def __init__(self,m,vocab,stride,tp,k,w,device,fp64):
+    def __init__(self,m,vocab,stride,tp,k,w,device,fp64,*,dtype=torch.float16):
+        if dtype not in (torch.float16,torch.bfloat16):raise ValueError("native 16-bit wire dtype required")
         self.m=m;self.n=vocab;self.stride=stride;self.tp=tp;self.spec_max_k=k
         self.w=w;self.c=tp*w;self.fp64=fp64;self.device=device
         # Retain Q4 for the common case; larger batches need a bounded
@@ -100,7 +101,7 @@ class PacketVerifier:
         self.spec_positions=torch.arange(m,device=dev,dtype=torch.int64)+19
         self.spec_seeds=torch.arange(m,device=dev,dtype=torch.int64)*12701+13
         self.mapping=torch.arange(m,device=dev,dtype=torch.int32)
-        self.keys=tensor((m,c),torch.int32,vocab);self.raw=tensor((m,c),torch.float16,-torch.inf)
+        self.keys=tensor((m,c),torch.int32,vocab);self.raw=tensor((m,c),dtype,-torch.inf)
         self.scaled=tensor((m,c),torch.float32,-torch.inf);self.filtered=torch.empty_like(self.scaled)
         self.head=tensor((m,),torch.bool,False);self.good=torch.empty_like(self.head)
         self.reason=tensor((m,),torch.int32,0)
@@ -193,6 +194,8 @@ class PacketVerifier:
         """
         from lighthead.native.lt_backend.spec_compact_path import filter_dense
         self.qualification_issue=None
+        if reference.dtype!=self.raw.dtype:
+            self.qualification_issue="wire/reference dtype mismatch";return False
         self.spec_actual_m.fill_(packet.shape[0])
         self.stage_packet(packet)
         rows=packet.shape[0]

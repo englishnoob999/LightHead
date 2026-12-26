@@ -20,7 +20,7 @@ from lighthead.native.lt_backend.union_rescue import run_grouped_native_rescue
 @tr.jit
 def _pack_rows(Keys,Values,Eligible,Expected,Packet,Force,
                N:tl.constexpr,START:tl.constexpr,VOCAB:tl.constexpr,
-               K:tl.constexpr,C:tl.constexpr,W:tl.constexpr,B:tl.constexpr,SCALAR:tl.constexpr=False):
+               K:tl.constexpr,C:tl.constexpr,W:tl.constexpr,B:tl.constexpr,SCALAR:tl.constexpr=False,BF16:tl.constexpr=False):
     row=tl.program_id(0)
     # The output is preinitialized to status=0. Never overwrite a valid row
     # with a subsequent Native rescue result (including eager warmup).
@@ -30,7 +30,8 @@ def _pack_rows(Keys,Values,Eligible,Expected,Packet,Force,
         i=tl.arange(0,B)
         ids=tl.load(Keys+row*C+i,i<C,N).to(tl.int32)
         f=tl.load(Values+row*C+i,i<C,-float('inf')).to(tl.float32)
-        native=f.to(tl.float16,fp_downcast_rounding='rtne')
+        DT:tl.constexpr=tl.bfloat16 if BF16 else tl.float16
+        native=f.to(DT,fp_downcast_rounding='rtne')
         valid=(i<C)&(ids>=0)&(ids<N)&(tl.abs(f)<float('inf'))&(native.to(tl.float32)==f)
         pad=(i<C)&(ids==N)&(f==-float('inf'))
         count=tl.sum(valid.to(tl.int32),0)
@@ -46,9 +47,9 @@ def _pack_rows(Keys,Values,Eligible,Expected,Packet,Force,
             keep=valid&(f>=kth)
             kept=tl.sum(keep.to(tl.int32),0)
             if ~duplicate&(kept>=K)&(kept<=W):
-                # Sort only metadata, preserving raw FP16 bits (including -0).
+                # Sort only metadata, preserving raw native 16-bit bits (including -0).
                 bits=native.to(tl.int16,bitcast=True).to(tl.int64)&65535
-                payload=tl.where(keep,((ids.to(tl.int64)+START)<<16)|bits,(VOCAB<<16)|64512)
+                payload=tl.where(keep,((ids.to(tl.int64)+START)<<16)|bits,(VOCAB<<16)|(65408 if BF16 else 64512))
                 payload=tl.sort(payload,descending=False)
                 tl.store(Packet+row*(W+1)+1+i,payload,i<W)
                 tl.store(Packet+row*(W+1),1)
@@ -57,7 +58,7 @@ def _pack_rows(Keys,Values,Eligible,Expected,Packet,Force,
 @tr.jit
 def _finish_dense_packet(Indices,Logits,Finite,Rows,Count,Small,Packet,
                          N:tl.constexpr,START:tl.constexpr,VOCAB:tl.constexpr,
-                         K:tl.constexpr,W:tl.constexpr,T:tl.constexpr,B:tl.constexpr):
+                         K:tl.constexpr,W:tl.constexpr,T:tl.constexpr,B:tl.constexpr,BF16:tl.constexpr=False):
     slot=tl.program_id(0)
     if tl.load(Small)&(slot<tl.load(Count))&tl.load(Finite+slot):
         row=tl.load(Rows+slot)
@@ -71,8 +72,9 @@ def _finish_dense_packet(Indices,Logits,Finite,Rows,Count,Small,Packet,
             extra=tl.load(Logits+slot*T+W)
             if (tl.abs(kth)<float('inf'))&(extra<kth):
                 keep=(i<W)&(ids>=0)&(ids<N)&(z>=kth)
-                bits=z.to(tl.float16).to(tl.int16,bitcast=True).to(tl.int64)&65535
-                payload=tl.where(keep,((ids.to(tl.int64)+START)<<16)|bits,(VOCAB<<16)|64512)
+                DT:tl.constexpr=tl.bfloat16 if BF16 else tl.float16
+                bits=z.to(DT).to(tl.int16,bitcast=True).to(tl.int64)&65535
+                payload=tl.where(keep,((ids.to(tl.int64)+START)<<16)|bits,(VOCAB<<16)|(65408 if BF16 else 64512))
                 sorted_payload=tl.sort(payload,descending=False)
                 tl.store(Packet+row*(W+1)+1+i,sorted_payload,i<W)
                 tl.store(Packet+row*(W+1),1)
@@ -125,7 +127,7 @@ class StochasticLocalPath(LocalPath):
         self.rescue_sizes=tuple(sorted(set(rescue_sizes if rescue_sizes is not None else ((rescue_q,) if rescue_q else ()))))
         if any(not 0<q<x.shape[0] for q in self.rescue_sizes):raise ValueError('invalid local rescue size')
         self.rescue_q=max(self.rescue_sizes,default=0)
-        self.direct=bool(direct)
+        self.direct=bool(direct and x.dtype==torch.float16)
         self.global_threshold=bool(global_threshold)
         self.threshold_group=None
         # Direct native-qualified point rescore matches TP1 performance
@@ -203,7 +205,7 @@ class StochasticLocalPath(LocalPath):
         def emit(keys,values,eligible,expected,cap):
             _pack_rows[(m,)](keys,values,eligible,expected,packet,self.force,
                 n,self.spec_vocab_start,self.spec_vocab,k,cap,w,tr.next_power_of_2(cap),
-                num_warps=4 if cap<=512 else 8)
+                BF16=x.dtype==torch.bfloat16,num_warps=4 if cap<=512 else 8)
         if self.direct:
             from lighthead.native.lt_backend.stochastic_direct import direct_pack as exact_pack
             from lighthead.native.lt_backend.direct_rescore import direct_pack_qualified
@@ -271,7 +273,7 @@ class StochasticLocalPath(LocalPath):
                         good=torch.isfinite(z).all(1)
                         vals,idx=z.topk(w+1,dim=1)
                         _finish_dense_packet[(q,)](idx,vals,good,rows,count,flags[j],packet,n,
-                            self.spec_vocab_start,self.spec_vocab,k,w,w+1,tr.next_power_of_2(w+1),num_warps=4)
+                            self.spec_vocab_start,self.spec_vocab,k,w,w+1,tr.next_power_of_2(w+1),BF16=x.dtype==torch.bfloat16,num_warps=4)
                     if_body(flags[j],dense)
             full=torch.empty((),device=dev,dtype=torch.bool)
             actual=torch.empty((),device=dev,dtype=torch.int32)
@@ -283,8 +285,10 @@ class StochasticLocalPath(LocalPath):
                 good=torch.isfinite(z).all(1)
                 vals,idx=z.topk(w+1,dim=1)
                 _finish_dense_packet[(m,)](idx,vals,good,original_rows,actual,full,packet,n,
-                    self.spec_vocab_start,self.spec_vocab,k,w,w+1,tr.next_power_of_2(w+1),num_warps=4)
+                    self.spec_vocab_start,self.spec_vocab,k,w,w+1,tr.next_power_of_2(w+1),BF16=x.dtype==torch.bfloat16,num_warps=4)
             if_body(full,full_dense)
+        if x.dtype==torch.bfloat16:
+            packet[:,0].masked_fill_(s["domain_bad"],0)
         if self.paired_route_events is not None:self.paired_route_events[3].record()
         if self.packet_trace is not None:
             self.packet_trace[-1].add_(((packet[:,0]!=1)&~inactive).sum())

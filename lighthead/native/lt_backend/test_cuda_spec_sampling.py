@@ -22,6 +22,25 @@ class SpecSamplingGPU(unittest.TestCase):
         self.assertEqual(p.spec_packet_keys.shape,(2,64))
         self.assertTrue(bool((p.spec_packet_keys==128).all()))
 
+    def test_bf16_compact_serving_constructor_and_native_filter(self):
+        from .serving_path import DynamicServingPath
+        from .spec_sampling import validate_sampling_projection
+        from .spec_compact_path import filter_dense
+        x=torch.zeros((2,256),device='cuda',dtype=torch.bfloat16)
+        head=SimpleNamespace(n=128,sample_k=2)
+        p=DynamicServingPath(head,x,[8],2,'qualified','legacy',.95,.6,
+            graph=False,greedy_logits=True,spec_sampling=True,spec_rowwise=True,
+            spec_compact=True,spec_direct=True)
+        self.assertTrue(p.spec_compact)
+        self.assertFalse(p.spec_direct)
+        self.assertEqual(p.spec_packet_raw.dtype,torch.bfloat16)
+        raw=torch.full((2,128),-12.,device=x.device,dtype=x.dtype)
+        raw[:,0]=3.;raw[:,1]=2.5
+        sparse=torch.full_like(raw,-torch.inf);sparse[:,:2]=raw[:,:2]
+        self.assertTrue(validate_sampling_projection(raw,sparse,2,support_only=True))
+        self.assertTrue(torch.equal(filter_dense(raw,p.spec_k,p.spec_p,p.spec_temperature),
+                                    filter_dense(sparse,p.spec_k,p.spec_p,p.spec_temperature)))
+
     def test_native_filter_capture_workspace_lifetime(self):
         from .spec_compact_path import filter_dense,native_filter_caches
         from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p

@@ -92,6 +92,62 @@ class StochasticPackets(unittest.TestCase):
         broken=packet.clone();broken[0,2]=packet[0,1] # duplicate token
         self.assertIsNone(merge_candidates(broken,10,6,2,2,4))
 
+    def bf16_packets(self, device):
+        # Values outside FP16 range and sub-FP16 magnitudes catch accidental
+        # conversion or decoding as half. Include original signed-zero bits.
+        ref=torch.tensor([[2.**20,2.**19,2.**-40,0.,-0.,-2.,2.**18,2.**17,1.,0.],
+                          [2.**-40,-0.,-1.,-2.,-3.,-4.,-0.,0.,-1.,-2.]],device=device,dtype=torch.bfloat16)
+        route=torch.ones((),device=device,dtype=torch.int32)
+        packets=[]
+        for start,end in ((0,6),(6,10)):
+            n=end-start
+            ids=torch.arange(n,device=device,dtype=torch.int32).expand(2,-1).contiguous()
+            packets.append(pack_candidates(ids,ref[:,start:end].contiguous().float(),route,n,start,10,2,4,dtype=torch.bfloat16))
+        return ref,torch.cat(packets,1)
+
+    def test_bf16_wire_roundtrip_cpu(self):
+        ref,packet=self.bf16_packets('cpu')
+        self.check_support(ref,merge_candidates(packet,10,6,2,2,4,dtype=torch.bfloat16),2)
+        self.assertEqual((packet[0,3]&65535).item(),0xff80) # BF16 -inf padding
+        self.assertIsNone(merge_candidates(packet,10,6,2,2,4)) # FP16 decoder rejects wrong pad/values
+        broken=packet.clone();broken[0,5]=0
+        self.assertIsNone(merge_candidates(broken,10,6,2,2,4,dtype=torch.bfloat16))
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(),'requires CUDA')
+    def test_bf16_wire_roundtrip_cuda(self):
+        ref,packet=self.bf16_packets('cuda')
+        self.check_support(ref,merge_candidates(packet,10,6,2,2,4,dtype=torch.bfloat16),2)
+        self.assertEqual((packet[0,3]&65535).item(),0xff80)
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(),'requires CUDA')
+    def test_bf16_compact_and_dense_rescue_packet(self):
+        try:
+            from .speculative_compact import PacketVerifier
+            from .speculative_local import _finish_dense_packet
+            import triton as tr
+        except ImportError as exc:self.skipTest(str(exc))
+        m,n,k,w=8,1024,20,64;stride=n//2;dev='cuda'
+        ref=torch.full((m,n),-20.,device=dev,dtype=torch.bfloat16)
+        # Unique top scores around zero, representable exactly in BF16.
+        ref[:,:80]=torch.arange(80,device=dev,dtype=torch.float32).div(8).sub(8)
+        ref[:,stride:stride+80]=torch.arange(80,device=dev,dtype=torch.float32).div(8).sub(7.9375)
+        ids=torch.arange(stride,device=dev,dtype=torch.int32).expand(m,-1).contiguous()
+        route=torch.ones((),device=dev,dtype=torch.int32)
+        parts=[pack_candidates(ids,ref[:,r*stride:(r+1)*stride].float().contiguous(),route,stride,r*stride,n,k,w,dtype=ref.dtype) for r in range(2)]
+        # Force native local dense rescue packer on the same vocabulary shard.
+        values,keys=ref[:,:stride].topk(w+1,dim=1)
+        recovered=torch.zeros_like(parts[0]);rows=torch.arange(m,device=dev,dtype=torch.int64)
+        count=torch.full((),m,device=dev,dtype=torch.int32)
+        good=torch.ones(m,device=dev,dtype=torch.bool);flag=torch.ones((),device=dev,dtype=torch.bool)
+        _finish_dense_packet[(m,)](keys,values,good,rows,count,flag,recovered,stride,0,n,k,w,w+1,tr.next_power_of_2(w+1),BF16=True,num_warps=4)
+        self.assertTrue(torch.equal(parts[0],recovered))
+        packet=torch.cat([recovered,parts[1]],1)
+        self.check_support(ref,merge_candidates(packet,n,stride,2,k,w,dtype=ref.dtype),k)
+        v=PacketVerifier(m,n,stride,2,k,w,ref.device,False,dtype=ref.dtype)
+        self.assertTrue(v.qualify(packet,ref),v.qualification_issue)
+        self.assertFalse(v.qualify(packet,ref.half()))
+        self.assertEqual(v.qualification_issue,'wire/reference dtype mismatch')
+
     def test_tie_overflow_and_bad_route(self):
         keys=torch.arange(6,dtype=torch.int32)[None,:]
         vals=torch.zeros((1,6))

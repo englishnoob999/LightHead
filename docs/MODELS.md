@@ -60,7 +60,7 @@ weights are read-only. Tied-head FP16 TP1/TP2 paths require GPU validation.
 |---|---|
 | FP16 TP1 | Published checkpoint-specific benchmark evidence |
 | FP16 TP2 | Ordinary performance path with collective fallback |
-| BF16 TP1 / TP2 | Experimental ordinary progressive support, enabled in performance mode |
+| BF16 TP1 / TP2 | Experimental ordinary progressive support; native MTP stochastic target is an explicit experimental opt-in (GPU qualification required) |
 | Strict ordinary | TP1 exact-shape path |
 | TP greater than 2 | Experimental greedy speculative target path only |
 | Speculative decoding | Greedy/stochastic target and supported greedy draft heads (TP1/TP2); see [serving guide](PLUGIN.md#speculative-decoding-experimental) |

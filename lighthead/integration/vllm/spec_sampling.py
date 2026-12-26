@@ -57,7 +57,7 @@ def target_sampling_k(seed_count,env=None):
     return k
 
 
-def stochastic_request_issue(runner,sampler,batch,max_k,*,allow_no_draft=False):
+def stochastic_request_issue(runner,sampler,batch,max_k,*,allow_no_draft=False,bounded_temperature=False):
     """Only reviewed, rank-preserving operations may follow candidate screening.
 
     Temperature and finite top-k/p are intentional mask processors. Do not
@@ -87,6 +87,8 @@ def stochastic_request_issue(runner,sampler,batch,max_k,*,allow_no_draft=False):
                 return 'target needs positive temperature and finite top-k within configured bound'
             if not math.isfinite(float(st.temperature.np[j])):
                 return 'non-finite temperature'
+            if bounded_temperature and not 2.**-20<=float(st.temperature.np[j])<=2.**20:
+                return 'BF16 temperature outside certified domain'
     except (AttributeError,IndexError,TypeError,ValueError):
         return 'sampler state contract'
     return None

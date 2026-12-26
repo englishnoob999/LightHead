@@ -319,11 +319,18 @@ Check actual Native compact replay and same-state agreement for each new workloa
 Qwen3.8-27B and Qwen4-35B-A3B have native MTP, rather than requiring an
 external EAGLE3 checkpoint. Qwen3.8 uses FP16/INT5 target acceleration
 with an unchanged greedy Native draft. Qwen4 QSA requires BF16: its plain
-cases use BF16/INT7, and its MTP cases measure Stock only until BF16
-speculative target acceleration is supported.
+and MTP cases use BF16/INT7. Experimental BF16 MTP uses the original
+BF16 Native projection/candidate values, BF16-preserving TP2 packets,
+and the existing FP32 stochastic rejection implementation. FP16-only direct
+rescoring remains disabled; Native qualification and bounded BF16 inputs
+/temperature still apply. GPU qualification on Qwen4 is required. The BF16 worker retains the ordinary
+BF16 reduced-precision reduction guard; the MTP draft algorithm itself is not modified.
+For the ordinary Qwen4 TP2 bottleneck, use
+`python scripts/profile_decode_stages.py --case qwen4_35b_plain_tp2 --out runs/qwen4_stages`
+(the diagnostic keeps the device recovery route).
 MTP uses two draft tokens by default. Qwen4 requests MTP index sharing.
 Every MTP pair measures Stock first, saves its results, then runs an untimed
-same-state target audit. By default only a passing FP16 audit permits LightHead timing;
+same-state target audit. By default only a passing same-state audit permits LightHead timing;
 failed audits retain a Stock-only row and no gain. For exploratory throughput only,
 pass `--skip-mtp-shadow` to reuse Stock and omit the separate full-workload
 audit. The report labels skipped and previously failed audits; do not use these

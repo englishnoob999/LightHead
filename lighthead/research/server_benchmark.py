@@ -135,9 +135,13 @@ def tp2_draft_requested(a):
     return compatible if a.tp2_spec_draft is None else a.tp2_spec_draft
 
 
+def bf16_mtp_requested(a):
+    return bool(getattr(a,"mtp",False) and a.dtype=="bfloat16")
+
+
 def device_requested(a,*,speculative=False):
     if speculative:
-        compatible=(a.tp==2 and spec_enabled(a) and a.dtype=="half" and not a.spec_timing and not a.tp2_spec_legacy)
+        compatible=(a.tp==2 and spec_enabled(a) and (a.dtype=="half" or bf16_mtp_requested(a)) and not a.spec_timing and not a.tp2_spec_legacy)
         flag=a.tp2_spec_device_fallback
     else:
         compatible=(a.tp==2 and not spec_enabled(a) and a.dtype in ("half","bfloat16") and not a.tp2_serving_profile and a.tp2_decision_readback=="blocking")
@@ -150,7 +154,9 @@ def validate(a):
         raise ValueError("--stock-only excludes Stock reuse, reversed order and diagnostics")
     if getattr(a,"mtp",False) and a.draft_model:raise ValueError("--mtp and --draft-model are mutually exclusive")
     if getattr(a,"mtp_index_share",False) and not getattr(a,"mtp",False):raise ValueError("--mtp-index-share requires --mtp")
-    if getattr(a,"mtp",False) and ((a.dtype!="half" and not a.stock_only) or a.tp2_spec_draft):raise ValueError("LightHead MTP requires FP16 target and Native draft; BF16 can use --stock-only")
+    if getattr(a,"mtp",False) and ((a.dtype not in ("half","bfloat16") and not a.stock_only) or a.tp2_spec_draft):raise ValueError("LightHead MTP requires FP16/BF16 target and Native draft")
+    if bf16_mtp_requested(a) and not a.stock_only and not 2.**-20<=a.temperature<=2.**20:
+        raise ValueError("BF16 MTP temperature outside certified domain")
     if len(a.devices.split(",")) != a.tp:
         raise ValueError("--devices must list exactly TP visible GPUs")
     if not a.concurrency or len(set(a.concurrency)) != len(a.concurrency) or not all(1<=c<=64 for c in a.concurrency):
@@ -201,8 +207,8 @@ def validate(a):
         raise ValueError("--tp2-spec-draft requires FP16 TP2 EAGLE3")
     if a.tp2_spec_device_profile and (not device_requested(a,speculative=True) or not a.spec_shadow or a.spec_timing):
         raise ValueError("--tp2-spec-device-profile needs --tp2-spec-device-fallback and --spec-shadow")
-    if device_requested(a,speculative=True) and (a.tp!=2 or not spec_enabled(a) or a.dtype!="half" or a.spec_timing or a.tp2_spec_legacy):
-        raise ValueError("--tp2-spec-device-fallback requires standard compact stochastic FP16 TP2 EAGLE3 without timing ablation")
+    if device_requested(a,speculative=True) and (a.tp!=2 or not spec_enabled(a) or (a.dtype!="half" and not bf16_mtp_requested(a)) or a.spec_timing or a.tp2_spec_legacy):
+        raise ValueError("--tp2-spec-device-fallback requires standard compact stochastic FP16 TP2 speculative or BF16 TP2 MTP without timing ablation")
     if a.tp2_decision_readback!="blocking" and (a.tp!=2 or spec_enabled(a)):
         raise ValueError("--tp2-decision-readback pinned_event requires ordinary TP2")
     if a.tp2_spec_legacy and (not spec_enabled(a) or a.tp!=2):
@@ -210,7 +216,7 @@ def validate(a):
     if spec_enabled(a):
         if a.num_speculative_tokens<1:
             raise ValueError("positive speculative token count required")
-        if a.base_bits!=5 and not a.stock_only:
+        if a.base_bits!=5 and not a.stock_only and not bf16_mtp_requested(a):
             raise ValueError("speculative LightHead currently supports progressive INT5; use --base-bits 5")
         # Default serving support is bounded by 128 verification rows.
         if (1+a.num_speculative_tokens)*max(a.concurrency)>128:

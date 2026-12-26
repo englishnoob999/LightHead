@@ -1,6 +1,6 @@
 """Stage request parameters and certify the candidate support before scattering.
 
-Only raw FP16 logits are returned. The native vLLM sampler retains responsibility
+Only raw native FP16/BF16 logits are returned. The native vLLM sampler retains responsibility
 for temperature, filtering, rejection probabilities and RNG. Inconclusive
 compact top-p may reuse certified raw candidates; unsafe rows take the dense head.
 """

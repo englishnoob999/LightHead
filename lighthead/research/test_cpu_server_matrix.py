@@ -79,8 +79,10 @@ class ServerMatrixTests(unittest.TestCase):
                 if c.model==m.QWEN4:
                     self.assertEqual((args.dtype,args.base_bits),('bfloat16',7))
                     if c.mtp:
-                        args.stock_only=False
-                        with self.assertRaisesRegex(ValueError,'FP16'):b.validate(args)
+                        self.assertFalse(c.mtp_stock_only)
+                        self.assertFalse(args.stock_only)
+                        self.assertEqual(b.device_requested(args,speculative=True),c.tp==2)
+                        self.assertEqual(b.server_env(args,'lighthead',base={})['LIGHTHEAD_SPEC_DRAFT'],'0')
                 if c.mtp:self.assertEqual(args.mtp_index_share,c.mtp_index_share)
             a.matrix_case=['qwen38_27b_mtp_tp1'];calls=[];passing=False
             def fake(cmd,**kwargs):
@@ -118,28 +120,35 @@ class ServerMatrixTests(unittest.TestCase):
                 self.assertEqual(m.execute(a,runner=fake),0)
                 self.assertEqual(calls,[])
 
-    def test_qwen4_bf16_mtp_stock_only(self):
+    def test_qwen4_bf16_mtp_resume_stock_only(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d);a.modern_qwen=True;a.matrix_case=['qwen4_35b_mtp_tp1','qwen4_35b_mtp_tp2']
             calls=[]
             def fake(cmd,**kwargs):
                 args=b.parser().parse_args(cmd[2:]);b.validate(args)
-                calls.append((args.tp,args.stock_only,args.spec_shadow))
-                self.assertEqual(args.dtype,'bfloat16')
+                calls.append((args.tp,args.stock_only,args.spec_shadow,bool(args.reuse_stock)))
+                self.assertEqual((args.dtype,args.base_bits),('bfloat16',7))
                 out=args.out;out.mkdir()
-                write(out/'manifest.json',dict(complete=True,
+                write(out/'manifest.json',dict(complete=True,speculative_evidence={'target_replay':not args.stock_only},
                     settings={k:getattr(args,k) for k in ('model','tp','dtype','draft_model','mtp','concurrency','repeats','stock_only')}))
                 csvwrite(out/'summary.csv',[dict(model=args.model,tp=args.tp,c=c,decoding='mtp',
-                    stock_repeats=args.repeats,lighthead_repeats=0,stock_tok_s=100,lighthead_tok_s=None,
-                    stock_sampler='native_triton_top_k_top_p',acceleration_status='stock_only') for c in args.concurrency])
+                    stock_repeats=args.repeats,lighthead_repeats=0 if args.stock_only else args.repeats,
+                    stock_tok_s=100,lighthead_tok_s=None if args.stock_only else 110,
+                    stock_sampler='native_triton_top_k_top_p',acceleration_status='stock_only' if args.stock_only else 'target_replay_only') for c in args.concurrency])
                 return SimpleNamespace(returncode=0)
             with patch.object(m.shutil,'which',return_value='/fake/vllm'):
-                self.assertEqual(m.execute(a,runner=fake),1)
-                self.assertEqual(calls,[(1,True,False),(2,True,False)])
-                self.assertIn('BF16 MTP target unsupported',(a.out/'matrix_summary.md').read_text())
-                self.assertFalse(read(a.out/'matrix_manifest.json')['complete'])
+                # Simulate a manifest saved by the old Stock-only controller.
+                with patch.object(m.Case,'mtp_stock_only',property(lambda self:self.mtp and self.dtype!='half')):
+                    self.assertEqual(m.execute(a,runner=fake),1)
+                    self.assertEqual(calls,[(1,True,False,False),(2,True,False,False)])
+                    self.assertTrue(all(e['status']=='stock_only_unsupported' for e in read(a.out/'matrix_manifest.json')['results'].values()))
+                calls.clear();a.skip_mtp_shadow=True
+                self.assertEqual(m.execute(a,runner=fake),0)
+                self.assertEqual(calls,[(1,False,False,True),(2,False,False,True)])
+                self.assertIn('audit skipped; throughput only',(a.out/'matrix_summary.md').read_text())
+                self.assertTrue(read(a.out/'matrix_manifest.json')['complete'])
                 calls.clear()
-                self.assertEqual(m.execute(a,runner=fake),1)
+                self.assertEqual(m.execute(a,runner=fake),0)
                 self.assertEqual(calls,[])
 
     def test_continue_resume_and_summary(self):

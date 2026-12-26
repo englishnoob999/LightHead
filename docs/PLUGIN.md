@@ -51,8 +51,9 @@ behind candidate screening. Disable it with `USE_LIGHTHEAD=0` or exclude
   an explicit user value (including 1) is respected. Unsupported sampler
   combinations retain the existing host/Stock route.
 - Ordinary TP2 automatically attempts device-only recovery for qualified
-  native FP16/BF16 (including reviewed softcap). FP16 TP2 EAGLE3 additionally
-  attempts compact device-only target recovery. Both require a common
+  native FP16/BF16 (including reviewed softcap). FP16 TP2 EAGLE3 and
+  experimental native BF16 TP2 MTP additionally attempt compact device-only
+  target recovery. Both require a common
   actual-M qualification and an extra native LM-head shard on each rank.
   A conservative pre-allocation memory floor reserves explicit KV-cache
   bytes; on rejection the existing host route remains. Capture memory is
@@ -412,7 +413,7 @@ acceptance length alone does not establish token-by-token agreement.
 | `LIGHTHEAD_MODE` | `performance` | Select performance or strict mode |
 | `LIGHTHEAD_MAX_M` | 32 ordinary performance; automatic up to 128 speculative | Maximum captured logits rows (ordinary max 64; experimental TP speculative max 512) |
 | `LIGHTHEAD_BATCH_SIZES` | automatic | Comma-separated exact capture shapes |
-| `LIGHTHEAD_EXPERIMENTAL_BF16` | 1 in ordinary performance mode | Set 0 to disable experimental BF16; strict requires opt-in |
+| `LIGHTHEAD_EXPERIMENTAL_BF16` | 1 in ordinary and opted-in native MTP performance mode | Set 0 to disable experimental BF16; strict requires opt-in |
 | `LIGHTHEAD_PRESERVE_MATMUL_PRECISION` | 0 | Preserve BF16 reduction settings and bypass incompatible heads |
 | `LIGHTHEAD_SPEC_DRAFT` | 1 in public performance mode | Enable qualified greedy draft heads; set 0 to disable |
 | `LIGHTHEAD_TP2_DEVICE_FALLBACK` | 1 in public performance mode | Attempt qualified device-only ordinary TP2 recovery; 0 restores the host route |

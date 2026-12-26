@@ -29,7 +29,7 @@ def bf16_enabled(*,performance=False):
 
 
 def prepare_serving_precision(torch,dtype,*,performance):
-    """Only the opted-in ordinary BF16 path requires this worker setting.
+    """The opted-in ordinary BF16 and native MTP target paths require this setting.
 
     Do not silently change any other precision or sampler option. Users
     wanting stock matmul precision may opt out and the Head stays stock.

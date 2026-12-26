@@ -33,6 +33,14 @@ class TestStochasticTarget(unittest.TestCase):
         self.assertIsNone(stochastic_request_issue(self.r,self.s,self.b,20))
         self.assertIsNotNone(stochastic_request_issue(self.r,self.s,self.b,16))
 
+    def test_bf16_temperature_domain(self):
+        self.assertIsNone(stochastic_request_issue(self.r,self.s,self.b,20,bounded_temperature=True))
+        for t in (2.**-21,2.**21):
+            self.s.sampling_states.temperature.np[0]=t
+            self.assertEqual(stochastic_request_issue(self.r,self.s,self.b,20,bounded_temperature=True),
+                             'BF16 temperature outside certified domain')
+            self.assertIsNone(stochastic_request_issue(self.r,self.s,self.b,20))
+
     def test_unsupported_does_not_change_distribution(self):
         self.s.sampling_states.temperature.np[0]=0.
         self.assertIsNotNone(stochastic_request_issue(self.r,self.s,self.b,20))

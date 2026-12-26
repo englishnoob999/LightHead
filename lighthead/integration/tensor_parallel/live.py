@@ -190,8 +190,10 @@ def install(runtime_config):
                 start,end=rank*stride,(rank+1)*stride
             progressive=cfg['variant'] in ('progressive_int5','progressive_int6','progressive_int7')
             new_model=hf.model_type in GEMMA4_TYPES+QWEN4_TYPES
-            native16=tp==2 and not has_spec and mode=='speed' and progressive
-            gemma_softcap=(native16 and (relaxed or hf.model_type in GEMMA4_TYPES) and getattr(lp,'soft_cap',None) is not None
+            ordinary16=tp==2 and not has_spec and mode=='speed' and progressive
+            bf16_mtp=bool(mtp_target and cfg.get('bf16_mtp_target') and compatible and progressive and w.dtype==torch.bfloat16)
+            native16=ordinary16 or bf16_mtp
+            gemma_softcap=(ordinary16 and (relaxed or hf.model_type in GEMMA4_TYPES) and getattr(lp,'soft_cap',None) is not None
                            and (isinstance(lp,LogitsProcessor) if relaxed else type(lp) is LogitsProcessor) and query_fallback)
             issues=projection_issues(model,hf,lm,lp,shape=(stride,d),vocab=n,tp=tp,
                 model_dtype=self.model_config.dtype,allowed_dtypes=(torch.float16,torch.bfloat16) if native16 else (torch.float16,),
@@ -202,9 +204,11 @@ def install(runtime_config):
                 issues.append('Gemma4 TP2 softcap requires --tp2-query-fallback and exact reviewed LogitsProcessor')
             if w.dtype==torch.bfloat16:
                 from lighthead.bounds.bf16 import weight_domain_ok
-                if (not native16 or not query_fallback or seed_mode!='native' or not bf16_enabled(performance=relaxed)
+                if (not (bf16_mtp or (ordinary16 and query_fallback)) or seed_mode!='native'
+                    or not bf16_enabled(performance=relaxed or bf16_mtp)
+                    or (bf16_mtp and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
                     or not 2.**-20<=opt['temperature']<=2.**20 or not weight_domain_ok(w)):
-                    issues.append('BF16 TP2 requires experimental BF16, native seed, query fallback, bounded temperature and supported weight domain')
+                    issues.append('BF16 TP2 requires native seed, qualified ordinary query fallback or MTP target, bounded temperature and supported weight domain')
             if not (model_state_ok(self.model_state,hf,speculative=True) if spec_target else model_state_ok(self.model_state,hf,performance=relaxed)):
                 issues.append(f'unsupported model_state={class_name(self.model_state)}')
             if type(self.sampler) is not mod.Sampler:issues.append(f'unsupported sampler={class_name(self.sampler)}')
@@ -426,7 +430,7 @@ def install(runtime_config):
                             rescue=tuple(q for q in rescue if q>=4) or rescue
                             return StochasticLocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],
                                 stock,policy,rank=rank,seed_rows=seed_rows,spec_vocab_start=start,
-                                spec_vocab=n,rescue_sizes=rescue,direct=optimized!='union',global_threshold=shared)
+                                spec_vocab=n,rescue_sizes=rescue,direct=optimized!='union' and w.dtype==torch.float16,global_threshold=shared)
                         return LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
                             policy,rank=rank,dynamic=True,seed_rows=seed_rows,
                             spec_vocab_start=start,spec_vocab=n)
@@ -436,8 +440,10 @@ def install(runtime_config):
                     # Global direct and union use the same fixed-K packet
                     # certificate and unconditional MAX. Keep the original
                     # local route as a qualified startup fallback/ablation.
-                    attempts=([(True,True),('union',True)] if optimized and spec_threshold_group is not None else [])
-                    attempts+=([(True,False),('union',False),(False,False)] if optimized else [(False,False)])
+                    optimized_modes=(True,'union') if w.dtype==torch.float16 else ('union',)
+                    attempts=[(r,True) for r in optimized_modes] if optimized and spec_threshold_group is not None else []
+                    if optimized:attempts += [(r,False) for r in optimized_modes]
+                    attempts.append((False,False))
                     for attempt,shared in attempts:
                         problem=None
                         try:
@@ -457,14 +463,14 @@ def install(runtime_config):
                         path.force.fill_(rank==0)
                         try:
                             forced_packet=tensor_model_parallel_all_gather(path.run(test),dim=-1)
-                            forced=merge_candidates(forced_packet,n,stride,tp,spec_k,path.spec_wire_cap)
+                            forced=merge_candidates(forced_packet,n,stride,tp,spec_k,path.spec_wire_cap,dtype=w.dtype)
                             forced_ok=forced is None and bool((forced_packet[:,0]!=1).all().item())
                         finally:path.force.zero_()
                         packet=tensor_model_parallel_all_gather(path.run(test),dim=-1).clone()
-                        sparse=merge_candidates(packet,n,stride,tp,spec_k,path.spec_wire_cap)
+                        sparse=merge_candidates(packet,n,stride,tp,spec_k,path.spec_wire_cap,dtype=w.dtype)
                         rescue1=path.rescue_state.tolist() if hasattr(path,"rescue_state") else None
                         packet2=tensor_model_parallel_all_gather(path.run(probe),dim=-1)
-                        sparse2=merge_candidates(packet2,n,stride,tp,spec_k,path.spec_wire_cap)
+                        sparse2=merge_candidates(packet2,n,stride,tp,spec_k,path.spec_wire_cap,dtype=w.dtype)
                         rescue2=path.rescue_state.tolist() if hasattr(path,"rescue_state") else None
                         valid1=sparse is not None and validate_sampling_projection(reference,sparse,spec_k,support_only=True)
                         valid2=sparse2 is not None and validate_sampling_projection(ref2,sparse2,spec_k,support_only=True)
@@ -497,7 +503,7 @@ def install(runtime_config):
                     if spec_compact and (sparse is not None or sparse2 is not None):
                         from .speculative_compact import PacketVerifier
                         problem=None
-                        try:verifier=PacketVerifier(m,n,stride,tp,spec_k,path.spec_wire_cap,w.device,bool(self.sampler.use_fp64_gumbel))
+                        try:verifier=PacketVerifier(m,n,stride,tp,spec_k,path.spec_wire_cap,w.device,bool(self.sampler.use_fp64_gumbel),dtype=w.dtype)
                         except Exception as exc:problem=str(exc);verifier=None
                         if agree(verifier is not None,w.device)==tp:
                             try:
@@ -573,7 +579,7 @@ def install(runtime_config):
                 state['meta']['speculative_global_cutoff_actual_m']=global_actual
                 spec_device_fallbacks={};spec_device_stats=None
                 if spec_device_requested:
-                    compatible_device=(w.dtype==torch.float16 and softcap is None and n==tp*stride
+                    compatible_device=(w.dtype in (torch.float16,torch.bfloat16) and softcap is None and n==tp*stride
                         and tp==2 and not self.sampler.use_flashinfer and not self.sampler.use_xpu_sampler
                         and self.batch_sharder is None and spec_compact
                         and os.getenv('LIGHTHEAD_TP2_SPEC_TIMING')!='1')
@@ -582,10 +588,11 @@ def install(runtime_config):
                         spec_device_fallbacks,spec_device_stats=build_spec_device_fallbacks(
                             w,rank,get_tp_group().device_group,spec_dispatch,paths,spec_verifiers,
                             compact_dispatch,self.model_state.compute_sample_logits,agree)
-                    else:print(f'[LightHead] TP2 spec device fallback rank={rank} unavailable: compatibility or memory admission rejected (standard one-hot FP16 compact verifier required)',flush=True)
+                    else:print(f'[LightHead] TP2 spec device fallback rank={rank} unavailable: compatibility or memory admission rejected (standard one-hot FP16/BF16 compact verifier required)',flush=True)
                     if spec_device_fallbacks:
                         state['device_policy']=Policy(opt['k'],opt['p'],opt['temperature'],dynamic=True,
-                            allow_mixed=True,max_k=spec_k,positive_temp_only=True,allow_speculative=True)
+                            allow_mixed=True,max_k=spec_k,positive_temp_only=True,allow_speculative=True,
+                            temperature_range=(2.**-20,2.**20) if w.dtype==torch.bfloat16 else None)
                         state['device_schedule']=0
                 verification=DistributedStochasticProjection(paths,scratch,state['counts'],tensor_model_parallel_all_gather,
                     n,stride,tp,self.speculator,spec_k,dispatch=spec_dispatch,verifiers=spec_verifiers,
