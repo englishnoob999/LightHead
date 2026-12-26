@@ -271,6 +271,22 @@ class ServerBenchmarkTests(unittest.TestCase):
                 self.assertIn('350.00',(root/'profile_summary.md').read_text())
                 self.assertFalse((root/'summary.csv').exists())
 
+    def test_spec_dense_topk_opt_in_and_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d)
+            a.tp=2;a.devices='0,1';a.draft_model='example/draft'
+            a.tp2_dense_topk_triton=True
+            b.validate(a)
+            key='LIGHTHEAD_EXPERIMENTAL_TP2_DENSE_TOPK_TRITON'
+            self.assertEqual(b.server_env(a,'lighthead',base={})[key],'1')
+            self.assertNotIn(key,b.server_env(a,'stock',base={key:'1'}))
+            log="TP2 Triton dense Top-k rank=0 qualified N=123 K=65"
+            self.assertEqual(b.dense_topk_ranks(log,spec=True),set())
+            log+="\nTP2 spec Triton dense Top-k rank=0 ready M=[64]\nTP2 spec Triton dense Top-k rank=1 ready M=[64]"
+            self.assertEqual(b.dense_topk_ranks(log,spec=True),{0,1})
+            a.top_k=128
+            with self.assertRaisesRegex(ValueError,r'W\+1'):b.validate(a)
+
     def test_env_isolation_and_equal_commands(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d)

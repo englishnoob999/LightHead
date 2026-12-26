@@ -18,13 +18,30 @@ class DenseTopKGPU(unittest.TestCase):
                 z=torch.stack(((base%17-8).to(dtype),torch.zeros_like(base,dtype=dtype)))
                 # signed zeros compare equal, select ascending original IDs
                 z[1,::2]=-0.
-                for k in (1,20,64,129,256):
+                for k in (1,20,64,65,129,256):
                     vals,ids=dense_topk(z,k)
                     expected=z.argsort(dim=1,stable=True,descending=True)[:,:k]
                     # Do not rely on any native signed-zero tie order.
                     expected[1]=torch.arange(k,device=z.device)
                     self.assertTrue(torch.equal(ids,expected))
                     self.assertTrue(torch.equal(vals.view(torch.int16),z.gather(1,expected).view(torch.int16)))
+
+    def test_spec_extra_candidate_cutoff_tie_witness(self):
+        from .dense_topk import dense_topk
+        from lighthead.integration.tensor_parallel.speculative_local import _finish_dense_packet
+        n,w,k=129,64,20
+        for dtype in (torch.float16,torch.bfloat16):
+            z=torch.stack((torch.arange(n,device='cuda',dtype=dtype),torch.ones(n,device='cuda',dtype=dtype)))
+            vals,idx=dense_topk(z,w+1)
+            packet=torch.zeros((2,w+1),device=z.device,dtype=torch.int64)
+            rows=torch.arange(2,device=z.device,dtype=torch.int64)
+            count=torch.tensor(2,device=z.device,dtype=torch.int32)
+            flag=torch.tensor(True,device=z.device)
+            valid=torch.isfinite(z).all(1)
+            _finish_dense_packet[(2,)](idx,vals,valid,rows,count,flag,packet,
+                n,0,n,k,w,w+1,128,BF16=dtype==torch.bfloat16,num_warps=4)
+            self.assertEqual(packet[:,0].tolist(),[1,0])
+            self.assertTrue(torch.equal(packet[0,1:k+1]>>16,torch.arange(n-k,n,device=z.device)))
 
     def test_conditional_graph_replay_and_invalid_rows(self):
         from .dense_topk import dense_topk

@@ -123,7 +123,8 @@ def _plan_full(Packet,Force,Actual,Full,Count,Trace,Last,
 class StochasticLocalPath(LocalPath):
     """Only used by the TP2 stochastic target; ordinary TP and TP1 unchanged."""
     def __init__(self,head,x,native,cap,seed_count,stock,policy,*,rank,
-                 seed_rows,spec_vocab_start,spec_vocab,rescue_q=0,rescue_sizes=None,direct=True,global_threshold=False):
+                 seed_rows,spec_vocab_start,spec_vocab,rescue_q=0,rescue_sizes=None,direct=True,global_threshold=False,dense_topk_triton=False):
+        self.dense_topk_triton=bool(dense_topk_triton)
         self.rescue_sizes=tuple(sorted(set(rescue_sizes if rescue_sizes is not None else ((rescue_q,) if rescue_q else ()))))
         if any(not 0<q<x.shape[0] for q in self.rescue_sizes):raise ValueError('invalid local rescue size')
         self.rescue_q=max(self.rescue_sizes,default=0)
@@ -178,6 +179,15 @@ class StochasticLocalPath(LocalPath):
             from .global_threshold import share_cutoff
             share_cutoff(t,bad,self.force,self.threshold_group,actual_m=self.spec_actual_m)
         if self.paired_cutoff_events is not None:self.paired_cutoff_events[1].record()
+
+    def dense_rescue_topk(self,z,w):
+        # The extra (W+1)th score is a REQUIRED witness: if it ties or
+        # exceeds the kth score, _finish_dense_packet rejects the row.
+        # Never substitute a W-only packet or drop any cutoff tie.
+        if getattr(self,"dense_topk_triton",False):
+            from lighthead.native.lt_backend.dense_topk import dense_topk
+            return dense_topk(z.contiguous(),w+1)
+        return z.topk(w+1,dim=1)
 
     def execute(self,if_body,warm=False):
         h,x,m,n,c=self.head,self.x,self.m,self.n,self.cap
@@ -271,7 +281,7 @@ class StochasticLocalPath(LocalPath):
                     def dense(q=q,j=j):
                         z=self.stock(x.index_select(0,rows[:q]))[:,:n]
                         good=torch.isfinite(z).all(1)
-                        vals,idx=z.topk(w+1,dim=1)
+                        vals,idx=self.dense_rescue_topk(z,w)
                         _finish_dense_packet[(q,)](idx,vals,good,rows,count,flags[j],packet,n,
                             self.spec_vocab_start,self.spec_vocab,k,w,w+1,tr.next_power_of_2(w+1),BF16=x.dtype==torch.bfloat16,num_warps=4)
                     if_body(flags[j],dense)
@@ -283,7 +293,7 @@ class StochasticLocalPath(LocalPath):
             def full_dense():
                 z=self.stock(x)[:,:n]
                 good=torch.isfinite(z).all(1)
-                vals,idx=z.topk(w+1,dim=1)
+                vals,idx=self.dense_rescue_topk(z,w)
                 _finish_dense_packet[(m,)](idx,vals,good,original_rows,actual,full,packet,n,
                     self.spec_vocab_start,self.spec_vocab,k,w,w+1,tr.next_power_of_2(w+1),BF16=x.dtype==torch.bfloat16,num_warps=4)
             if_body(full,full_dense)

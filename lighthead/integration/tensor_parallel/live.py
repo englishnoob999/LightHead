@@ -100,8 +100,8 @@ def install(runtime_config):
     query_fallback=bool(cfg.get('tp2_query_fallback',False))
     explicit_dense_lt=os.getenv('LIGHTHEAD_EXPERIMENTAL_TP2_EXPLICIT_DENSE_LT')=='1'
     dense_topk_triton=os.getenv('LIGHTHEAD_EXPERIMENTAL_TP2_DENSE_TOPK_TRITON')=='1'
-    if dense_topk_triton and (not dynamic or mode!='speed' or cfg.get('speculative_runtime') or not query_fallback):
-        raise RuntimeError('Triton dense Top-k requires ordinary TP2 query fallback')
+    if dense_topk_triton and (not dynamic or mode!='speed' or (not cfg.get('speculative_runtime') and not query_fallback)):
+        raise RuntimeError('Triton dense Top-k requires TP2 query fallback or stochastic target')
     if explicit_dense_lt and (not dynamic or mode!='speed' or cfg.get('speculative_runtime') or not query_fallback or not cfg.get('bf16_stock_precision')):
         raise RuntimeError('explicit dense Lt requires ordinary TP2 BF16 Stock precision and query fallback')
     spec_global_requested=bool(dynamic and cfg.get('speculative_runtime') and os.getenv('LIGHTHEAD_TP2_SPEC_GLOBAL_CUTOFF','1')!='0')
@@ -178,6 +178,8 @@ def install(runtime_config):
         has_spec=spec is not None or getattr(self,'speculator',None) is not None
         spec_target=dynamic and target_supported(self,spec,RejectionSampler)
         spec_k=(target_sampling_k(cfg['seed_count']) if spec_target and tp==2 and target_sampling_enabled() else None)
+        if dense_topk_triton and has_spec and (spec_k is None or max(64,2*spec_k)+1>256):
+            raise RuntimeError('Triton speculative dense Top-k requires a supported stochastic target and W+1<=256')
         from lighthead.integration.vllm.speculative import experimental_mtp_target
         mtp_target=bool(spec_target and spec_k is not None and tp==2 and experimental_mtp_target(spec))
         def model_contract():
@@ -365,16 +367,22 @@ def install(runtime_config):
             torch.cuda.synchronize(w.device)
             return result
         if startup_cut=='metadata':return finish_cut('metadata',(),head=h,lib=lib)
-        if dense_topk_triton:
+        dense_topk_qualified=set()
+        def qualify_topk_width(width):
             from lighthead.native.lt_backend.dense_topk import qualify_dense_topk
             problem=None
+            fresh=width not in dense_topk_qualified
             try:
-                good=qualify_dense_topk(h.n,cfg['seed_count'],w.dtype,w.device)
+                good=not fresh or (spec_target and h.n<width) or qualify_dense_topk(h.n,width,w.dtype,w.device)
             except Exception as exc:
                 good=False;problem=str(exc)
             if agree(bool(good),w.device)!=tp:
                 raise RuntimeError(f'TP2 Triton dense Top-k qualification failed rank={rank}: {problem or "value/ID mismatch"}')
-            print(f'[LightHead] TP2 Triton dense Top-k rank={rank} qualified N={h.n} K={cfg["seed_count"]}',flush=True)
+            if fresh:
+                dense_topk_qualified.add(width)
+                print(f'[LightHead] TP2 Triton dense Top-k rank={rank} qualified N={h.n} K={width}',flush=True)
+        if dense_topk_triton and not spec_target:
+            qualify_topk_width(cfg['seed_count'])
         grid=None if spec_target else capacity_grid(s,h.sample_k,cfg['seed_count'],max(shape_ms),limit=2048)
         paths={};shapes={};samplers={}
         explicit_full_backends={} if explicit_dense_lt else None
@@ -473,13 +481,15 @@ def install(runtime_config):
                             rescue=tuple(q for q in rescue if q>=4) or rescue
                             return StochasticLocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],
                                 stock,policy,rank=rank,seed_rows=seed_rows,spec_vocab_start=start,
-                                spec_vocab=n,rescue_sizes=rescue,direct=optimized!='union' and w.dtype==torch.float16,global_threshold=shared)
+                                spec_vocab=n,rescue_sizes=rescue,direct=optimized!='union' and w.dtype==torch.float16,global_threshold=shared,dense_topk_triton=dense_topk_triton)
                         return LocalPath(h,x,sorted({seed,cap}),cap,cfg['seed_count'],stock,
                             policy,rank=rank,dynamic=True,seed_rows=seed_rows,
                             spec_vocab_start=start,spec_vocab=n)
                     probe=torch.randn(x.shape,device=w.device,dtype=w.dtype,generator=gen)
                     ref2=self.model_state.compute_sample_logits(probe)
                     optimized=spec_fast and m>=16
+                    if dense_topk_triton and optimized:
+                        qualify_topk_width(min(cap,max(64,2*spec_k))+1)
                     # Global direct and union use the same fixed-K packet
                     # certificate and unconditional MAX. Keep the original
                     # local route as a qualified startup fallback/ablation.
@@ -648,6 +658,11 @@ def install(runtime_config):
                     verifiers=spec_verifiers,compact_dispatch=compact_dispatch)
                 compact_dispatch={m for m in compact_dispatch if spec_dispatch.get(m) in spec_verifiers}
                 global_q=sorted(q for q,path in paths.items() if getattr(path,'global_threshold',False))
+                if dense_topk_triton:
+                    selected=sorted(q for q,path in paths.items() if q in spec_dispatch.values() and getattr(path,'dense_topk_triton',False) and path.n>path.spec_wire_cap)
+                    common=agree(bool(selected),w.device)==tp
+                    if not common:raise RuntimeError('TP2 spec Triton dense Top-k did not qualify any optimized local path')
+                    print(f'[LightHead] TP2 spec Triton dense Top-k rank={rank} ready M={selected}',flush=True)
                 global_actual=sorted(m for m,q in spec_dispatch.items() if q in global_q)
                 print(f'[LightHead] TP2 speculative global cutoff rank={rank} ready Q={global_q} actual M={global_actual}',flush=True)
                 state['meta']['speculative_global_cutoff_shapes']=global_q

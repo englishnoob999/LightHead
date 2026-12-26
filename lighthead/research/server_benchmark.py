@@ -157,9 +157,17 @@ def late_init_ranks(log):
     return {int(r) for r in re.findall(r'TP2 late init rank=(\d+) ready M=\[[0-9][^\]]*\];',log)}
 
 
+def dense_topk_ranks(log,*,spec=False):
+    pattern=(r"TP2 spec Triton dense Top-k rank=(\d+) ready M=\[[0-9][^\]]*\]" if spec else
+             r"TP2 Triton dense Top-k rank=(\d+) qualified")
+    return {int(r) for r in re.findall(pattern,log)}
+
+
 def validate(a):
-    if getattr(a,"tp2_dense_topk_triton",False) and (a.tp!=2 or spec_enabled(a) or a.stock_only or a.dtype not in ("half","bfloat16") or not device_requested(a)):
-        raise ValueError("--tp2-dense-topk-triton requires ordinary 16-bit TP2 with device fallback")
+    if getattr(a,"tp2_dense_topk_triton",False) and (a.tp!=2 or a.stock_only or a.dtype not in ("half","bfloat16")
+            or (spec_enabled(a) and (a.tp2_spec_legacy or max(64,2*a.top_k)+1>256 or not device_requested(a,speculative=True)))
+            or (not spec_enabled(a) and not device_requested(a))):
+        raise ValueError("--tp2-dense-topk-triton needs ordinary or stochastic spec TP2 device fallback (spec W+1<=256)")
     if getattr(a,"tp2_explicit_dense_lt",False) and (a.tp!=2 or spec_enabled(a) or a.stock_only or a.dtype!="bfloat16" or not a.bf16_stock_precision or not device_requested(a)):
         raise ValueError("--tp2-explicit-dense-lt requires ordinary BF16 TP2 Stock precision and device fallback")
     if getattr(a,"tp2_late_head_init",False) and (a.tp!=2 or spec_enabled(a) or a.stock_only or not device_requested(a) or (a.dtype=="bfloat16" and not a.bf16_stock_precision)):
@@ -768,7 +776,7 @@ def run(a):
         folder=root/"lighthead";folder.mkdir()
         print(f"[serving] untimed {manifest['diagnostic']}; actual dynamic server route; no throughput comparison",flush=True)
         with server(a,"lighthead",folder/"server.log"):
-            if getattr(a,"tp2_dense_topk_triton",False) and {int(r) for r in re.findall(r"TP2 Triton dense Top-k rank=(\d+) qualified",(folder/"server.log").read_text(errors="replace"))}!=set(range(a.tp)):
+            if getattr(a,"tp2_dense_topk_triton",False) and dense_topk_ranks((folder/"server.log").read_text(errors="replace"))!=set(range(a.tp)):
                 raise RuntimeError("Triton dense Top-k qualification not established on all ranks")
             if a.tp2_device_fallback and not device_fallback_evidence((folder/"server.log").read_text(errors="replace"))["ready_shapes"]:
                 raise RuntimeError("no common device fallback shape qualified; see lighthead/server.log")
@@ -843,6 +851,8 @@ def run(a):
         folder=root/"lighthead";folder.mkdir()
         print("[serving] untimed speculative same-state audit; no throughput comparison",flush=True)
         with server(a,"lighthead",folder/"server.log"):
+            if getattr(a,"tp2_dense_topk_triton",False) and dense_topk_ranks((folder/"server.log").read_text(errors="replace"),spec=True)!=set(range(a.tp)):
+                raise RuntimeError("speculative Triton dense Top-k path not established on all ranks")
             for repeat in range(1,a.repeats+1):
                 for c in a.concurrency:
                     run_client(a,c,folder/f"c{c}_r{repeat}.log")
@@ -925,7 +935,7 @@ def run(a):
         with server(a,mode,folder/"server.log"):
             if mode=="lighthead":
                 log=(folder/"server.log").read_text(errors="replace")
-                if getattr(a,"tp2_dense_topk_triton",False) and {int(r) for r in re.findall(r"TP2 Triton dense Top-k rank=(\d+) qualified",log)}!=set(range(a.tp)):
+                if getattr(a,"tp2_dense_topk_triton",False) and dense_topk_ranks(log,spec=spec_enabled(a))!=set(range(a.tp)):
                     raise RuntimeError("Triton dense Top-k qualification not established on all ranks")
                 if getattr(a,"tp2_late_head_init",False) and late_init_ranks(log)!=set(range(a.tp)):
                     raise RuntimeError("late init not established on all ranks; see lighthead/server.log")
