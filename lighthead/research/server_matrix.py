@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 
 from lighthead.utils.common import csvwrite, read, sha, write
+from .platform import detect_gpu_names, platform_label, is_auto
 
 QWEN35_4B = "lazybrick/Qwen3.5-4B-Kiln-GPTQ-W4A16-g128"
 DRAFT_4B = "yuyijiong/Qwen3.5-4B-Eagle3"
@@ -142,7 +143,7 @@ def parser():
     p.add_argument("--matrix-case",nargs="+",help="Run only these enabled case keys")
     p.add_argument("--tp1-only", action="store_true", help="Select only TP1 cases, including optional speculative cases")
     p.add_argument("--devices", default="0,1", help="Visible GPU IDs, at least the largest selected TP; TP1 uses the first")
-    p.add_argument("--platform", default="L40S", help="Recorded hardware label (e.g. GB10 or RTX-PRO-6000); default L40S")
+    p.add_argument("--platform", default="auto", help="Hardware label (default: detect selected GPU names); explicit value overrides detection")
     p.add_argument("--kv-cache-gib", type=float, help="Override KV-cache GiB/GPU for every selected case; default preserves the measured presets")
     p.add_argument("--gpu-memory-utilization", type=float, help="Override per-case GPU memory fraction; default preserves the measured presets")
     p.add_argument("--concurrency", nargs="+", type=int, default=[1,8,16,32])
@@ -162,6 +163,27 @@ def parser():
     return p
 
 
+def resolve_matrix_platform(a, selected=None):
+    if is_auto(getattr(a,"platform","auto")):
+        selected=cases(a) if selected is None else selected
+        a._platform_names=detect_gpu_names(a.devices.split(",")[:max(c.tp for c in selected)])
+        a.platform=platform_label(a._platform_names)
+        a._detected_platform_label=a.platform
+        print(f"[matrix] detected platform: {a.platform}",flush=True)
+        if "Unknown" in a._platform_names:
+            print("[matrix] WARNING: a GPU name could not be detected; specify --platform if known",flush=True)
+    return a.platform
+
+
+def case_platform(a,case):
+    label=getattr(a,"platform","auto")
+    if is_auto(label):
+        return platform_label(detect_gpu_names(a.devices.split(",")[:case.tp]))
+    if label==getattr(a,"_detected_platform_label",None):
+        return platform_label(a._platform_names[:case.tp])
+    return label
+
+
 def validate(a):
     selected=cases(a)  # Validate selection before any server starts.
     max_tp=max(c.tp for c in selected)
@@ -170,7 +192,7 @@ def validate(a):
         raise ValueError("--devices must identify distinct nonempty GPU IDs")
     if len(dev)<max_tp:
         raise ValueError(f"selected cases require TP={max_tp}, but --devices supplies {len(dev)} GPU(s); use --tp1-only or select enough GPUs")
-    if not a.platform.strip() or not a.platform.isprintable() or "|" in a.platform:
+    if not is_auto(a.platform) and (not a.platform.strip() or not a.platform.isprintable() or "|" in a.platform):
         raise ValueError("--platform must be a nonempty printable hardware label")
     if (a.kv_cache_gib is not None and (not math.isfinite(a.kv_cache_gib) or a.kv_cache_gib<=0)
             or a.gpu_memory_utilization is not None and not 0<a.gpu_memory_utilization<=1):
@@ -184,6 +206,7 @@ def validate(a):
         raise ValueError("invalid warmups, retry count, or port")
     if not all(math.isfinite(x) and x>0 for x in (a.startup_timeout,a.client_timeout)):
         raise ValueError("positive finite timeouts required")
+    resolve_matrix_platform(a,selected)
 
 
 def final_flags(case):
@@ -201,7 +224,7 @@ def command(a, case, out, *, stock_only=False):
            "--model", case.model, "--devices", ",".join(dev[:case.tp]),
            "--tp", str(case.tp), "--dtype", case.dtype, "--base-bits", str(case.bits),
            "--kv-cache-gib", str(case.kv_gib), "--gpu-memory-utilization", str(case.utilization),
-           "--platform", getattr(a,"platform","L40S"), "--concurrency", *map(str,a.concurrency),
+           "--platform", case_platform(a,case), "--concurrency", *map(str,a.concurrency),
            "--repeats", str(a.repeats), "--num-prompts", str(a.num_prompts),
            "--output-len", str(a.output_len), "--warmups", str(a.warmups),
            "--input-dataset", str(a.input_dataset.resolve()), "--port", str(a.port),
@@ -247,7 +270,7 @@ def read_completed(out, case, a):
         settings=manifest["settings"]
         if (settings.get("model")!=case.model or settings.get("tp")!=case.tp
             or settings.get("dtype")!=case.dtype or settings.get("draft_model")!=case.draft
-            or settings.get("platform","L40S")!=a.platform
+            or settings.get("platform","L40S")!=case_platform(a,case)
             or settings.get("mtp",False)!=case.mtp
             or settings.get("concurrency")!=a.concurrency or settings.get("repeats")!=a.repeats
             or settings.get("num_prompts_c1")!=getattr(a,"num_prompts_c1",None)):
@@ -270,7 +293,7 @@ def read_completed(out, case, a):
             return None
         for r in rows:
             if (r["model"]!=case.model or int(r["tp"])!=case.tp
-                or r.get("platform", "L40S")!=a.platform or r.get("decoding")!=case.decoding
+                or r.get("platform", "L40S")!=case_platform(a,case) or r.get("decoding")!=case.decoding
                 or int(r["stock_repeats"])!=a.repeats or int(r["lighthead_repeats"])!=a.repeats
                 or not all(math.isfinite(float(r[k])) and float(r[k])>0 for k in ("stock_tok_s","lighthead_tok_s"))):
                 return None
@@ -287,11 +310,11 @@ def read_stock_only(out,case,a):
         if any(st.get(k)!=v for k,v in dict(model=case.model,tp=case.tp,dtype=case.dtype,
                    mtp=case.mtp,concurrency=a.concurrency,repeats=a.repeats,
                    num_prompts_c1=getattr(a,"num_prompts_c1",None)).items()):return None
-        if st.get("platform","L40S")!=a.platform:return None
+        if st.get("platform","L40S")!=case_platform(a,case):return None
         with (out/"summary.csv").open(newline="",encoding="utf-8") as f:
             rows=list(csv.DictReader(f))
         if len(rows)!=len(a.concurrency) or {int(r["c"]) for r in rows}!=set(a.concurrency):return None
-        if any(r["model"]!=case.model or int(r["tp"])!=case.tp or r.get("platform","L40S")!=a.platform or r["decoding"]!=case.decoding or
+        if any(r["model"]!=case.model or int(r["tp"])!=case.tp or r.get("platform","L40S")!=case_platform(a,case) or r["decoding"]!=case.decoding or
                int(r["stock_repeats"])!=a.repeats or int(r["lighthead_repeats"])!=0 or
                not math.isfinite(float(r["stock_tok_s"])) or float(r["stock_tok_s"])<=0 for r in rows):return None
         return child,rows
@@ -375,12 +398,15 @@ def report(root, manifest, a):
 
 
 def settings(a):
+    resolve_matrix_platform(a)
     result=dict(platform=a.platform,devices=a.devices,concurrency=a.concurrency,repeats=a.repeats,
                 num_prompts=a.num_prompts,output_len=a.output_len,warmups=a.warmups,
                 dataset_sha256=sha(a.input_dataset),skip_witness=a.skip_witness,
                 spec_sparse_union=a.spec_sparse_union,tp2_spec_draft_mode="native",fast_defaults_version=2,
                 cases=[c.manifest() for c in cases(a)])
     if getattr(a,"num_prompts_c1",None) is not None:result["num_prompts_c1"]=a.num_prompts_c1
+    by_case={c.key:case_platform(a,c) for c in cases(a)}
+    if len(set(by_case.values()))>1:result["platform_by_case"]=by_case
     if any(c.mtp for c in cases(a)):result.update(mtp_tokens=a.mtp_tokens,mtp_shadow_required=True)
     if a.final_qwen:result.update(final_qwen=True,final_flags={c.key:final_flags(c) for c in cases(a)})
     return result

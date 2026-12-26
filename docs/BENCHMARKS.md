@@ -163,15 +163,17 @@ different checkpoints (use a fresh matrix directory if settings change).
 ### Single-GPU or non-L40S hardware
 
 The same harness supports a single GPU, including DGX Spark (GB10).
-Select the actual hardware label; it is pinned in the matrix and child
-manifests. A TP2 selection with only one supplied GPU is rejected at
+GPU model names are detected automatically with `nvidia-smi` for the
+selected devices and pinned in the matrix and child manifests.
+An explicit `--platform` overrides the detected label; if unavailable,
+the harness reports Unknown rather than assuming L40S. A TP2 selection with only one supplied GPU is rejected at
 argument validation. For an initial GB10 run, select the cached 4B and
 9B models:
 
 ```bash
 python3 scripts/prepare_bench.py
 python3 scripts/benchmark_matrix.py \
-  --final-qwen --tp1-only --devices 0 --platform GB10 \
+  --final-qwen --tp1-only --devices 0 \
   --matrix-case qwen35_4b_plain_tp1 qwen35_9b_plain_tp1 \
   --num-prompts-c1 16 --repeats 1 --out runs/qwen_gb10_plain
 ```
@@ -187,7 +189,7 @@ Before timing an unverified GB10 speculative configuration, use:
 
 ```bash
 python3 scripts/verify_serving_defaults.py \
-  --tp1-only --devices 0 --platform GB10 \
+  --tp1-only --devices 0 \
   --matrix-case qwen35_4b_spec_tp1 qwen35_9b_spec_tp1 \
   --out runs/verify_serving_defaults_gb10
 ```

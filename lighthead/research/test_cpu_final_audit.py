@@ -7,7 +7,7 @@ from lighthead.utils.common import read, write, sha
 
 class FinalAuditTests(unittest.TestCase):
     def args(self, p):
-        a=f.parser().parse_args(['--out',str(p/'out'),'--timed-root',str(p/'timed'),
+        a=f.parser().parse_args(['--platform','L40S','--out',str(p/'out'),'--timed-root',str(p/'timed'),
                                  '--input-dataset',str(p/'dataset.jsonl')])
         a.input_dataset.write_text('{}\n')
         return a

@@ -26,7 +26,7 @@ def parser():
     p.add_argument('--compare',type=Path,help='Previous four-route run (identical settings)')
     p.add_argument('--case',choices=[c.key for c in CASES],nargs='+',default=[c.key for c in CASES])
     p.add_argument('--devices',default='0,1')
-    p.add_argument('--platform',default='L40S',help='Recorded GPU platform for the selected cases')
+    p.add_argument('--platform',default='auto',help='Recorded GPU platform (default: detect selected devices)')
     p.add_argument('--concurrency',nargs='+',type=int,default=[1,8,16,32])
     p.add_argument('--repeats',type=int,default=1)
     p.add_argument('--num-prompts',type=int,default=128)

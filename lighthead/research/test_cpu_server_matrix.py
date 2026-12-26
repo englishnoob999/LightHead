@@ -16,7 +16,31 @@ class ServerMatrixTests(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
         return m.parser().parse_args(["--out",str(root/"runs"),"--input-dataset",str(dataset),
-                                      "--port",str(port),"--concurrency","1","8","16","32"])
+                                      "--port",str(port),"--platform","L40S","--concurrency","1","8","16","32"])
+
+    def test_auto_platform_resolves_selected_devices_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.final_qwen=True;a.tp1_only=True;a.devices="0";a.platform="auto"
+            with patch.object(m,"detect_gpu_names",return_value=["GB10"]) as detect:
+                m.validate(a)
+                self.assertEqual(m.settings(a)["platform"],"GB10")
+                for case in m.cases(a):
+                    child=b.parser().parse_args(m.command(a,case,Path(d)/"out")[2:])
+                    self.assertEqual(child.platform,"GB10")
+                detect.assert_called_once_with(["0"])
+            a=self.args(d);a.final_qwen=True;a.platform="auto"
+            with patch.object(m,"detect_gpu_names",return_value=["L40S","RTX PRO 6000"]) as detect:
+                m.validate(a)
+                st=m.settings(a)
+                self.assertEqual(st["platform"],"L40S + RTX PRO 6000")
+                for case in m.cases(a):
+                    self.assertEqual(st["platform_by_case"][case.key],
+                                     "L40S" if case.tp==1 else "L40S + RTX PRO 6000")
+                detect.assert_called_once_with(["0","1"])
+            a=self.args(d);a.platform="manual"
+            with patch.object(m,"detect_gpu_names") as detect:
+                m.validate(a);self.assertEqual(m.settings(a)["platform"],"manual")
+                detect.assert_not_called()
 
     def test_single_gpu_spark_and_platform_provenance(self):
         with tempfile.TemporaryDirectory() as d:

@@ -118,7 +118,7 @@ def parser():
                    help="Optional per-client deadline (seconds), including witness clients")
     p.add_argument("--allow-witness-failure", action="store_true",
                    help="Continue timed runs with unverified Stock if the untimed witness fails")
-    p.add_argument("--platform", default="", help="Optional human-readable GPU platform")
+    p.add_argument("--platform", default="auto", help="Hardware label (default: detect selected GPU names)")
     p.add_argument("--vocab-size", type=int, help="Override config vocabulary size for dispatch witness")
     p.add_argument("--skip-witness", action="store_true",
                    help="Measure stock without claiming Qrita dispatch (unverified stock label)")
@@ -736,6 +736,12 @@ def run(a):
     required_device=a.tp2_device_fallback is True
     required_spec_device=a.tp2_spec_device_fallback is True
     a=argparse.Namespace(**vars(a))
+    from .platform import is_auto,detect_gpu_names,platform_label
+    if is_auto(a.platform):
+        gpu_names=detect_gpu_names(a.devices.split(","))
+        a.platform=platform_label(gpu_names)
+        print(f"[serving] detected platform: {a.platform}",flush=True)
+        if "Unknown" in gpu_names:print("[serving] WARNING: GPU name unavailable; specify --platform if known",flush=True)
     a.tp2_device_fallback=device_requested(a)
     a.tp2_spec_device_fallback=device_requested(a,speculative=True)
     if not shutil.which("vllm"):raise RuntimeError("vllm executable not found")
