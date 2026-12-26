@@ -13,6 +13,20 @@ except ImportError:
 from .speculative_sampling import pack_candidates,merge_candidates,DistributedStochasticProjection,DistributedCompactOutput
 
 
+class BF16MTPCoverage(unittest.TestCase):
+    def test_stock_bypass_in_denominator(self):
+        from .speculative import record_bf16_mtp_route
+        c=Counter()
+        # Non-printing rank avoids a diagnostic side effect in CPU test.
+        for m,device in ((3,True),(19,False),(24,True),(21,False)):
+            record_bf16_mtp_route(c,m,device,1)
+        self.assertEqual(c['bf16_mtp_steps'],4)
+        self.assertEqual(c['bf16_mtp_rows'],67)
+        self.assertEqual(c['bf16_mtp_device_steps'],2)
+        self.assertEqual(c['bf16_mtp_device_rows'],27)
+        self.assertEqual(c['bf16_mtp_stock_rows'],40)
+
+
 class TopKUnionProof(unittest.TestCase):
     def test_exhaustive_cutoff_ties(self):
         # All 3^6 score assignments, including ties and uneven shards.

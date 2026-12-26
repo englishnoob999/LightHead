@@ -18,6 +18,40 @@ class SpecDeviceGPU(unittest.TestCase):
     def test_bf16_full_packet_and_noop_interleaved_actual_m(self):
         self._full_packet(torch.bfloat16)
 
+    def test_bf16_packet_recovery_qualification(self):
+        from .speculative_compact import PacketVerifier
+        from .speculative_sampling import pack_candidates
+        dev=torch.device('cuda');m=8;n=1024;k=20;w=64;stride=n//2
+        ref=torch.full((m,n),-32.,device=dev,dtype=torch.bfloat16)
+        keys=torch.arange(w,device=dev,dtype=torch.int32).expand(m,-1).contiguous()
+        flag=torch.ones((),device=dev,dtype=torch.int32)
+        parts=[]
+        for rank in range(2):
+            vals=(torch.arange(w,device=dev,dtype=torch.float32)*.5+rank*.125).to(ref.dtype).expand(m,-1).contiguous()
+            ref[:,rank*stride:rank*stride+w].copy_(vals)
+            parts.append(pack_candidates(keys,vals.float(),flag,stride,rank*stride,n,k,w,dtype=ref.dtype))
+        packet=torch.cat(parts,1)
+        v=PacketVerifier(m,n,stride,2,k,w,dev,False,dtype=ref.dtype)
+        # All rows require native sampling, exceeding Q4. The strict direct
+        # probe fails, but a byte-exact Native packet is safe for GPU recovery.
+        v.force.fill_(True)
+        self.assertFalse(v.qualify(packet,ref))
+        self.assertIn('status=2',v.qualification_issue)
+        self.assertTrue(v.qualify(packet,ref,allow_packet_fallback=True),v.qualification_issue)
+        v.force.zero_()
+        self.assertTrue(v.qualify_direct_probe(),v.qualification_issue)
+        # A direct mismatch is not made acceptable by the recovery option.
+        wrong=ref.clone();wrong[:,stride+w-1]+=4
+        self.assertFalse(v.qualify(packet,wrong,allow_packet_fallback=True))
+        # Permanent native-only packet route never consumes compact outputs.
+        native=PacketVerifier(m,n,stride,2,k,w,dev,False,dtype=ref.dtype,native_packet_only=True)
+        self.assertTrue(native.qualify(packet,ref),native.qualification_issue)
+        self.assertEqual(native.read.tolist(),[2,0,0])
+        bad=packet.clone();bad[0,w+1]=0
+        self.assertFalse(native.qualify(bad,ref))
+        self.assertEqual(native.read.tolist(),[0,0,0])
+        self.assertFalse(native.qualify(packet,wrong))
+
     def _full_packet(self,dtype):
         from .device_fallback import ReplicatedHead
         from .speculative_device import SpecDeviceFallback,SpecBucketSampler

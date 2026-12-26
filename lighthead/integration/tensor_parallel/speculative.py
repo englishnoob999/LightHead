@@ -138,3 +138,16 @@ class DistributedGreedyProjection:
             print(f'[LightHead] TP{self.tp} speculative target accelerated M={path.m}', flush=True)
         # The three greedy consumers share the same finite certified winner.
         return token[:, None].expand(-1, 3)
+
+def record_bf16_mtp_route(counts,rows,device,rank):
+    """Host-only accounting of all verification steps, including Stock bypass."""
+    route='device' if device else 'stock'
+    for kind,value in (('steps',1),('rows',rows)):
+        for name in (f'bf16_mtp_{kind}',f'bf16_mtp_{route}_{kind}'):
+            counts[name]=counts.get(name,0)+value
+    key=f'bf16_mtp_{route}_m{rows}_steps'
+    counts[key]=counts.get(key,0)+1
+    if rank==0 and (counts[key]==1 or counts['bf16_mtp_steps']%128==0):
+        print(f'[LightHead] TP2 BF16 MTP coverage M={rows} route={route} '
+              f'device_steps={counts.get("bf16_mtp_device_steps",0)}/{counts["bf16_mtp_steps"]} '
+              f'device_rows={counts.get("bf16_mtp_device_rows",0)}/{counts["bf16_mtp_rows"]}',flush=True)

@@ -564,25 +564,45 @@ def install(runtime_config):
                         b.close();missing.append(m);continue
                     if spec_compact and (sparse is not None or sparse2 is not None):
                         from .speculative_compact import PacketVerifier
-                        problem=None
-                        try:verifier=PacketVerifier(m,n,stride,tp,spec_k,path.spec_wire_cap,w.device,bool(self.sampler.use_fp64_gumbel),dtype=w.dtype)
-                        except Exception as exc:problem=str(exc);verifier=None
-                        if agree(verifier is not None,w.device)==tp:
+                        # BF16 MTP has many more cutoff/top-p ties. A fully
+                        # validated packet can legitimately require the device
+                        # Native sampler during a startup probe. Do not
+                        # abandon GPU-only replay merely because that probe
+                        # did not execute a compact draw. Independently exercise
+                        # compact direct+rescue on deterministic logits.
+                        recover_bf16=bool(w.dtype==torch.bfloat16 and mtp_target and spec_device_requested)
+                        modes=('compact','compact_recovery','conservative_ties','native_packet') if recover_bf16 else ('compact',)
+                        for verifier_mode in modes:
+                            problem=None;verifier=None
                             try:
-                                checks=[]
-                                issues=[]
-                                for pk,ref,sp in ((packet,reference,sparse),(packet2,ref2,sparse2)):
-                                    if sp is None:continue
-                                    ok=verifier.qualify(pk,ref)
-                                    checks.append(ok)
-                                    if not ok:issues.append(verifier.qualification_issue)
-                                qualified=bool(checks) and all(checks)
-                                if not qualified:problem=str(issues)
-                            except Exception as exc:problem=str(exc);qualified=False
-                            if agree(qualified,w.device)==tp:spec_verifiers[m]=verifier
-                        if m not in spec_verifiers:
-                            print(f'[LightHead] TP2 speculative M={m} compact verifier unavailable: {problem or "qualification failed"}; native packet sampler',flush=True)
+                                verifier=PacketVerifier(m,n,stride,tp,spec_k,path.spec_wire_cap,w.device,
+                                    bool(self.sampler.use_fp64_gumbel),dtype=w.dtype,
+                                    conservative_ties=verifier_mode=='conservative_ties',
+                                    native_packet_only=verifier_mode=='native_packet')
+                            except Exception as exc:problem=str(exc)
+                            if agree(verifier is not None,w.device)==tp:
+                                try:
+                                    checks=[];issues=[]
+                                    for pk,ref,sp in ((packet,reference,sparse),(packet2,ref2,sparse2)):
+                                        if sp is None:continue
+                                        ok=verifier.qualify(pk,ref,allow_packet_fallback=verifier_mode!='compact')
+                                        checks.append(ok)
+                                        if not ok:issues.append(verifier.qualification_issue)
+                                    qualified=bool(checks) and all(checks)
+                                    if qualified and verifier_mode in ('compact_recovery','conservative_ties'):
+                                        qualified=verifier.qualify_direct_probe()
+                                        if not qualified:issues.append(verifier.qualification_issue or 'direct/forced synthetic probe failed')
+                                    if not qualified:problem=str(issues)
+                                except Exception as exc:problem=str(exc);qualified=False
+                                if agree(qualified,w.device)==tp:
+                                    spec_verifiers[m]=verifier
+                                    if recover_bf16:
+                                        print(f'[LightHead] TP2 BF16 MTP verifier rank={rank} M={m} route={verifier_mode} qualified',flush=True)
+                                    break
+                            print(f'[LightHead] TP2 speculative M={m} compact verifier {verifier_mode} unavailable: {problem or "qualification failed on peer"}',flush=True)
                             del verifier
+                        if m not in spec_verifiers:
+                            print(f'[LightHead] TP2 speculative M={m} compact verifier unavailable: native packet sampler',flush=True)
                     # The common acceptance vote was already performed.
                     correct=True
                 else:
@@ -879,16 +899,26 @@ def install(runtime_config):
                 # There is no speculative verification on an empty draft step.
                 # Avoid a sentinel collective for this common native bypass.
                 if not ib.num_draft_tokens:return old_runner(self,hidden_states,ib,grammar_output)
+                # The replicated SchedulerOutput proves that every request
+                # has supported stochastic parameters. A device route must
+                # not independently branch on a rank-local GPU predicate.
+                spec_device=(m in verification.device_fallbacks and
+                    device_schedule in (ib.num_reqs,MIXED_SCHEDULE) and device_schedule!=0
+                    and grammar_output is None and ib.num_reqs+ib.num_draft_tokens==m
+                    and getattr(self.speculator,'draft_logits',None) is None)
+                if spec_device and reason is not None:
+                    raise RuntimeError('TP2 spec device fallback: replicated sampler contract violated: '+reason)
+                if spec_device_requested and cfg.get('bf16_mtp_target'):
+                    # Include *all* actual verification rows, even unsupported
+                    # M. Do not make the device replay denominator look better
+                    # by excluding the original Stock bypass.
+                    from .speculative import record_bf16_mtp_route
+                    record_bf16_mtp_route(state['counts'],m,spec_device,state['rank'])
+                    if not spec_device:
+                        # No rank-local sampling/decision readback. Both ranks
+                        # share the qualified map and scheduler admission.
+                        return old_runner(self,hidden_states,ib,grammar_output)
                 if m in verification.dispatch:
-                    # The replicated SchedulerOutput proves that every request
-                    # has supported stochastic parameters. A device route must
-                    # not independently branch on a rank-local GPU predicate.
-                    spec_device=(m in verification.device_fallbacks and
-                        device_schedule in (ib.num_reqs,MIXED_SCHEDULE) and device_schedule!=0
-                        and grammar_output is None and ib.num_reqs+ib.num_draft_tokens==m
-                        and getattr(self.speculator,'draft_logits',None) is None)
-                    if spec_device and reason is not None:
-                        raise RuntimeError('TP2 spec device fallback: replicated sampler contract violated: '+reason)
                     if spec_device_requested and not spec_device:
                         key=f'spec_device_host_steps_m{m}'
                         state['counts'][key]+=1

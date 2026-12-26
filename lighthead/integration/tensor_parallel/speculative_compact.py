@@ -81,8 +81,20 @@ def _plan(Head,Certain,Actual,Rows,Count,Flags,Read,M:tl.constexpr,QS:tl.constex
     tl.store(Read+2,tl.where(take,count,0))
 
 
+@tr.jit
+def _native_packet_plan(Head,Actual,Read,M:tl.constexpr,B:tl.constexpr):
+    # No compact sampling result is consumed in this graph. A valid packet
+    # enters the separately qualified device-native sampler; an invalid one
+    # enters the actual-M replicated full head.
+    i=tl.arange(0,B)
+    bad=tl.sum(((i<tl.load(Actual))&~tl.load(Head+i,i<M,False)).to(tl.int32),0)
+    tl.store(Read,tl.where(bad==0,2,0))
+    tl.store(Read+1,0);tl.store(Read+2,0)
+
+
 class PacketVerifier:
-    def __init__(self,m,vocab,stride,tp,k,w,device,fp64,*,dtype=torch.float16):
+    def __init__(self,m,vocab,stride,tp,k,w,device,fp64,*,dtype=torch.float16,conservative_ties=False,native_packet_only=False):
+        self.native_packet_only=bool(native_packet_only)
         if dtype not in (torch.float16,torch.bfloat16):raise ValueError("native 16-bit wire dtype required")
         self.m=m;self.n=vocab;self.stride=stride;self.tp=tp;self.spec_max_k=k
         self.w=w;self.c=tp*w;self.fp64=fp64;self.device=device
@@ -116,7 +128,7 @@ class PacketVerifier:
         self.rescue_count=tensor((),torch.int32,0)
         self.read=tensor((3,),torch.int32,0)
         self.spec_filter_buffers={}
-        self.tie_policy=native_topk_tie_policy(vocab,str(dev))
+        self.tie_policy=2 if conservative_ties else native_topk_tie_policy(vocab,str(dev))
         with warmup_stream(dev) as side:self.execute(eager_branch)
         self.graph=torch.cuda.CUDAGraph()
         with capture_branches(self.graph) as if_body:self.execute(if_body)
@@ -125,6 +137,10 @@ class PacketVerifier:
         m,c,w=self.m,self.c,self.w;dev=self.device
         _decode[(m,)](self.packet,self.keys,self.raw,self.head,self.spec_actual_m,self.spec_k,
             self.spec_temperature,self.n,self.stride,w,self.tp,self.spec_max_k,tr.next_power_of_2(c),num_warps=4)
+        if self.native_packet_only:
+            self.certain.zero_()
+            _native_packet_plan[(1,)](self.head,self.spec_actual_m,self.read,m,tr.next_power_of_2(m),num_warps=1)
+            return
         self.scaled.copy_(self.raw)
         apply_temperature(self.scaled,self.mapping,self.spec_temperature)
         # Distinct binary16 values preserve strict order under bounded
@@ -186,7 +202,7 @@ class PacketVerifier:
         self.graph.replay()
         return tuple(self.read.tolist()) if wait else None
 
-    def qualify(self,packet,reference):
+    def qualify(self,packet,reference,*,allow_packet_fallback=False):
         """Compare actual compact filtered values and native row outputs.
 
         Test nominal and forced sampler-rescue routes on identical metadata.
@@ -206,6 +222,10 @@ class PacketVerifier:
         expected=filter_dense(raw_ref,k,p,temp)
         a,t=native_row_results(raw_ref,k,p,temp,self.spec_next_draft[:rows],
             self.spec_seeds[:rows],self.spec_positions[:rows],self.fp64)
+        # Independent real-packet filter comparison is also mandatory for
+        # status=2: no compact output is consumed, but the native sampler must
+        # see the same full-vocabulary distribution. Shape/device recovery is
+        # separately qualified before enabling this route at runtime.
         passed=False
         try:
             for forced in (False,True):
@@ -213,6 +233,19 @@ class PacketVerifier:
                 if forced:self.force_rescue[:1].fill_(True)
                 self.graph.replay()
                 status,direct,rescued=map(int,self.read.tolist())
+                if status==2 and (allow_packet_fallback or self.native_packet_only):
+                    if not bool(self.head[:rows].all().item()):
+                        self.qualification_issue="native packet route has invalid head"
+                        return False
+                    native=filter_dense(self.materialize_rows()[:rows],k,p,temp)
+                    if not torch.equal(native,expected):
+                        self.qualification_issue=f"native packet filtered support/values mismatch forced={forced}"
+                        return False
+                    if self.native_packet_only:
+                        if direct or rescued:
+                            self.qualification_issue="native-only verifier emitted compact results"
+                            return False
+                    continue
                 if status!=1:
                     self.qualification_issue=(f"status={status} direct={direct}/{rows} "
                         f"pending={int(self.rescue_count.item())} max_rescue={self.q} forced={forced}")
@@ -231,8 +264,45 @@ class PacketVerifier:
                 if not torch.equal(own,expected):
                     self.qualification_issue=f"filtered support/values mismatch forced={forced}"
                     return False
+                if self.native_packet_only:
+                    self.qualification_issue="native-only verifier did not select native packet"
+                    return False
                 if not forced:passed=direct>0
                 else:passed=passed and rescued>0
+            if allow_packet_fallback or self.native_packet_only:
+                # The caller additionally requires a deterministic direct and
+                # forced-rescue probe for any compact-capable graph.
+                return True
             if not passed:self.qualification_issue="no observed direct or forced rescue evidence"
             return passed
         finally:self.force_rescue.zero_()
+
+    def qualify_direct_probe(self):
+        """Ensure direct and forced rescue actually execute on known logits.
+
+        Real BF16 weight probes may have split cutoff ties or uncertain
+        top-p boundaries in every row. That is a valid native recovery
+        decision, not evidence of an incorrect compact implementation.
+        """
+        if self.native_packet_only:return True
+        from .speculative_sampling import pack_candidates
+        m,k,n,w,stride=self.m,self.spec_max_k,self.n,self.w,self.stride
+        if min(stride,n-stride)<k or w<k:return False
+        dev=self.device;dtype=self.raw.dtype
+        reference=torch.full((m,n),-32.,device=dev,dtype=dtype)
+        keys=torch.arange(k,device=dev,dtype=torch.int32).expand(m,-1).contiguous()
+        # Exactly representable increments; no split top-k tie. Spread
+        # probability enough that a native correction can be exercised.
+        values=torch.arange(k,device=dev,dtype=torch.float32)*.5
+        flag=torch.ones((),device=dev,dtype=torch.int32)
+        packets=[]
+        for rank in range(self.tp):
+            start=rank*stride
+            ref=(values+rank*.125).to(dtype).expand(m,-1).contiguous()
+            reference[:,start:start+k].copy_(ref)
+            # pack_candidates expects >=wire_cap storage slots.
+            ids=torch.full((m,w),min(stride,n-start),device=dev,dtype=torch.int32)
+            vals=torch.full((m,w),-float('inf'),device=dev,dtype=torch.float32)
+            ids[:,:k].copy_(keys);vals[:,:k].copy_(ref)
+            packets.append(pack_candidates(ids,vals,flag,min(stride,n-start),start,n,k,w,dtype=dtype))
+        return self.qualify(torch.cat(packets,1),reference)
