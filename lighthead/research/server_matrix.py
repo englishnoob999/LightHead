@@ -1,4 +1,4 @@
-"""Run resumable L40S server benchmark pairs sequentially.
+"""Run resumable server benchmark pairs sequentially on selected GPUs.
 
 Each pair delegates the actual HTTP experiment to benchmark_serving.py.
 No offline timing or shadow verification is enabled; the qualified Native compact draft is the default.
@@ -17,7 +17,7 @@ import shutil
 import socket
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 
 from lighthead.utils.common import csvwrite, read, sha, write
@@ -113,12 +113,18 @@ def cases(a=None):
                 Case("gemma4_e4b_plain_tp1", GEMMA_E4B, 1, "bfloat16", 7, 4, .9),
                 Case("gemma4_e4b_plain_tp2", GEMMA_E4B, 2, "bfloat16", 7, 4, .9),
             ])
+        if getattr(a,"tp1_only",False):
+            result=[c for c in result if c.tp==1]
         selected=getattr(a,"matrix_case",None)
         if selected:
             keys={c.key for c in result}
             if len(set(selected))!=len(selected) or not set(selected)<=keys:
-                raise ValueError("--matrix-case must contain distinct enabled case keys; enable optional models/drafts first")
+                raise ValueError("--matrix-case must contain distinct enabled case keys; check --tp1-only and optional models/drafts")
             result=[c for c in result if c.key in selected]
+        kv=getattr(a,"kv_cache_gib",None);util=getattr(a,"gpu_memory_utilization",None)
+        if kv is not None or util is not None:
+            result=[replace(c,kv_gib=c.kv_gib if kv is None else kv,
+                            utilization=c.utilization if util is None else util) for c in result]
     return result
 
 
@@ -134,7 +140,11 @@ def parser():
     p.add_argument("--include-gemma-e4b",action="store_true",help="Add Gemma 4 E4B QAT INT4 BF16 ordinary TP1/TP2")
     p.add_argument("--qwen36-draft",type=Path,help="Add Qwen3.6-35B TP1/TP2 EAGLE3 using this converted local vLLM checkpoint")
     p.add_argument("--matrix-case",nargs="+",help="Run only these enabled case keys")
-    p.add_argument("--devices", default="0,1", help="Two visible GPUs; TP1 uses the first")
+    p.add_argument("--tp1-only", action="store_true", help="Select only TP1 cases, including optional speculative cases")
+    p.add_argument("--devices", default="0,1", help="Visible GPU IDs, at least the largest selected TP; TP1 uses the first")
+    p.add_argument("--platform", default="L40S", help="Recorded hardware label (e.g. GB10 or RTX-PRO-6000); default L40S")
+    p.add_argument("--kv-cache-gib", type=float, help="Override KV-cache GiB/GPU for every selected case; default preserves the measured presets")
+    p.add_argument("--gpu-memory-utilization", type=float, help="Override per-case GPU memory fraction; default preserves the measured presets")
     p.add_argument("--concurrency", nargs="+", type=int, default=[1,8,16,32])
     p.add_argument("--repeats", type=int, default=1)
     p.add_argument("--num-prompts", type=int, default=128)
@@ -153,10 +163,18 @@ def parser():
 
 
 def validate(a):
-    cases(a)  # Validate selection before any server starts.
+    selected=cases(a)  # Validate selection before any server starts.
+    max_tp=max(c.tp for c in selected)
     dev = a.devices.split(",")
-    if len(dev)!=2 or len(set(dev))!=2 or any(not x or x!=x.strip() for x in dev):
-        raise ValueError("--devices must identify two different GPUs")
+    if len(set(dev))!=len(dev) or any(not x or x!=x.strip() for x in dev):
+        raise ValueError("--devices must identify distinct nonempty GPU IDs")
+    if len(dev)<max_tp:
+        raise ValueError(f"selected cases require TP={max_tp}, but --devices supplies {len(dev)} GPU(s); use --tp1-only or select enough GPUs")
+    if not a.platform.strip() or not a.platform.isprintable() or "|" in a.platform:
+        raise ValueError("--platform must be a nonempty printable hardware label")
+    if (a.kv_cache_gib is not None and (not math.isfinite(a.kv_cache_gib) or a.kv_cache_gib<=0)
+            or a.gpu_memory_utilization is not None and not 0<a.gpu_memory_utilization<=1):
+        raise ValueError("invalid memory budget override")
     if not a.concurrency or len(set(a.concurrency))!=len(a.concurrency) or not all(1<=c<=32 for c in a.concurrency):
         raise ValueError("concurrency must be distinct values in 1..32 (EAGLE3 target M<=128)")
     if (min(a.repeats,a.num_prompts,a.output_len)<1 or a.num_prompts<max(a.concurrency)
@@ -183,7 +201,7 @@ def command(a, case, out, *, stock_only=False):
            "--model", case.model, "--devices", ",".join(dev[:case.tp]),
            "--tp", str(case.tp), "--dtype", case.dtype, "--base-bits", str(case.bits),
            "--kv-cache-gib", str(case.kv_gib), "--gpu-memory-utilization", str(case.utilization),
-           "--platform", "L40S", "--concurrency", *map(str,a.concurrency),
+           "--platform", getattr(a,"platform","L40S"), "--concurrency", *map(str,a.concurrency),
            "--repeats", str(a.repeats), "--num-prompts", str(a.num_prompts),
            "--output-len", str(a.output_len), "--warmups", str(a.warmups),
            "--input-dataset", str(a.input_dataset.resolve()), "--port", str(a.port),
@@ -229,6 +247,7 @@ def read_completed(out, case, a):
         settings=manifest["settings"]
         if (settings.get("model")!=case.model or settings.get("tp")!=case.tp
             or settings.get("dtype")!=case.dtype or settings.get("draft_model")!=case.draft
+            or settings.get("platform","L40S")!=a.platform
             or settings.get("mtp",False)!=case.mtp
             or settings.get("concurrency")!=a.concurrency or settings.get("repeats")!=a.repeats
             or settings.get("num_prompts_c1")!=getattr(a,"num_prompts_c1",None)):
@@ -251,7 +270,7 @@ def read_completed(out, case, a):
             return None
         for r in rows:
             if (r["model"]!=case.model or int(r["tp"])!=case.tp
-                or r.get("decoding")!=case.decoding
+                or r.get("platform", "L40S")!=a.platform or r.get("decoding")!=case.decoding
                 or int(r["stock_repeats"])!=a.repeats or int(r["lighthead_repeats"])!=a.repeats
                 or not all(math.isfinite(float(r[k])) and float(r[k])>0 for k in ("stock_tok_s","lighthead_tok_s"))):
                 return None
@@ -268,10 +287,11 @@ def read_stock_only(out,case,a):
         if any(st.get(k)!=v for k,v in dict(model=case.model,tp=case.tp,dtype=case.dtype,
                    mtp=case.mtp,concurrency=a.concurrency,repeats=a.repeats,
                    num_prompts_c1=getattr(a,"num_prompts_c1",None)).items()):return None
+        if st.get("platform","L40S")!=a.platform:return None
         with (out/"summary.csv").open(newline="",encoding="utf-8") as f:
             rows=list(csv.DictReader(f))
         if len(rows)!=len(a.concurrency) or {int(r["c"]) for r in rows}!=set(a.concurrency):return None
-        if any(r["model"]!=case.model or int(r["tp"])!=case.tp or r["decoding"]!=case.decoding or
+        if any(r["model"]!=case.model or int(r["tp"])!=case.tp or r.get("platform","L40S")!=a.platform or r["decoding"]!=case.decoding or
                int(r["stock_repeats"])!=a.repeats or int(r["lighthead_repeats"])!=0 or
                not math.isfinite(float(r["stock_tok_s"])) or float(r["stock_tok_s"])<=0 for r in rows):return None
         return child,rows
@@ -299,7 +319,7 @@ def mtp_audit_status(root,entry,path):
 def report(root, manifest, a):
     rows=[];route_warnings=[]
     head="| Model | TP | Decoding | Status | Stock sampler | "+" | ".join(f"C{c}" for c in a.concurrency)+" |"
-    lines=[head,"|---|---:|---|---|---|"+"---:|"*len(a.concurrency)]
+    lines=[f"Platform: {a.platform}","",head,"|---|---:|---|---|---|"+"---:|"*len(a.concurrency)]
     for case in cases(a):
         entry=manifest["results"][case.key]
         path=entry.get("completed_path")
@@ -355,7 +375,7 @@ def report(root, manifest, a):
 
 
 def settings(a):
-    result=dict(devices=a.devices,concurrency=a.concurrency,repeats=a.repeats,
+    result=dict(platform=a.platform,devices=a.devices,concurrency=a.concurrency,repeats=a.repeats,
                 num_prompts=a.num_prompts,output_len=a.output_len,warmups=a.warmups,
                 dataset_sha256=sha(a.input_dataset),skip_witness=a.skip_witness,
                 spec_sparse_union=a.spec_sparse_union,tp2_spec_draft_mode="native",fast_defaults_version=2,
@@ -396,13 +416,39 @@ def execute(a, *, runner=subprocess.run):
         return run_locked(a,root,runner)
 
 
+def resume_settings(old, spec, results):
+    """Backfill the old missing platform from recorded attempt commands.
+
+    Never relabel completed runs or mix platforms. A TP1-only matrix may
+    shorten an unused device suffix (0,1 -> 0) without changing its workload.
+    """
+    previous=dict(old)
+    if "platform" not in previous:
+        labels=set()
+        for entry in results.values():
+            for attempt in entry.get("attempts",[]):
+                for name in ("command","shadow_command"):
+                    cmd=attempt.get(name,[])
+                    if isinstance(cmd,list) and "--platform" in cmd:
+                        i=cmd.index("--platform")
+                        if i+1<len(cmd):labels.add(cmd[i+1])
+        if len(labels)>1:
+            raise ValueError("legacy matrix has conflicting platform labels; choose a different --out directory")
+        previous["platform"]=next(iter(labels),"L40S")
+    max_tp=max(c["tp"] for c in spec["cases"])
+    if previous.get("devices","").split(",")[:max_tp]==spec["devices"].split(",")[:max_tp]:
+        previous["devices"]=spec["devices"]
+    return previous
+
+
 def run_locked(a,root,runner):
     spec=settings(a)
     mp=root/"matrix_manifest.json"
     if mp.exists():
         manifest=read(mp)
-        if manifest.get("settings")!=spec:
-            raise ValueError("matrix workload/settings changed; choose a different --out directory")
+        if resume_settings(manifest.get("settings") or {},spec,manifest.get("results",{}))!=spec:
+            raise ValueError("matrix workload/platform/settings changed; choose a different --out directory")
+        manifest["settings"]=spec
     else:
         manifest=dict(settings=spec,complete=False,started_at=utcnow(),
                       results={c.key:dict(status="pending",attempts=[]) for c in cases(a)})

@@ -18,6 +18,62 @@ class ServerMatrixTests(unittest.TestCase):
         return m.parser().parse_args(["--out",str(root/"runs"),"--input-dataset",str(dataset),
                                       "--port",str(port),"--concurrency","1","8","16","32"])
 
+    def test_single_gpu_spark_and_platform_provenance(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.final_qwen=True
+            baseline=m.cases(a)
+            a.devices="0";a.platform="GB10"
+            with self.assertRaisesRegex(ValueError,"TP=2.*supplies 1 GPU"):m.validate(a)
+            a.tp1_only=True
+            m.validate(a)
+            selected=m.cases(a)
+            self.assertEqual(selected,[c for c in baseline if c.tp==1])
+            self.assertEqual(len(selected),10)
+            for case in selected:
+                for stock_only in (False,True):
+                    cmd=m.command(a,case,Path(d)/"out",stock_only=stock_only)
+                    args=b.parser().parse_args(cmd[2:])
+                    b.validate(args)
+                    self.assertEqual((args.tp,args.devices,args.platform),(1,"0","GB10"))
+                    self.assertEqual((args.kv_cache_gib,args.gpu_memory_utilization),(case.kv_gib,case.utilization))
+            self.assertEqual(m.settings(a)["platform"],"GB10")
+            a.matrix_case=["qwen35_4b_plain_tp1"];a.tp1_only=False
+            m.validate(a)  # explicit TP1 selection does not require a second GPU
+            a.matrix_case=["qwen35_4b_plain_tp2"];a.tp1_only=True
+            with self.assertRaisesRegex(ValueError,"tp1-only"):m.validate(a)
+            a.tp1_only=False;a.matrix_case=None;a.devices="0,1,2"
+            m.validate(a)  # unused GPUs are permitted
+            a.devices="0,0"
+            with self.assertRaisesRegex(ValueError,"distinct"):m.validate(a)
+
+    def test_memory_budget_overrides_do_not_change_defaults(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);original=m.cases(a)
+            a.kv_cache_gib=12.5;a.gpu_memory_utilization=.75
+            m.validate(a)
+            for case in m.cases(a):
+                args=b.parser().parse_args(m.command(a,case,Path(d)/"run")[2:])
+                self.assertEqual((args.kv_cache_gib,args.gpu_memory_utilization),(12.5,.75))
+            self.assertNotEqual(m.cases(a),original)
+            a.kv_cache_gib=None;a.gpu_memory_utilization=None
+            self.assertEqual(m.cases(a),original)
+            a.kv_cache_gib=float('inf')
+            with self.assertRaisesRegex(ValueError,"memory budget"):m.validate(a)
+
+    def test_resume_legacy_platform_inference_and_device_prefix(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=self.args(d);a.tp1_only=True;a.platform="GB10";a.devices="0"
+            new=m.settings(a);old=dict(new);old.pop("platform");old["devices"]="0,1"
+            trace={"x":{"attempts":[{"command":["python","bench.py","--platform","GB10"]}]}}
+            self.assertEqual(m.resume_settings(old,new,trace),new)
+            self.assertNotEqual(m.resume_settings(old,new,{}),new)
+            trace["x"]["attempts"].append({"command":["python","bench.py","--platform","L40S"]})
+            with self.assertRaisesRegex(ValueError,"conflicting platform"):m.resume_settings(old,new,trace)
+            a.platform="L40S";new=m.settings(a)
+            self.assertEqual(m.resume_settings(old,new,{}),new)
+            old["devices"]="1,0"
+            self.assertNotEqual(m.resume_settings(old,new,{}),new)
+
     def test_short_c1_flag_is_part_of_matrix_workload(self):
         with tempfile.TemporaryDirectory() as d:
             a=self.args(d);case=m.cases(a)[0]

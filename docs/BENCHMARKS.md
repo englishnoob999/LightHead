@@ -160,6 +160,49 @@ python scripts/benchmark_matrix.py \
 Use `--devices 0,1` to select GPUs, `--qwen36-draft` for a different local
 converted draft, and `--qwen35-4b-draft` or `--qwen4-model` for explicitly
 different checkpoints (use a fresh matrix directory if settings change).
+### Single-GPU or non-L40S hardware
+
+The same harness supports a single GPU, including DGX Spark (GB10).
+Select the actual hardware label; it is pinned in the matrix and child
+manifests. A TP2 selection with only one supplied GPU is rejected at
+argument validation. For an initial GB10 run, select the cached 4B and
+9B models:
+
+```bash
+python3 scripts/prepare_bench.py
+python3 scripts/benchmark_matrix.py \
+  --final-qwen --tp1-only --devices 0 --platform GB10 \
+  --matrix-case qwen35_4b_plain_tp1 qwen35_9b_plain_tp1 \
+  --num-prompts-c1 16 --repeats 1 --out runs/qwen_gb10_plain
+```
+
+Omit `--matrix-case` to select all 10 TP1 pairs. The original per-case
+memory presets are unchanged on every platform. Optional
+`--gpu-memory-utilization 0.75` and `--kv-cache-gib 8` override them in
+both arms; use a new output directory for changed budgets. These example
+budgets are not a measured GB10 optimum. Avoid comparing across budgets
+or machines as if they were the same experiment.
+
+Before timing an unverified GB10 speculative configuration, use:
+
+```bash
+python3 scripts/verify_serving_defaults.py \
+  --tp1-only --devices 0 --platform GB10 \
+  --matrix-case qwen35_4b_spec_tp1 qwen35_9b_spec_tp1 \
+  --out runs/verify_serving_defaults_gb10
+```
+
+This checks qualification, presets and observed replay, not universal
+numerical equivalence or throughput. Draft support depends on the
+installed vLLM and actual checkpoint.
+
+If resuming an older matrix without a platform field, the controller
+uses its recorded command labels (legacy default L40S). A conflicting
+label or changed workload requires a new directory rather than
+silently relabeling existing results. Check port 8000 is free, or select
+another `--port`. The client timeout can be increased with
+`--client-timeout` if a slow GPU needs it.
+
 The default output files are:
 
 - `matrix_summary.md` and `matrix_summary.csv`: all completed pairs.

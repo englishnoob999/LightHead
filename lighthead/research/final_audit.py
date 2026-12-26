@@ -57,6 +57,8 @@ def natural_spec(a,key):
     if not man.get('complete') or man.get('diagnostic'):
         raise ValueError('not a completed timed source')
     settings=man['settings']
+    if settings.get('platform','L40S')!=getattr(a,'platform','L40S'):
+        raise ValueError('timed source platform differs')
     expected=dict(model=case.model,tp=case.tp,dtype=case.dtype,draft_model=case.draft,
                   base_bits=case.bits,temperature=.6,top_k=20,top_p=.95,
                   spec_sparse_union=a.spec_sparse_union)

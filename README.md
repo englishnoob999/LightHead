@@ -30,6 +30,7 @@ top-k 20, top-p 0.95); drafts are greedy.
 
 See the [full results, settings and reproduction command](docs/BENCHMARKS.md)
 for all conditions, including regressions and limited acceleration coverage.
+For a single GPU (including DGX Spark), see the [portable benchmark commands](docs/BENCHMARKS.md#single-gpu-or-non-l40s-hardware).
 The measured Qwen optimization preset is now selected automatically by
 `USE_LIGHTHEAD=1`; see the [deployment parity verification](docs/BENCHMARKS.md#verify-default-serving-parity).
 

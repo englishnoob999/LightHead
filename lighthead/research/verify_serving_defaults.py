@@ -116,7 +116,8 @@ def run_case(a,case,folder):
         results[name]=snapshot(arm,case,log.read_text(errors='replace'))
         write(out/'observed.json',results[name])
     compare(results['explicit'],results['default'])
-    return dict(passed=True,checkpoint=metadata,results=results)
+    return dict(passed=True,platform=a.platform,devices=args.devices,kv_cache_gib=args.kv_cache_gib,
+                gpu_memory_utilization=args.gpu_memory_utilization,checkpoint=metadata,results=results)
 
 
 def main(argv=None):
