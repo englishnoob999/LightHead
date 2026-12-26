@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from lighthead.integration.defaults import (
     MEASURED_ROUTE_ENV, MTP_TARGET_ENV, SERVING_FAST_DEFAULTS,
-    apply_measured_serving_defaults, serving_default_base_bits, serving_spec_max_m, serving_preset_snapshot,
+    apply_measured_serving_defaults, serving_default_base_bits, serving_spec_max_m, serving_preset_snapshot, resolve_serving_draft_default,
 )
 from lighthead.research import server_matrix as matrix, server_benchmark as bench
 from lighthead.research import verify_serving_defaults as verifier
@@ -38,7 +38,7 @@ class FinalServingDefaultsTests(unittest.TestCase):
                     dtype='torch.float16' if c.dtype=='half' else 'torch.bfloat16'
                     method='qwen4_exp_mtp' if c.mtp else 'eagle3' if c.draft else None
                     env=dict(SERVING_FAST_DEFAULTS)
-                    auto=apply_measured_serving_defaults(model_type,dtype,c.tp,spec_method=method,env=env,draft_defaulted=True)
+                    auto=apply_measured_serving_defaults(model_type,dtype,c.tp,spec_method=method,env=env)
                     for key in (*MEASURED_ROUTE_ENV.values(),MTP_TARGET_ENV):
                         self.assertEqual(env.get(key,'0'),expected[key],key)
                         self.assertEqual(key in auto,expected[key]=='1')
@@ -67,6 +67,28 @@ class FinalServingDefaultsTests(unittest.TestCase):
                     stock=bench.server_env(b,'stock',base=expected)
                     for key in (*MEASURED_ROUTE_ENV.values(),MTP_TARGET_ENV):
                         self.assertNotIn(key,stock)
+
+    def test_mtp_worker_does_not_inherit_early_draft_default(self):
+        from lighthead.integration.public_runtime import setup_environment
+        with patch.dict(os.environ,{},clear=True):
+            setup_environment(False)
+            self.assertNotIn("LIGHTHEAD_SPEC_DRAFT",os.environ)
+            inherited=dict(os.environ)
+        for method in ("mtp","qwen3_5_mtp","qwen4_exp_mtp"):
+            for preexisting in (None,"1","0"):
+                env=dict(inherited)
+                if preexisting is not None:env["LIGHTHEAD_SPEC_DRAFT"]=preexisting
+                apply_measured_serving_defaults("qwen4_moe","torch.bfloat16",2,
+                                                spec_method=method,env=env)
+                self.assertEqual(env["LIGHTHEAD_SPEC_DRAFT"],"0")
+                cfg=dict(variant="progressive_int7",batch_sizes=[1,3],seed_count=32)
+                self.assertFalse(serving_preset_snapshot(cfg,2,spec_method=method,env=env)["draft"])
+        env=dict(inherited)
+        resolve_serving_draft_default("eagle3",env)
+        self.assertEqual(env["LIGHTHEAD_SPEC_DRAFT"],"1")
+        env["LIGHTHEAD_SPEC_DRAFT"]="0"
+        resolve_serving_draft_default("eagle3",env)
+        self.assertEqual(env["LIGHTHEAD_SPEC_DRAFT"],"0")
 
     def test_explicit_overrides_and_scope(self):
         off={k:'0' for k in (*MEASURED_ROUTE_ENV.values(),MTP_TARGET_ENV)}
@@ -173,6 +195,7 @@ class FinalServingDefaultsTests(unittest.TestCase):
         self.assertFalse(native_mapped_draft_required(32000,32000))
         spec=SimpleNamespace(method="eagle3",draft_sample_method="greedy",use_local_argmax_reduction=False)
         with patch.dict(os.environ,SERVING_FAST_DEFAULTS,clear=True):
+            resolve_serving_draft_default("eagle3")
             self.assertTrue(draft_enabled(spec,tp=1))
         with tempfile.TemporaryDirectory() as d:
             f=Path(d)/"data";f.write_text("{}\n")

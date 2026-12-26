@@ -97,7 +97,8 @@ class PublicRuntimeTests(unittest.TestCase):
         with patch.dict(os.environ,{},clear=True):
             setup_environment(False)
             self.assertEqual(os.environ['VLLM_USE_FLASHINFER_SAMPLER'],'0')
-            for k in ('LIGHTHEAD_SPEC_DRAFT','LIGHTHEAD_SPEC_SPARSE_UNION','LIGHTHEAD_TP2_DEVICE_FALLBACK','LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK'):
+            self.assertNotIn('LIGHTHEAD_SPEC_DRAFT',os.environ)
+            for k in ('LIGHTHEAD_SPEC_SPARSE_UNION','LIGHTHEAD_TP2_DEVICE_FALLBACK','LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK'):
                 self.assertEqual(os.environ[k],'1')
             self.assertNotIn('CUBLAS_WORKSPACE_CONFIG',os.environ)
             self.assertNotIn('VLLM_MARLIN_USE_ATOMIC_ADD',os.environ)
@@ -117,7 +118,7 @@ class PublicRuntimeTests(unittest.TestCase):
             setup_environment(False)
             self.assertEqual(os.environ['VLLM_USE_FLASHINFER_SAMPLER'],'1')
             self.assertEqual(os.environ['LIGHTHEAD_TP2_DEVICE_FALLBACK'],'0')
-            self.assertEqual(os.environ['LIGHTHEAD_SPEC_DRAFT'],'1')
+            self.assertNotIn('LIGHTHEAD_SPEC_DRAFT',os.environ)
         with patch.dict(os.environ,{'LIGHTHEAD_MODE':'strict'},clear=True):
             setup_environment(False)
             self.assertNotIn('LIGHTHEAD_TP2_DEVICE_FALLBACK',os.environ)

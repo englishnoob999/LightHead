@@ -9,7 +9,6 @@ SERVING_MAX_M=32
 # Public serving only; diagnostics/benchmarks can explicitly choose 0.
 SERVING_FAST_DEFAULTS={
     'VLLM_USE_FLASHINFER_SAMPLER':'0',
-    'LIGHTHEAD_SPEC_DRAFT':'1',
     'LIGHTHEAD_SPEC_SPARSE_UNION':'1',
     'LIGHTHEAD_TP2_DEVICE_FALLBACK':'1',
     'LIGHTHEAD_TP2_SPEC_DEVICE_FALLBACK':'1',
@@ -35,6 +34,21 @@ MEASURED_ROUTE_ENV={
 }
 MTP_TARGET_ENV='LIGHTHEAD_EXPERIMENTAL_MTP_TARGET'
 MTP_METHODS=('mtp','qwen3_5_mtp','qwen4_exp_mtp')
+ACCELERATED_DRAFT_METHODS=('eagle3','draft_model')
+
+
+def resolve_serving_draft_default(spec_method,env=None):
+    """Resolve in the actual worker, after the speculative method is known.
+
+    Never put a method-agnostic draft default into the API/engine parent's
+    environment: workers inherit it and cannot distinguish it from an
+    explicit request. MTP has no accelerated EAGLE-style draft consumer.
+    """
+    env=os.environ if env is None else env
+    if spec_method in MTP_METHODS:
+        env['LIGHTHEAD_SPEC_DRAFT']='0'
+    elif spec_method in ACCELERATED_DRAFT_METHODS:
+        env.setdefault('LIGHTHEAD_SPEC_DRAFT','1')
 
 
 def measured_route_flags(tp,dtype,*,speculative=False):
@@ -73,7 +87,7 @@ def serving_preset_snapshot(cfg,tp,*,spec_method=None,env=None):
         result.update(query_mode=cfg.get('tp2_query_mode','off'),
                       device_fallback=tp==2 and on('LIGHTHEAD_TP2_DEVICE_FALLBACK'))
     else:
-        result.update(draft=on('LIGHTHEAD_SPEC_DRAFT','1'),
+        result.update(draft=spec_method in ACCELERATED_DRAFT_METHODS and on('LIGHTHEAD_SPEC_DRAFT','1'),
             draft_mode=env.get('LIGHTHEAD_TP2_SPEC_DRAFT_MODE','native') if tp==2 else None,
             target_sampling=env.get('LIGHTHEAD_SPEC_TARGET_SAMPLING','stochastic'),
             target_k=int(env.get('LIGHTHEAD_SPEC_TARGET_TOP_K',str(min(20,cfg.get('seed_count',32))))),
@@ -91,7 +105,7 @@ def serving_default_base_bits(model_type,dtype,*,speculative=False):
     ) and str(dtype) in ('bfloat16','torch.bfloat16') else BASE_BITS
 
 
-def apply_measured_serving_defaults(model_type,dtype,tp,*,spec_method=None,env=None,draft_defaulted=False):
+def apply_measured_serving_defaults(model_type,dtype,tp,*,spec_method=None,env=None):
     """Apply final-matrix choices to the measured Qwen families only.
 
     Return the automatically selected flags, distinct from explicit overrides,
@@ -101,6 +115,7 @@ def apply_measured_serving_defaults(model_type,dtype,tp,*,spec_method=None,env=N
     determine the route. Unknown models retain the existing legacy defaults.
     """
     env=os.environ if env is None else env
+    resolve_serving_draft_default(spec_method,env)
     is_qwen=str(model_type).startswith(('qwen3','qwen4'))
     dtype=str(dtype).removeprefix('torch.')
     bf16_qwen4=dtype=='bfloat16' and str(model_type).startswith('qwen4')
@@ -122,7 +137,6 @@ def apply_measured_serving_defaults(model_type,dtype,tp,*,spec_method=None,env=N
             continue
         env[key]='1';auto.append(key)
     if spec_method in MTP_METHODS:
-        if draft_defaulted:env['LIGHTHEAD_SPEC_DRAFT']='0'
         if MTP_TARGET_ENV not in env:
             env[MTP_TARGET_ENV]='1';auto.append(MTP_TARGET_ENV)
     return tuple(auto)

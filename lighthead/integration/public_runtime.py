@@ -366,7 +366,6 @@ def register():
     if os.getenv('VLLM_BATCH_INVARIANT') not in (None,'0') or os.getenv('VLLM_HUMMING_INPUT_QUANT_CONFIG'):
         from .runtime_compat import reject
         reject('unsupported batch-invariant or input-quant override');return
-    draft_defaulted="LIGHTHEAD_SPEC_DRAFT" not in os.environ
     setup_environment(developer)
     import vllm
     from .runtime_compat import version_issue,reject,install_stock_reference,runner_api_issue,prepare_serving_precision
@@ -412,7 +411,7 @@ def register():
         model_type=getattr(getattr(self.model_config,'hf_config',None),'model_type',None)
         spec_method=getattr(spec,'method','') if spec is not None else None
         if compatible and not developer:
-            auto_flags=apply_measured_serving_defaults(model_type,self.model_config.dtype,tp,spec_method=spec_method,draft_defaulted=draft_defaulted)
+            auto_flags=apply_measured_serving_defaults(model_type,self.model_config.dtype,tp,spec_method=spec_method)
         from .vllm.speculative import bf16_mtp_target_enabled
         bf16_mtp=bf16_mtp_target_enabled(spec,self.model_config.dtype,tp=tp,performance=compatible and not developer)
         reason,c=eligible_runner(self,verification=developer,
