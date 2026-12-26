@@ -94,6 +94,7 @@ def snapshot(a,case,log):
             evidence.update(draft_native_compact_ready_shapes=native_ready,
                             draft_native_compact_replay=native_replay,
                             draft_certified_replay=bool(spec.get('draft_certified_replay_shapes')))
+            if 'draft_selected_route' in spec:evidence['draft_selected_route']=spec['draft_selected_route']
         if case.tp==2:
             evidence['global_cutoff_shapes']=spec.get('global_cutoff_shapes',[])
             if case.mtp:

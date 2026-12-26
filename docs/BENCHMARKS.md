@@ -322,9 +322,16 @@ qualification or replay evidence rather than counting Stock-only inference
 as a match. All EAGLE3 cases now require both target and draft replay;
 the verifier compares qualified Native compact draft mode and observed
 replay, plus the common FP16/BF16 MTP verifier recovery modes on TP2.
-These paths are selected automatically by `USE_LIGHTHEAD=1` using the
-actual mapped vocabulary layout and qualified verifier, without extra
-LightHead flags. The verifier keeps the two arms' vLLM settings identical;
+These paths are selected automatically by `USE_LIGHTHEAD=1`, without
+extra LightHead flags. For TP1 mapped EAGLE3 drafts, the startup policy
+now prefers the Native compact route when the ideal weight-read saving
+`((16 - base_bits) / 8) * vocab * hidden / peak_memory_bandwidth` is below
+300 microseconds. Peak bandwidth is derived from CUDA device attributes;
+this is a static heuristic, not an autotune or a measured latency.
+The selected route still must qualify. Unsupported aligned-screening
+layouts use Native compact; if the bandwidth is unknown, the previous
+eligibility-first ordering is retained. The threshold was added after
+the measurements above; aligned draft cases may need remeasurement. The verifier keeps the two arms' vLLM settings identical;
 it does not claim equivalence across different user-selected schedulers,
 CUDA graph modes, KV budgets or speculative configurations.
 No Stock timing is performed and the short probes are not throughput data.

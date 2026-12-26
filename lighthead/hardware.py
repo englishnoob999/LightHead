@@ -15,6 +15,34 @@ def profile(capability, sm_count, name='', total_memory=0):
                 tested_family=(major,minor)==(8,9) and "L40S" in name.upper())
 
 
+def theoretical_memory_bandwidth_bytes(clock_khz, bus_width_bits):
+    """NVIDIA DDR peak bandwidth in decimal bytes/s, not a benchmark."""
+    if clock_khz<=0 or bus_width_bits<=0:return None
+    return 2.*clock_khz*1000.*bus_width_bits/8.
+
+
+def cuda_peak_memory_bandwidth_bytes(device_index):
+    """Read the CUDA-visible device's rated clock/bus attributes once.
+
+    No GPU kernel, context switch, synchronization, or benchmark is needed.
+    Missing/unsupported attributes return None rather than an invented value.
+    """
+    import ctypes as c
+    try:
+        driver=c.CDLL('libcuda.so.1')
+        driver.cuInit.argtypes=[c.c_uint];driver.cuInit.restype=c.c_int
+        driver.cuDeviceGet.argtypes=[c.POINTER(c.c_int),c.c_int];driver.cuDeviceGet.restype=c.c_int
+        driver.cuDeviceGetAttribute.argtypes=[c.POINTER(c.c_int),c.c_int,c.c_int];driver.cuDeviceGetAttribute.restype=c.c_int
+        device=c.c_int();clock=c.c_int();bus=c.c_int()
+        if driver.cuInit(0)!=0 or driver.cuDeviceGet(c.byref(device),int(device_index))!=0:return None
+        # CUDA driver API: MEMORY_CLOCK_RATE (kHz), GLOBAL_MEMORY_BUS_WIDTH (bits).
+        if driver.cuDeviceGetAttribute(c.byref(clock),36,device.value)!=0:return None
+        if driver.cuDeviceGetAttribute(c.byref(bus),37,device.value)!=0:return None
+        return theoretical_memory_bandwidth_bytes(clock.value,bus.value)
+    except (OSError,AttributeError,TypeError,ValueError):
+        return None
+
+
 def detect(require_conditional=False, tensor_parallel_size=1):
     import torch
     if not torch.cuda.is_available(): raise RuntimeError('CUDA unavailable; check GPU container configuration')
@@ -22,6 +50,8 @@ def detect(require_conditional=False, tensor_parallel_size=1):
     p=torch.cuda.get_device_properties(0)
     result=profile(torch.cuda.get_device_capability(0),p.multi_processor_count,p.name,p.total_memory)
     result.update(torch=str(torch.__version__),cuda=torch.version.cuda,torch_arch_list=torch.cuda.get_arch_list())
+    bandwidth=cuda_peak_memory_bandwidth_bytes(0)
+    result['peak_memory_bandwidth_gbs']=bandwidth/1e9 if bandwidth is not None else None
     if tensor_parallel_size>1:
         devices=[profile(torch.cuda.get_device_capability(i),q.multi_processor_count,q.name,q.total_memory) for i in range(tensor_parallel_size) for q in [torch.cuda.get_device_properties(i)]]
         if any((d['name'],d['capability'],d['multiprocessors'],d['total_memory'])!=(result['name'],result['capability'],result['multiprocessors'],result['total_memory']) for d in devices):raise RuntimeError('TP2 experimental path requires identical GPU models')

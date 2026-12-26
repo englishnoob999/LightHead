@@ -135,6 +135,37 @@ class FinalServingDefaultsTests(unittest.TestCase):
                     self.assertEqual(os.environ.get('LIGHTHEAD_EXPERIMENTAL_TP1_RADIX_CUTOFF','0'),'1' if method is None else '0')
                     self.assertEqual(cfg['speculative_runtime'],method is not None)
 
+    def test_mapped_draft_bandwidth_policy(self):
+        from lighthead.integration.vllm.mapped_draft import mapped_draft_route_policy
+        from lighthead.hardware import theoretical_memory_bandwidth_bytes,cuda_peak_memory_bandwidth_bytes
+        import ctypes
+        from unittest.mock import Mock
+        bw=theoretical_memory_bandwidth_bytes(9000000,384)
+        self.assertEqual(bw,864e9)
+        self.assertIsNone(theoretical_memory_bandwidth_bytes(0,384))
+        def attr(out,key,device):
+            out._obj.value={36:9000000,37:384}[key]
+            return 0
+        driver=SimpleNamespace(cuInit=Mock(return_value=0),
+            cuDeviceGet=Mock(return_value=0),cuDeviceGetAttribute=Mock(side_effect=attr))
+        with patch.object(ctypes,"CDLL",return_value=driver):
+            self.assertEqual(cuda_peak_memory_bandwidth_bytes(0),bw)
+        with patch.object(ctypes,"CDLL",side_effect=OSError):
+            self.assertIsNone(cuda_peak_memory_bandwidth_bytes(0))
+        order,saving,reason=mapped_draft_route_policy(50000,2560,50048,"progressive_int5",bw)
+        self.assertEqual(order,("native_compact",))
+        self.assertAlmostEqual(saving,203.7037,places=3)
+        # Aligned heads use the bandwidth policy; no model-name exception.
+        order,saving,reason=mapped_draft_route_policy(32000,4096,32000,"progressive_int5",bw)
+        self.assertEqual(order,("native_compact","certified"))
+        self.assertLess(saving,300)
+        order,saving,reason=mapped_draft_route_policy(32000,4096,32000,"progressive_int5",273e9)
+        self.assertEqual(order,("certified","native_compact"))
+        self.assertGreater(saving,300)
+        order,saving,reason=mapped_draft_route_policy(32000,4096,32000,"progressive_int5",None)
+        self.assertEqual(order,("certified","native_compact"))
+        self.assertIsNone(saving)
+
     def test_mapped_draft_defaults_and_route_parity(self):
         from lighthead.integration.vllm.mapped_draft import native_mapped_draft_required
         from lighthead.integration.vllm.speculative import draft_enabled

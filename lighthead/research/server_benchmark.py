@@ -583,6 +583,8 @@ def speculative_evidence(log,tp):
     result=dict(target_shapes=target_shapes,draft_shapes=draft_shapes,target_replay=target_replay,
                 draft_replay=draft_replay,status=status)
     if tp==1:
+        selected=re.findall(r"TP1 speculative draft selected route=(\w+)",log)
+        if selected:result["draft_selected_route"]=selected[-1]
         native_ready=re.findall(r"TP1 speculative draft ready M=\[[^\]]*\][^\n]*?native compact M=\[([^\]]*)\]",log)
         if native_ready:
             result["draft_native_compact_ready_shapes"]=sorted(map(int,filter(str.strip,native_ready[-1].split(","))))

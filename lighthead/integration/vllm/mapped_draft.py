@@ -15,6 +15,33 @@ def native_mapped_draft_required(vocab, physical_rows):
     return vocab%128!=0 or physical_rows!=vocab
 
 
+NATIVE_COMPACT_BANDWIDTH_THRESHOLD_US=300.
+
+
+def estimated_draft_read_saving_us(vocab,hidden,variant,bandwidth_bytes):
+    """Ideal FP16/BF16 versus progressive-base weight read savings."""
+    import math
+    import re
+    match=re.fullmatch(r'progressive_int([3-7])(?:_one_residual|_two_residuals)?',str(variant))
+    if (match is None or bandwidth_bytes is None or not math.isfinite(bandwidth_bytes)
+            or bandwidth_bytes<=0 or vocab<=0 or hidden<=0):
+        return None
+    bits=int(match[1])
+    return (16-bits)/8.*vocab*hidden/bandwidth_bytes*1e6
+
+
+def mapped_draft_route_policy(vocab,hidden,physical_rows,variant,bandwidth_bytes):
+    """One startup decision, no model-name, M-dependent, or measured timing policy."""
+    saving=estimated_draft_read_saving_us(vocab,hidden,variant,bandwidth_bytes)
+    if native_mapped_draft_required(vocab,physical_rows):
+        # The existing certified TP1 implementation needs an aligned logical
+        # full head. This is an eligibility constraint, not a speed heuristic.
+        return ('native_compact',),saving,'unaligned_screening_layout'
+    if saving is not None and saving<NATIVE_COMPACT_BANDWIDTH_THRESHOLD_US:
+        return ('native_compact','certified'),saving,'bandwidth_saving_below_threshold'
+    return ('certified','native_compact'),saving,'bandwidth_unknown' if saving is None else 'bandwidth_saving_above_threshold'
+
+
 def mapped_draft_layout_issue(lm, vocab, hidden):
     """Verify a contiguous logical prefix; do not require logical N % 128."""
     w = getattr(lm, 'weight', None)
